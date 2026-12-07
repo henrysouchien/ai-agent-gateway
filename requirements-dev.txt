@@ -679,9 +679,9 @@ hank-contracts==1.8.3 \
     --hash=sha256:ad0a8e09f8156dd5ab526f5f159b6622481771b5309d65367ac6f267b011f2f6 \
     --hash=sha256:b59cf2d8c1af233f3bfa175f3d7dd04d36b21f305f447e0435e500373853ed3b
     # via hank-model-transport
-hank-model-authority==1.7.44 \
-    --hash=sha256:7a8c0f0028eae3648edcdb4d0ac68baa3560765a14e571d549d6e489338b35fb \
-    --hash=sha256:97eabdf14c3f384a2fbb79eca8f40d151743ce44733aa44580ab7a81b31ec722
+hank-model-authority==1.7.45 \
+    --hash=sha256:a77987c1957add6657365a01eb683397bd580609ce82b4a242eccab0453fbd02 \
+    --hash=sha256:b2735b649eab7f1835105a478896421d3e060acbcdb9dece7516093a7f3949b6
     # via
     #   -c api/requirements.txt
     #   agent-workflow-contracts
