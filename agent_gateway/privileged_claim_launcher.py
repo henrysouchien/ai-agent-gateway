@@ -10,7 +10,7 @@ import pwd
 import resource
 import stat
 import sys
-from typing import NoReturn, Sequence
+from typing import Mapping, NoReturn, Sequence
 
 
 _SECRET_PATH = Path(
@@ -327,6 +327,21 @@ def _drop_privileges(user_name: str) -> None:
     )
 
 
+def target_environment(base: Mapping[str, str]) -> dict[str, str]:
+  """The environment the gateway process runs with: the unit's, less what it must not inherit, overridden by the launcher's pinned values.
+
+  The one composition: the launch below execs with it, and the host's
+  left-behind census resolves the gateway's store paths from it.
+  """
+  env = dict(base)
+  env.pop("AGENT_API_USER_CLAIM_HMAC_KEY", None)
+  env.pop("CREDENTIALS_DIRECTORY", None)
+  env.pop("AGENT_SESSION_LOG_LAYOUT", None)
+  env.pop("AGENT_GATEWAY_SKILLS_DIR", None)
+  env.update(_TARGET_ENV)
+  return env
+
+
 def launch_with_claim_signing_fd(
   *,
   secret_path: Path,
@@ -360,12 +375,7 @@ def launch_with_claim_signing_fd(
   del secret
   try:
     _drop_privileges(target_user)
-    env = dict(os.environ)
-    env.pop("AGENT_API_USER_CLAIM_HMAC_KEY", None)
-    env.pop("CREDENTIALS_DIRECTORY", None)
-    env.pop("AGENT_SESSION_LOG_LAYOUT", None)
-    env.pop("AGENT_GATEWAY_SKILLS_DIR", None)
-    env.update(_TARGET_ENV)
+    env = target_environment(os.environ)
     env["AGENT_SESSION_LOG_LAYOUT"] = session_log_layout
     argv = [
       *target_argv,

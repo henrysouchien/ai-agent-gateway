@@ -4,19 +4,36 @@ import logging
 from dataclasses import replace
 from typing import Any, Callable, cast
 
-from .approval_policy import RunContext
+from .approval_policy import RunContext, approval_reuse_fields
 from .approval_enrichment import enrich_trade_approval_args
-from .approval_route import NoApprovalRoute, route_ledger
+from .approval_route import (
+  NoApprovalRoute,
+  route_carries_prepared_authorization,
+)
 from .mcp_client import registered_mcp_dispatch_scope
 from .registry_scope import DeclaredRegistryScope
-from hank_model_transport.policy_imports import resolve_effective_role
+from hank_model_transport.policy_imports import (
+  authority_policy_denies_tool,
+  load_server_policy_module,
+  resolve_effective_role,
+)
+from hank_model_transport.providers.agent_sdk import (
+  SDK_KNOWN_BUILTINS,
+  admitted_sdk_builtin_tools,
+)
 from .sdk_runner_helpers import (
   catalogless_policy_owner_mismatch,
   catalogless_tool_name,
   server_for_tool,
 )
 from .skill_limits import ActiveSkillAdmission
-from .single_user_policy import needs_human_approval, resolve_approval_class
+from .single_user_policy import (
+  MONEY_CALL_WITHOUT_CAPTURED_APPROVAL,
+  approval_constraint_for_mode,
+  needs_human_approval,
+  resolve_approval_class,
+  resolve_approval_constraint,
+)
 from . import tool_dispatcher_approval_lifecycle as _approval_lifecycle_helpers
 from hank_model_transport.tool_errors import make_error_result
 from . import tool_redaction as _redaction
@@ -137,15 +154,98 @@ async def can_use_tool_callback(
   uuid_hex_fn: Callable[[], str],
 ) -> Any:
   import claude_agent_sdk
+  # The SDK has no trusted-plan branch, so nothing legitimately sets the dispatcher-only
+  # approval keys: a call carrying one is refused by name, before redaction and the args hash.
+  forged = _redaction.dispatcher_only_keys_in(input_data)
+  if forged:
+    return getattr(claude_agent_sdk, "PermissionResultDeny")(
+      message=_deny_message(
+        _redaction.DISPATCHER_ONLY_KEY_CODE,
+        _redaction.dispatcher_only_key_message(tool_name, forged),
+        "Call the tool again without the dispatcher-only key(s) named here.",
+      )
+    )
 
   allow_cls = getattr(claude_agent_sdk, "PermissionResultAllow")
   deny_cls = getattr(claude_agent_sdk, "PermissionResultDeny")
-  # No deny-by-membership here: the run's excluded set (profile, stage scope,
-  # wildcard patterns) is the `disallowed_tools` the SDK itself enforces; see
-  # AgentSDKRunner._effective_disallowed_tools.
+  # CLI built-ins outside the admitted set and session-authority-denied MCP
+  # tools are refused independently of the SDK's disallowed_tools enforcement.
+  if not tool_name.startswith("mcp__"):
+    admitted_builtins = getattr(runner, "_admitted_sdk_builtins", None)
+    if admitted_builtins is None:
+      admitted_builtins = admitted_sdk_builtin_tools(getattr(runner, "_channel", None))
+    if tool_name in admitted_builtins:
+      is_sdk_builtin = True
+    else:
+      is_sdk_builtin = False
+      policy_module = load_server_policy_module()
+      classify_fn = (
+        getattr(policy_module, "tool_is_policy_classified", None)
+        if policy_module is not None else None
+      )
+      is_classified_hank_tool = callable(classify_fn) and bool(classify_fn(tool_name))
+      if tool_name in SDK_KNOWN_BUILTINS or not is_classified_hank_tool:
+        return deny_cls(
+          message=_deny_message(
+            "sdk_builtin_denied",
+            f"Agent SDK built-in tool '{tool_name}' is disabled outside Hank handlers.",
+            "Use Hank's registered MCP and workspace tools instead of CLI built-ins.",
+          )
+        )
+  else:
+    is_sdk_builtin = False
+
+  if not is_sdk_builtin:
+    runtime_server = server_for_tool(tool_name) if tool_name.startswith("mcp__") else None
+    tool_parts = tool_name.split("__", 2) if tool_name.startswith("mcp__") else [tool_name]
+    bare_tool = tool_parts[2] if runtime_server and len(tool_parts) == 3 else tool_name
+    policy_module = load_server_policy_module()
+    get_policy_server = (
+      getattr(policy_module, "get_server_for_policy_tool", None)
+      if policy_module is not None else None
+    )
+    raw_policy_server = (
+      get_policy_server(bare_tool) if callable(get_policy_server) else None
+    )
+    policy_server = (
+      raw_policy_server
+      if isinstance(raw_policy_server, str) and raw_policy_server
+      else None
+    )
+    is_local_tool = policy_server is None and (
+      not tool_name.startswith("mcp__")
+      or tool_name in getattr(runner, "_catalogless_mcp_tool_ids", ())
+    )
+    session = getattr(runner, "_session", None)
+    raw_role = (
+      session.get("role")
+      if isinstance(session, dict)
+      else getattr(session, "role", None)
+    )
+    session_role = raw_role if isinstance(raw_role, str) else None
+    if authority_policy_denies_tool(
+      session=session,
+      role=session_role,
+      tool_name=bare_tool,
+      is_local=is_local_tool,
+      profile_name=getattr(runner._resolve_run_context(), "profile_name", None),
+      mcp_server=None if is_local_tool else (runtime_server or policy_server),
+    ):
+      return deny_cls(
+        message=_deny_message(
+          "role_policy_denied",
+          f"Session authority denies '{tool_name}'.",
+          "Do not retry this restricted tool in the current session.",
+        )
+      )
   registered_call = None
   if is_catalogless_approval_route(runner, tool_name):
     policy_tool, tool_class = runner._resolve_sdk_approval_identity(tool_name)
+    approval_constraint = resolve_approval_constraint(
+      tool_name,
+      policy_tool_name=policy_tool,
+      runtime_server=server_for_tool(tool_name),
+    )
     prepared_input = input_data
   else:
     preparer = cast(
@@ -167,15 +267,31 @@ async def can_use_tool_callback(
     descriptor = registered_call.descriptor
     policy_tool = descriptor.identity.logical_name
     tool_class = descriptor.declaration.semantics.effect
+    approval_constraint = approval_constraint_for_mode(
+      descriptor.declaration.semantics.approval.mode,
+    )
     prepared_input = registered_call.prepared_call.materialize_input()
-    if not registered_call.approval_required:
-      return allow_cls(updated_input=prepared_input)
+  # The SDK calls its MCP servers itself, so this gate is the gateway's only
+  # hold on a money call. This route captures no approval and so holds no claim
+  # to name: the call is refused by name, before any ask, whatever a person
+  # would answer and whether or not the call needs approval.
+  if tool_class == "irreversible":
+    return deny_cls(
+      message=_deny_message(
+        MONEY_CALL_WITHOUT_CAPTURED_APPROVAL,
+        f"'{tool_name}' is a money call, and this run captures no approval "
+        "claim for it; nothing was sent.",
+        "Do not retry this call. A money call runs only from an approval a "
+        "person decided on a route that captured it.",
+      )
+    )
+  if registered_call is not None and not registered_call.approval_required:
+    return allow_cls(updated_input=prepared_input)
   prepared_authorization = (
     registered_call.prepared_authorization
     if registered_call is not None
     else None
   )
-  approval_constraint = "standard"
   route = runner._approval_route
   if isinstance(route, NoApprovalRoute):
     # The policy owner decides which calls need a human. Without an admitted
@@ -193,9 +309,12 @@ async def can_use_tool_callback(
       )
     if prepared_authorization is None:
       return allow_cls(updated_input=prepared_input)
-  if prepared_authorization is not None and route_ledger(route) is None:
-    # The authorized input references a prepared row only a durable-local
-    # ledger writes; without one there is nothing behind the reference.
+  if prepared_authorization is not None and not route_carries_prepared_authorization(
+    route,
+    human_hold=needs_human_approval(tool_class, approval_constraint),
+  ):
+    # The authorized input references a prepared row and bytes only a ledger
+    # owner writes; this route has no path for either.
     return deny_cls(
       message=_deny_message(
         "planned_write_prepared_custody_unsupported",
@@ -219,11 +338,22 @@ async def can_use_tool_callback(
     if prepared_authorization is not None
     else default_args_hash
   )
-  redacted = enrich_trade_approval_args_fn(policy_tool, redacted, event_log=runner._log)
-  approval_reuse_key = (
+  redacted = enrich_trade_approval_args_fn(policy_tool, redacted)
+  computed_reuse_key = (
     registered_call.approval_reuse_key
     if registered_call is not None
     else None
+  )
+  approval_reuse_mode, approval_reuse_key = approval_reuse_fields(
+    approval_constraint,
+    (
+      "legacy"
+      if registered_call is None
+      else "exact"
+      if computed_reuse_key is not None
+      else "disabled"
+    ),
+    computed_reuse_key,
   )
   tool_call_id = f"sdk-{uuid_hex_fn()}"
   lifecycle = await _approval_lifecycle_helpers.run_approval_lifecycle(
@@ -237,19 +367,9 @@ async def can_use_tool_callback(
     tool_input=prepared_input,
     qualifier="",
     reason="",
-    allow_persistent=(
-      True
-      if registered_call is None
-      else approval_reuse_key is not None
-    ),
+    allow_persistent=approval_reuse_mode != "disabled",
     approval_constraint=approval_constraint,
-    approval_reuse_mode=(
-      "legacy"
-      if registered_call is None
-      else "exact"
-      if approval_reuse_key is not None
-      else "disabled"
-    ),
+    approval_reuse_mode=approval_reuse_mode,
     approval_reuse_key=approval_reuse_key,
     approval_identity=(
       prepared_authorization.approval_identity
@@ -267,7 +387,6 @@ async def can_use_tool_callback(
     current_skill_admission_fn=current_skill_admission_fn,
     redact_for_approval_request_fn=runner._redact_for_approval_request,
     resolve_tool_class_fn=lambda _policy_tool: tool_class,
-    effective_trade_approval_decision_fn=runner._effective_trade_approval_decision,
     await_user_approval_via_pending_tools_fn=runner._await_user_approval_via_pending_tools,
     secret_boundary=getattr(runner, "_secret_boundary", None),
   )
@@ -276,7 +395,9 @@ async def can_use_tool_callback(
     if registered_call is None or prepared_authorization is None:
       return allow_cls(updated_input=lifecycle_input)
     return allow_cls(
-      updated_input=registered_call.materialize_authorized_input(tool_call_id)
+      updated_input=registered_call.materialize_authorized_input(
+        lifecycle["request"].approval_id
+      )
     )
   request = lifecycle["request"]
   if request.state == "auto_denied":

@@ -137,8 +137,16 @@ async def _ok_handler(_tool_input: dict[str, Any], *, call_index: int = 0, tool_
   return {"status": "success"}, None
 
 
+_TITLES = {"lookup": "Look up news", "get_quote": "Pull market quote"}
+
+
 def _tool_def(name: str) -> dict[str, Any]:
-  return {"name": name, "description": "", "input_schema": {"type": "object", "properties": {}}}
+  return {
+    "name": name,
+    "title": _TITLES[name],
+    "description": "",
+    "input_schema": {"type": "object", "properties": {}},
+  }
 
 
 def _run_turns(turns: list[list[StreamEvent]]) -> list[dict[str, Any]]:
@@ -196,7 +204,10 @@ def test_tool_using_turn_plans_every_call_before_the_first_starts() -> None:
     start = starts[call["tool_call_id"]]
     assert call["tool_name"] == start["tool_name"]
     assert call["tool_input"] == start["tool_input"]
-    assert call["display"] == resolve_display(call["tool_name"], call["tool_input"])
+    assert call["display"] == resolve_display(
+      call["tool_name"], call["tool_input"], [_tool_def("lookup"), _tool_def("get_quote")], {},
+    )
+    assert call["display"]["label"] == _TITLES[call["tool_name"]]
     assert call["display"] == start.get("display")
 
   assert adapt_event(event, 1) == {

@@ -22,9 +22,11 @@ from agent_gateway import tool_dispatcher_runtime as runtime
 from agent_gateway.mcp_client import McpInvocationReport
 from agent_gateway.tool_policy_registry import PreparedToolCall
 from agent_gateway.tool_dispatcher_helpers import ToolResult
+from gateway_test_support.mcp_meta_transport import AnsweredMcpReporting
+from test_mcp_client_connections import _dropping_http_server, _registered_http_manager, _runs
 
 
-class _TestMcpClient(McpClientManager):
+class _TestMcpClient(AnsweredMcpReporting, McpClientManager):
   """Nominal MCP manager base for dispatcher-focused test doubles."""
 
   def __init__(self) -> None:
@@ -337,6 +339,9 @@ _CORPUS_STATE_DEFINITION = {
     "properties": {
       "research_file_id": {"type": "integer"},
       "view": {"type": "string"},
+      "plane": {"type": "string"},
+      "page": {"type": "string"},
+      "statements": {"type": "array", "items": {"type": "string"}},
       "roles": {"type": "array", "items": {"type": "string"}},
       "selector": {
         "type": "object",
@@ -585,7 +590,7 @@ def _scoped_definition(name, properties, required=()):
 
 
 @pytest.mark.parametrize("name", [
-  "idea_capture_manual", "valuation_ready_batch_dispatch", "filings_search", "get_quote",
+  "idea_capture_manual", "filings_search", "get_quote",
 ])
 def test_tool_without_research_file_id_is_never_scoped(name) -> None:
   # A ticker-only tool names a company, not a file: no ticker, no file id.
@@ -651,3 +656,274 @@ def test_optional_research_file_id_defaults_unless_model_path_selects(name, argu
   dispatcher = _scoped_dispatcher([definition], local_names=[name])
 
   assert dispatcher.prepare_tool_call(name, arguments).materialize_input() == expected
+
+
+def test_corpus_state_defaults_binding_scope_without_overwriting_explicit_selectors(
+  monkeypatch,
+) -> None:
+  from hank_model_transport import policy_imports
+  from agent_workflow_contracts.models import AdmittedBindingScope, AdmittedResearchBinding
+
+  monkeypatch.setattr(policy_imports, "_server_policy", SimpleNamespace(
+    authority_denies_tool=lambda *_args, **_kwargs: False,
+    get_forbidden_tools_for_session=lambda *_args, **_kwargs: frozenset(),
+    get_server_for_policy_tool=lambda _name: None,
+    get_tool_class=lambda *_args, **_kwargs: None,
+    resolve_effective_role=lambda _role: "owner",
+  ))
+  client = _CorpusStateMcpClient()
+  session = SimpleNamespace(
+    role="owner",
+    admitted_job_context=SimpleNamespace(
+      research_binding=AdmittedResearchBinding(
+        research_file_id=42,
+        ticker="NFLX",
+        binding_scope=AdmittedBindingScope(statements=("cash_flow",)),
+      ),
+    ),
+  )
+  dispatcher = _corpus_dispatcher(client, session=session)
+
+  assert _dispatch_corpus(dispatcher, {}) == ({"ok": "corpus_state"}, None)
+  assert client.calls[-1] == (
+    "corpus_state",
+    {"research_file_id": 42, "statements": ["cash_flow"]},
+  )
+
+  # Passing the bound research_file_id explicitly still applies the stage's binding_scope.
+  assert _dispatch_corpus(dispatcher, {"research_file_id": 42}) == ({"ok": "corpus_state"}, None)
+  assert client.calls[-1] == (
+    "corpus_state",
+    {"research_file_id": 42, "statements": ["cash_flow"]},
+  )
+
+  # Overview and mapping_rows also narrow by binding_scope when selectors are omitted.
+  assert _dispatch_corpus(dispatcher, {"view": "overview"}) == ({"ok": "corpus_state"}, None)
+  assert client.calls[-1] == (
+    "corpus_state",
+    {"view": "overview", "research_file_id": 42, "statements": ["cash_flow"]},
+  )
+  assert _dispatch_corpus(dispatcher, {"view": "mapping_rows"}) == ({"ok": "corpus_state"}, None)
+  assert client.calls[-1] == (
+    "corpus_state",
+    {"view": "mapping_rows", "research_file_id": 42, "statements": ["cash_flow"]},
+  )
+
+  # Explicit caller selectors or non-summary views are never overwritten.
+  for explicit, expected in (
+    (
+      {"statements": ["income_statement"]},
+      {"research_file_id": 42, "statements": ["income_statement"]},
+    ),
+    (
+      {"roles": ["statement.is.revenue"]},
+      {"research_file_id": 42, "roles": ["statement.is.revenue"]},
+    ),
+    (
+      {"plane": "balance_sheet"},
+      {"research_file_id": 42, "plane": "balance_sheet"},
+    ),
+    (
+      {"page": "cursor-1"},
+      {"research_file_id": 42, "page": "cursor-1"},
+    ),
+    (
+      {"view": "statement", "selector": {"accession": "0001"}},
+      {"research_file_id": 42, "view": "statement", "selector": {"accession": "0001"}},
+    ),
+    (
+      {"view": "multi_filing_matrix"},
+      {"research_file_id": 42, "view": "multi_filing_matrix"},
+    ),
+    (
+      {"research_file_id": 7},
+      {"research_file_id": 7},
+    ),
+  ):
+    assert _dispatch_corpus(dispatcher, explicit) == ({"ok": "corpus_state"}, None)
+    assert client.calls[-1] == ("corpus_state", expected)
+
+  # Non-empty roles on binding_scope forward onto summary and mapping_rows, not overview.
+  session.admitted_job_context.research_binding = AdmittedResearchBinding(
+    research_file_id=42,
+    ticker="NFLX",
+    binding_scope=AdmittedBindingScope(
+      statements=("cash_flow",),
+      roles=("statement.cf.operating_cash_flow",),
+    ),
+  )
+  assert _dispatch_corpus(dispatcher, {}) == ({"ok": "corpus_state"}, None)
+  assert client.calls[-1] == (
+    "corpus_state",
+    {
+      "research_file_id": 42,
+      "statements": ["cash_flow"],
+      "roles": ["statement.cf.operating_cash_flow"],
+    },
+  )
+  assert _dispatch_corpus(dispatcher, {"view": "overview"}) == ({"ok": "corpus_state"}, None)
+  assert client.calls[-1] == (
+    "corpus_state",
+    {"view": "overview", "research_file_id": 42, "statements": ["cash_flow"]},
+  )
+
+
+@pytest.mark.parametrize(
+  ("tool", "succeeds", "ran"),
+  [("write_probe", False, 1), ("read_probe", True, 2)],
+  ids=["dropped-write-outcome-unknown", "dropped-read-replayed"],
+)
+def test_a_dropped_response_stream_leaves_a_write_outcome_unknown_and_replays_a_read(
+  tmp_path, tool, succeeds, ran,
+) -> None:
+  async def scenario():
+    # The server runs the tool once and its first response stream closes empty.
+    process, port = await _dropping_http_server(tmp_path, 1)
+    manager = _registered_http_manager(tmp_path, port)
+    try:
+      await manager.startup()
+      dispatcher = ToolDispatcher(
+        capability_bind=TEST_CAPABILITY_BIND,
+        mcp_client=manager,
+        local_tool_handlers={},
+        role="owner",
+        get_tool_definitions=manager.get_tool_definitions,
+        run_context=run_context_for_test(registry_scope=RegistryScope('run', 'test-run', '/tmp/test-store')),
+      )
+      result, error = await dispatcher.dispatch(
+        "call-1", tool, {}, advertised_tool_names=frozenset({tool}),
+      )
+      assert _runs(tmp_path, "writes" if tool == "write_probe" else "reads") == ran
+      if succeeds:
+        assert error is None
+        assert result == {"runs": 2}
+        return
+      assert result is None
+      assert error is not None
+      assert error["sub_code"] == "connection_error"
+      assert error["message"] == (
+        "This call was sent and may have run; its result was not received "
+        "(MCPError: SSE stream ended without a response)."
+      )
+      assert error["data"]["execution_outcome"] == "unknown"
+      assert error["data"]["next_call"] == (
+        "Check the current state of what this call changes before calling "
+        "it again; do not report it as failed."
+      )
+    finally:
+      await manager.shutdown()
+      process.terminate()
+      await process.wait()
+
+  asyncio.run(scenario())
+
+
+def test_a_write_refused_on_loopback_is_told_as_failed_not_as_outcome_unknown(tmp_path) -> None:
+  async def scenario():
+    process, port = await _dropping_http_server(tmp_path, 0)
+    manager = _registered_http_manager(tmp_path, port)
+    try:
+      await manager.startup()
+      # The door stops listening: the write's connect is refused on loopback
+      # before any byte of its request is written.
+      process.terminate()
+      await process.wait()
+      dispatcher = ToolDispatcher(
+        capability_bind=TEST_CAPABILITY_BIND,
+        mcp_client=manager,
+        local_tool_handlers={},
+        role="owner",
+        get_tool_definitions=manager.get_tool_definitions,
+        run_context=run_context_for_test(registry_scope=RegistryScope('run', 'test-run', '/tmp/test-store')),
+      )
+      result, error = await dispatcher.dispatch(
+        "call-1", "write_probe", {}, advertised_tool_names=frozenset({"write_probe"}),
+      )
+      assert _runs(tmp_path, "writes") == 0
+      assert result is None
+      assert error is not None
+      assert error["sub_code"] == "connection_error"
+      assert "execution_outcome" not in error.get("data", {})
+      assert "may have run" not in error["message"]
+      assert "next_call" not in error.get("data", {})
+    finally:
+      await manager.shutdown()
+      if process.returncode is None:
+        process.terminate()
+        await process.wait()
+
+  asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("tool_name", ["filings_search", "transcripts_search"])
+def test_corpus_search_defaults_universe_to_bound_issuer_when_unscoped(tool_name: str) -> None:
+  from agent_workflow_contracts.models import AdmittedResearchBinding
+
+  class _CorpusSearchMcpClient(_TestMcpClient):
+    def is_mcp_tool(self, name: str) -> bool:
+      return bool(name)
+
+    def get_server_for_tool(self, name: str) -> str | None:
+      return "research-corpus-mcp" if name else None
+
+    def get_original_tool_name(self, name: str) -> str:
+      return name.split("__")[-1]
+
+  tool_def = {
+    "name": f"mcp__research-corpus-mcp__{tool_name}",
+    "input_schema": {
+      "type": "object",
+      "required": ["query"],
+      "properties": {
+        "query": {"type": "string"},
+        "universe": {"type": "array"},
+        "document_id": {"type": "string"},
+        "sector": {"type": "string"},
+        "cursor": {"type": "string"},
+      },
+    },
+  }
+  session = SimpleNamespace(
+    role="owner",
+    admitted_job_context=SimpleNamespace(
+      research_binding=AdmittedResearchBinding(research_file_id=7, ticker="msci"),
+    ),
+    tool_research_binding=None,
+  )
+  dispatcher = ToolDispatcher(
+    capability_bind=TEST_CAPABILITY_BIND,
+    mcp_client=_CorpusSearchMcpClient(),
+    local_tool_handlers={},
+    session=session,
+    role="owner",
+    get_tool_definitions=lambda: [tool_def],
+    run_context=run_context_for_test(registry_scope=RegistryScope("run", "test-run", "/tmp/test-store")),
+  )
+  full_name = tool_def["name"]
+
+  # Unscoped search in a ticker-bound run defaults universe to the bound issuer (a84f0ab662).
+  assert dispatcher._apply_research_scope_default(full_name, {"query": "pricing power"}) == {
+    "query": "pricing power",
+    "universe": ["MSCI"],
+  }
+  # Explicit universe, document_id, sector, or cursor is preserved untouched.
+  assert dispatcher._apply_research_scope_default(
+    full_name, {"query": "pricing power", "universe": ["SPGI", "MCO"]},
+  ) == {"query": "pricing power", "universe": ["SPGI", "MCO"]}
+  assert dispatcher._apply_research_scope_default(
+    full_name, {"query": "pricing power", "document_id": "edgar:0001408198-25-000010"},
+  ) == {"query": "pricing power", "document_id": "edgar:0001408198-25-000010"}
+  assert dispatcher._apply_research_scope_default(
+    full_name, {"query": "pricing power", "sector": "Financials"},
+  ) == {"query": "pricing power", "sector": "Financials"}
+  assert dispatcher._apply_research_scope_default(
+    full_name, {"query": "pricing power", "cursor": "opaque-cursor"},
+  ) == {"query": "pricing power", "cursor": "opaque-cursor"}
+
+  # Unbound session leaves universe omitted so the tool searches the entire corpus.
+  session.admitted_job_context.research_binding = AdmittedResearchBinding(
+    research_file_id=None, ticker=None,
+  )
+  assert dispatcher._apply_research_scope_default(full_name, {"query": "pricing power"}) == {
+    "query": "pricing power",
+  }

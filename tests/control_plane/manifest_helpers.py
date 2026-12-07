@@ -1,10 +1,17 @@
+"""The one test helper for autonomous run records: rows in the run owner's store.
+
+A test reads, writes or removes a run's manifest through these functions, which
+open the same store ``AutonomousRegistry(log_dir=...)`` opens.
+"""
+
 from __future__ import annotations
 
 import hashlib
-import json
 from pathlib import Path
 from typing import Any
 
+from agent_gateway.artifact_paths import autonomous_run_store_path
+from agent_gateway.autonomous_run_store import AutonomousRunStore
 from agent_gateway.launch_nonce_store import prepare_launch_nonce_store
 from agent_gateway.autonomous_launch_envelope import AutonomousControlAuthority
 from model_authority.bind import CapabilityBind
@@ -14,6 +21,40 @@ from model_authority.current import INITIAL_MODEL_REGISTRY, INITIAL_MODEL_SELECT
 TASK_MANIFEST_VERSION = 8
 DEFAULT_CREDENTIAL_HANDLE_ID = "service:test-product:anthropic"
 _DEFAULT_MODEL_ENTRY = INITIAL_MODEL_REGISTRY.require("anthropic.claude-opus-5")
+
+
+def run_store(log_dir: Path) -> AutonomousRunStore:
+  """The store a registry with this ``log_dir`` keeps its run rows in, opened as the registry opens it.
+
+  Like the registry's construction, the first open runs the one-time import of the
+  directory's manifest files, so readers of the store see it as committed.
+  """
+  store = AutonomousRunStore(autonomous_run_store_path(Path(log_dir)))
+  store.import_manifest_files(Path(log_dir), manifest_version=TASK_MANIFEST_VERSION)
+  return store
+
+
+def read_run_manifest(log_dir: Path, task_id: str = "bg_0") -> dict[str, Any]:
+  """The run's stored manifest; raises KeyError when no live row holds it."""
+  stored = run_store(log_dir).row(task_id)
+  if stored is None:
+    raise KeyError(task_id)
+  return stored.payload
+
+
+def run_manifest_exists(log_dir: Path, task_id: str = "bg_0") -> bool:
+  return run_store(log_dir).row(task_id) is not None
+
+
+def store_run_manifest(log_dir: Path, manifest: dict[str, Any]) -> None:
+  """Write ``manifest`` as its run's row: insert it, or replace the live row's manifest."""
+  store = run_store(log_dir)
+  if not store.update(manifest):
+    assert store.insert(manifest), f"run row {manifest.get('task_id')} could not be written"
+
+
+def remove_run_manifest(log_dir: Path, task_id: str = "bg_0") -> None:
+  run_store(log_dir).delete(task_id)
 
 
 def write_v6_manifest(
@@ -100,14 +141,13 @@ def write_v6_manifest(
     "capability_bind": default_bind.to_json(),
   }
   manifest.update(overrides)
+  # The gateway's writer stores owner_user_id beside user_id on every run.
+  manifest.setdefault("owner_user_id", manifest["user_id"])
   if "admitted_skill_execution_limits" not in overrides:
     manifest["admitted_skill_execution_limits"] = (
       {"max_tokens": None}
       if manifest.get("mode") == "skill"
       else None
     )
-  (log_dir / f"{task_id}.task.json").write_text(
-    json.dumps(manifest, sort_keys=True) + "\n",
-    encoding="utf-8",
-  )
+  store_run_manifest(log_dir, manifest)
   return manifest

@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import time
 from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, TypeAlias, Union, cast, get_args
 
 from agent_workflow_contracts import AgentCompletionEnvelope, sha256_digest
+from hank_contracts.commercial_work import (
+  LIVE_RESERVATION_REASON_CODES, LIVE_RESERVATION_WORKFLOW_STATES,
+)
 
 from .skill_lifecycle import GateCode, TopLevelSkillLifecycleMetadata
 from .workflow_output_attachment import WorkflowOutputAttachment
@@ -34,6 +38,8 @@ ApprovalDecisionSource: TypeAlias = Literal[
   "user_approved",
   "delegated_auto_approved",
   "user_denied",
+  "policy_denied",
+  "expired",
   "relay_policy_denied",
   "headless_auto_deny",
   "headless_hook_approved",
@@ -364,6 +370,19 @@ class SessionRecapEvent:
   type: Literal["session_recap"] = field(default="session_recap", init=False)
 
 
+@dataclass
+class CommercialReauthorizationRefusedEvent:
+  approval_id: str
+  reason_code: str
+  message: str
+  workflow_state: str | None = None
+  next_call: dict[str, Any] | None = None
+  ts: float = field(default_factory=time.time)
+  type: Literal["commercial_reauthorization_refused"] = field(
+    default="commercial_reauthorization_refused", init=False,
+  )
+
+
 TypedEvent = Union[
   SkillRunStartedEvent,
   SkillResultCapturedEvent,
@@ -378,6 +397,7 @@ TypedEvent = Union[
   ArtifactUnavailableEvent,
   ToolApprovalRequestEvent,
   ToolApprovalDecidedEvent,
+  CommercialReauthorizationRefusedEvent,
   SessionRecapEvent,
 ]
 
@@ -396,6 +416,7 @@ TYPED_EVENT_TYPES = frozenset(
     "artifact_unavailable",
     "tool_approval_request",
     "tool_approval_decided",
+    "commercial_reauthorization_refused",
     "session_recap",
   }
 )
@@ -633,6 +654,28 @@ def event_from_dict(payload: dict[str, Any]) -> TypedEvent:
       approval_id=_approval_id(payload.get("approval_id")),
       decision_reason=_optional_str(payload.get("decision_reason")),
     )
+  if event_type == "commercial_reauthorization_refused":
+    approval_id = _approval_identity(payload.get("approval_id"), "approval_id")
+    raw_code = payload.get("reason_code")
+    if type(raw_code) is not str or raw_code not in LIVE_RESERVATION_REASON_CODES:
+      raise ValueError("commercial_reauthorization_refused.reason_code is invalid")
+    raw_msg = payload.get("message")
+    if type(raw_msg) is not str or not raw_msg.strip():
+      raise ValueError("commercial_reauthorization_refused.message must be a non-empty string")
+    raw_wf = payload.get("workflow_state")
+    if raw_wf is not None and (type(raw_wf) is not str or raw_wf not in LIVE_RESERVATION_WORKFLOW_STATES):
+      raise ValueError("commercial_reauthorization_refused.workflow_state is invalid")
+    next_call = payload.get("next_call")
+    if next_call is not None and not isinstance(next_call, dict):
+      raise ValueError("commercial_reauthorization_refused.next_call must be a mapping")
+    return CommercialReauthorizationRefusedEvent(
+      approval_id=approval_id,
+      reason_code=raw_code,
+      message=raw_msg,
+      workflow_state=raw_wf,
+      next_call=next_call,
+      ts=_event_ts(payload),
+    )
   if event_type == "session_recap":
     tool_calls_summary = payload["tool_calls_summary"]
     if not isinstance(tool_calls_summary, dict):
@@ -832,6 +875,18 @@ def _event_ts(payload: dict[str, Any]) -> float:
   return float(payload["ts"])
 
 
+def read_confidence_label(value: Any) -> Confidence | None:
+  """A verdict's stated confidence, or None when none was stated (schema/confidence.py owns the scale).
+
+  Absent or off-scale is never filled in. Logs written before the one scale hold
+  lower-case labels, read as their label.
+  """
+  if not isinstance(value, str):
+    return None
+  label = value.strip().upper()
+  return label if label in get_args(Confidence) else None  # type: ignore[return-value]
+
+
 def _confidence(value: Any) -> Confidence | None:
   if value is None:
     return None
@@ -882,6 +937,9 @@ def _recap_failure_type(value: Any) -> RecapFailureType:
   raise ValueError(f"Unknown session recap failure type: {value!r}")
 
 
+ChatTurnState = Literal["completed", "interrupted", "approval_pending", "failed", "starting"]
+CHAT_TURN_STATES: tuple[ChatTurnState, ...] = get_args(ChatTurnState)
+
 __all__ = [
   "AgentCompletionEvent",
   "AggregateReadyEvent",
@@ -894,7 +952,10 @@ __all__ = [
   "ArtifactUpdatedEvent",
   "ArtifactUnavailableEvent",
   "ArtifactUnavailableReason",
+  "CHAT_TURN_STATES",
+  "ChatTurnState",
   "Confidence",
+  "CommercialReauthorizationRefusedEvent",
   "DataSource",
   "DEFAULT_SCHEMA_VERSION",
   "RUN_SCOPED_EVENT_TYPES",
@@ -919,4 +980,5 @@ __all__ = [
   "UiBlocksReadyEvent",
   "event_from_dict",
   "event_to_dict",
+  "read_confidence_label",
 ]

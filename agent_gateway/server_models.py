@@ -7,6 +7,7 @@ import hashlib
 import inspect
 import json
 import logging
+import os
 import re
 import secrets
 import unicodedata
@@ -41,6 +42,7 @@ from pydantic_core import PydanticCustomError
 
 from .auth import CredentialsResolver
 from .approval_continuation import (
+  ApprovalContinuationOwner,
   ChildContinueHook,
   RootContinueHook,
   WorkflowContinueHook,
@@ -81,8 +83,8 @@ from .runner import AgentRunner
 from .sdk_runner import AgentSDKRunner
 from .selected_content import SelectedContentAdmission
 from .session import AuthManager, GatewaySession
-from .tool_dispatcher import ApprovalDecision, ApprovalRequest
 from .tool_redaction import get_audit_hmac_key_id, get_audit_hmac_secret
+from .tool_settings_store import ToolSettingsStoreFor
 
 if TYPE_CHECKING:
   from .control_plane.batches import BatchBackend
@@ -115,7 +117,6 @@ SelectedContentAdmitter = Callable[
   [GatewaySession, "ChatRequest"],
   Awaitable[SelectedContentAdmission] | SelectedContentAdmission,
 ]
-RequestApproval = Callable[[ApprovalRequest], Awaitable[ApprovalDecision]]
 
 
 class BuildRunner(Protocol):
@@ -202,7 +203,7 @@ def _normalized_body_key(value: str) -> str:
   return re.sub(r"[^a-z0-9]+", "_", value.casefold()).strip("_")
 
 
-def _looks_like_commercial_jwt(value: str) -> bool:
+def _is_commercial_jwt(value: str) -> bool:
   if not 1 <= len(value) <= 4096:
     return False
   segments = value.split(".")
@@ -216,12 +217,28 @@ def _looks_like_commercial_jwt(value: str) -> bool:
       altchars=b"-_",
       validate=True,
     ))
-  except (binascii.Error, UnicodeDecodeError, json.JSONDecodeError):
+  # Not base64 or not JSON: binascii.Error, UnicodeDecodeError, JSONDecodeError and the
+  # plain ValueError b64decode raises for a non-ASCII str are all ValueErrors.
+  except ValueError:
     return False
   if not isinstance(payload, dict):
     return False
   issuer = payload.get("iss")
   return type(issuer) is str and issuer in _COMMERCIAL_TOKEN_ISSUERS
+
+
+def _looks_like_commercial_jwt(value: str) -> bool:
+  """The whole string, or any whitespace-separated word in it (trailing sentence
+  punctuation stripped), is a commercial JWT: a token pasted into a message that
+  runs on into prose is still bearer material. A word is at most 4,096
+  characters for the check, so the scan stays linear in the text."""
+  if _is_commercial_jwt(value):
+    return True
+  return any(
+    _is_commercial_jwt(word.rstrip(".,;:!?)\"'"))
+    for word in value.split()
+    if word.count(".") >= 2
+  )
 
 
 def _assert_no_commercial_bearer_material(value: Any) -> None:
@@ -300,6 +317,7 @@ class ChatInitRequest(BaseModel):
   user_email: str | None = None
   request_id: str | None = None
   subject_assertion: str | None = None
+  edge_excel_auth_at_assertion: str | None = None
   context: Dict[str, Any] = Field(default_factory=dict)
   anthropic_auth_mode: Optional[str] = None
   anthropic_api_key: Optional[str] = None
@@ -311,6 +329,10 @@ class ChatInitRequest(BaseModel):
   # user's saved preset, frozen for the session's root turns.
   model_preset: str | None = Field(default=None, strict=True)
   resume_session_id: str | None = None
+  # When true and `resume_session_id` names a session with an in-progress turn
+  # owned by this caller, re-issue a fresh bearer token bound to that live
+  # session with its ConversationSnapshot instead of returning 409 in_use.
+  attach_if_in_use: bool = False
   # A log the caller owns that this new session forks from: its history is
   # the new session's starting context, its session is left alone.
   fork_from_session_id: str | None = None
@@ -497,6 +519,37 @@ class ModelPresetResponse(BaseModel):
   known_preset_names: list[str]
 
 
+ConversationPhase = Literal["idle", "running", "awaiting_approval", "ended"]
+VoteOutcome = Literal["continued", "refused", "unknown"]
+
+
+class ModelVersionSnapshot(BaseModel):
+  """Financial model pointer resolved for the conversation's research file."""
+
+  model_config = ConfigDict(extra="forbid", frozen=True)
+
+  research_file_id: int
+  model_id: str
+  version: int
+  pointer_epoch: int | None = None
+
+
+class ConversationSnapshot(BaseModel):
+  """Single authoritative gateway snapshot of conversation phase and state."""
+
+  model_config = ConfigDict(extra="forbid")
+
+  schema_version: Literal[1] = 1
+  session_id: str
+  log_session_id: str | None = None
+  phase: ConversationPhase
+  ended_reason: str | None = None
+  active_turn_id: str | None = None
+  last_seq: int = 0
+  pending_cards: list[dict[str, Any]] = Field(default_factory=list)
+  selected_model_version: ModelVersionSnapshot | None = None
+
+
 class ChatInitResponse(BaseModel):
   """Response body returned after a session token is issued."""
 
@@ -511,6 +564,7 @@ class ChatInitResponse(BaseModel):
   unknown_model_entitled_capabilities: list[str] = Field(default_factory=list)
   resumed_from_session_id: str | None = None
   forked_from_session_id: str | None = None
+  snapshot: ConversationSnapshot | None = None
 
 
 class ChatMessage(BaseModel):
@@ -524,12 +578,25 @@ class UiBlocksContractPin(BaseModel):
   contract_version: int = Field(strict=True)
 
 
+def _parse_positive_int_env(name: str, default: int) -> int:
+  raw = os.getenv(name)
+  if raw is None or not raw.strip():
+    return default
+  try:
+    value = int(raw.strip())
+  except ValueError:
+    return default
+  return value if value > 0 else default
+
+
 CHAT_ATTACHMENTS_CONTRACT = "chat-attachments-v1"
 CHAT_ATTACHMENT_MAX_COUNT = 8
-CHAT_ATTACHMENT_MAX_BYTES = 1024 * 1024
-CHAT_ATTACHMENT_MAX_BASE64_BYTES = 1_398_104
-CHAT_ATTACHMENT_MAX_TOTAL_BYTES = 4 * 1024 * 1024
-CHAT_ATTACHMENT_MAX_TOTAL_BASE64_BYTES = 5_592_416
+CHAT_ATTACHMENT_MAX_BYTES = 20 * 1024 * 1024
+CHAT_ATTACHMENT_MAX_BASE64_BYTES = ((CHAT_ATTACHMENT_MAX_BYTES + 2) // 3) * 4
+CHAT_ATTACHMENT_MAX_TOTAL_BYTES = max(50 * 1024 * 1024, CHAT_ATTACHMENT_MAX_BYTES)
+CHAT_ATTACHMENT_MAX_TOTAL_BASE64_BYTES = (
+  (CHAT_ATTACHMENT_MAX_TOTAL_BYTES + 2) // 3
+) * 4
 _CHAT_ATTACHMENT_NAME_RE = re.compile(r"^[a-z][a-z0-9._-]{0,127}$")
 _CHAT_ATTACHMENT_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _CHAT_ATTACHMENT_MEDIA_TYPES_BY_SUFFIX = {
@@ -539,6 +606,14 @@ _CHAT_ATTACHMENT_MEDIA_TYPES_BY_SUFFIX = {
   ".json": "application/json",
   ".csv": "text/csv",
   ".tsv": "text/tab-separated-values",
+  ".html": "text/html",
+  ".htm": "text/html",
+  ".xml": "application/xml",
+  ".yaml": "application/yaml",
+  ".yml": "application/yaml",
+  ".pdf": "application/pdf",
+  ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
 }
 
 
@@ -547,7 +622,7 @@ def _expected_attachment_input_name(index: int) -> str:
 
 
 class ChatAttachmentV1(BaseModel):
-  """Closed first-cohort exact UTF-8 attachment envelope."""
+  """Closed current-turn attachment envelope supporting UTF-8 text and base64 binaries."""
 
   model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -555,12 +630,11 @@ class ChatAttachmentV1(BaseModel):
   input_name: str
   display_name: str
   media_type: str
-  encoding: Literal["utf-8"]
+  encoding: Literal["utf-8", "base64"] = "utf-8"
   content_bytes: int = Field(gt=0, le=CHAT_ATTACHMENT_MAX_BYTES)
   content_sha256: str
   content_b64: str = Field(min_length=4, max_length=CHAT_ATTACHMENT_MAX_BASE64_BYTES)
   _decoded_content: bytes = PrivateAttr(default=b"")
-
   @field_validator("input_name")
   @classmethod
   def _validate_input_name(cls, value: str) -> str:
@@ -624,10 +698,13 @@ class ChatAttachmentV1(BaseModel):
       raise ValueError("content_b64 is not canonical base64")
     if len(decoded) != self.content_bytes:
       raise ValueError("content_bytes does not match decoded content")
-    try:
-      decoded.decode("utf-8")
-    except UnicodeDecodeError as exc:
-      raise ValueError("attachment content must be valid UTF-8") from exc
+    if len(decoded) > CHAT_ATTACHMENT_MAX_BYTES:
+      raise ValueError("attachment exceeds the per-file byte limit")
+    if self.encoding == "utf-8":
+      try:
+        decoded.decode("utf-8")
+      except UnicodeDecodeError as exc:
+        raise ValueError("attachment content must be valid UTF-8") from exc
     if hashlib.sha256(decoded).hexdigest() != self.content_sha256:
       raise ValueError("content_sha256 does not match decoded content")
     self._decoded_content = decoded
@@ -655,6 +732,21 @@ class InvestmentArtifactSelection(BaseModel):
     return value
 
 
+class ChoiceCardSelection(BaseModel):
+  """Structured 1-click choice-card decision submitted alongside a user chat turn (w-9fd71d §3.4)."""
+
+  model_config = ConfigDict(extra="forbid", frozen=True)
+
+  block_id: str | None = Field(default=None, min_length=1, max_length=256)
+  ui_blocks_id: str | None = Field(default=None, min_length=1, max_length=256)
+  decision_kind: str = Field(min_length=1, max_length=128)
+  options: tuple[Dict[str, Any], ...] = Field(min_length=2)
+  hank_recommended_option_id: str = Field(min_length=1, max_length=128)
+  human_chosen_option_id: str = Field(min_length=1, max_length=128)
+  chosen_note: str | None = Field(default=None, max_length=4_000)
+  context: Any = None
+
+
 class ChatRequest(BaseModel):
   """Request body for `POST /chat`.
 
@@ -677,6 +769,7 @@ class ChatRequest(BaseModel):
   ui_blocks_contract: UiBlocksContractPin | None = None
   attachments: tuple[ChatAttachmentV1, ...] = ()
   investment_artifact_selection: InvestmentArtifactSelection | None = None
+  choice_card_selection: ChoiceCardSelection | None = None
   drain_trailing: bool = False
   _commercial_work_start: "CommercialWorkStartContext | None" = PrivateAttr(
     default=None
@@ -693,10 +786,16 @@ class ChatRequest(BaseModel):
   # False only for a read-only composition (open_direct_turn claim_active_turn=False):
   # the runtime build then captures no root or job onto the session.
   _claims_turn: bool = PrivateAttr(default=True)
+  # The surface the turn's tool answer is asked for when it is not the channel's own.
+  _tool_surface: str | None = PrivateAttr(default=None)
 
   @property
   def claims_turn(self) -> bool:
     return self._claims_turn
+
+  @property
+  def tool_surface(self) -> str | None:
+    return self._tool_surface
 
   @property
   def selection_snapshot(self) -> SelectionSnapshot | None:
@@ -885,8 +984,11 @@ class ChatTurnInputs:
     default=None,
     repr=False,
   )
-  commercial_dispatch_owner: object | None = field(default=None, repr=False)
   claims_turn: bool = True
+  # The surface the turn's tool answer is asked for, when it is not the
+  # session's channel's own (the capability read's `?surface=`); set by the
+  # gateway's own routes, never read from a client's context.
+  tool_surface: str | None = None
 
 
 @dataclass(frozen=True)
@@ -916,6 +1018,7 @@ class ToolResultRequest(BaseModel):
   nonce: str
   result: Optional[Dict[str, Any]] = None
   error: Optional[Dict[str, Any]] = None
+  model_version: Optional[Dict[str, Any]] = None
 
 
 class ToolApprovalRequest(BaseModel):
@@ -926,6 +1029,7 @@ class ToolApprovalRequest(BaseModel):
   approved: bool
   allow_tool_type: bool = False
   reason: str | None = None
+  passkey_assertion: Dict[str, Any] | None = None
 
   @field_validator("reason")
   @classmethod
@@ -962,6 +1066,11 @@ class ChatRuntime:
     post_runner_init: Optional callback invoked after runner construction.
     compaction_trigger: Optional token threshold for provider-side compaction.
     compaction_instructions: Optional provider-specific compaction instructions.
+    tool_answer: The turn's tool-availability answer, computed once where the
+      turn is composed.
+    answer_tool_definitions: Callback returning the provider definition of every
+      tool in ``tool_answer.available`` by tool id (not only the array's tools);
+      the tool door and the capability read render from it.
   """
 
   system_prompt: SystemPrompt
@@ -982,6 +1091,8 @@ class ChatRuntime:
   compaction_instructions: str | None = None
   purpose: str | None = None
   turn_context_message: Optional[str] = None
+  tool_answer: Any | None = None
+  answer_tool_definitions: Callable[[], Dict[str, Dict[str, Any]]] | None = None
   _disconnect_called: bool = field(default=False, init=False, repr=False)
 
   def __post_init__(self) -> None:
@@ -1055,7 +1166,6 @@ class RequestContext:
 
   session: GatewaySession
   event_log: EventLog
-  request_approval: RequestApproval
   result_queue: asyncio.Queue
   mcp_client: Optional[McpClientManager]
   run_context: Any | None = None
@@ -1120,7 +1230,13 @@ class GatewayServerConfig:
       retained by the registry for root snapshots before launch admission.
     autonomous_skill_admission_policy_resolver: Trusted synchronous callback
       deriving the static resume fact and execution limits coherently for a
-      new skill admission. Resumed admissions inherit persisted facts.
+      new skill admission. Resumed admissions inherit persisted facts. A
+      skill name the adapter does not define is refused with
+      ``AutonomousLaunchAdmissionRefused``, the launch doors' typed refusal.
+    autonomous_launch_prewarm: Optional product callback the registry runs on
+      a daemon thread at each autonomous launch with the launch's typed
+      ticker, so the parent can refresh shared state the contained child only
+      reads. Never awaited: it can neither delay nor fail a launch.
     autonomous_api_dir: Optional application API directory containing the
       autonomous child entry point. Application identity is supplied separately
       through identity_resolver and mcp_user_key_lookup.
@@ -1172,6 +1288,10 @@ class GatewayServerConfig:
     batch_backend: Optional application-owned batch execution and persistence.
     operator_schedule_backend: Optional operator scheduler and jobs API.
       User-owned agent-run schedules do not require this backend.
+    tool_settings_store_for: Application-owned store of each tenant's tool
+      settings, named by storage id (`tool_settings_store.ToolSettingsStore`).
+      Without it `/control/tool-settings` answers 503
+      `tool_settings_store_not_configured`.
     identity_resolver: Optional canonical account identity resolver shared by
       interactive, control, and autonomous sessions.
     mcp_user_key_lookup: Application lookup for the exact MCP key passed into
@@ -1240,12 +1360,17 @@ class GatewayServerConfig:
   autonomous_skill_admission_policy_resolver: (
     AutonomousSkillAdmissionPolicyResolver | None
   ) = None
+  autonomous_launch_prewarm: Callable[[str | None], None] | None = None
+  # The jobs database the product mounts, resolved once at gateway start by its owner. The
+  # autonomous registry hands it, with its own run store, to each child as parent-only authority.
+  jobs_store_path: Path | None = None
   claim_signing_authority: GatewayClaimSigningAuthority | None = None
   channel_profile_allowlist: Mapping[str, frozenset[str]] | None = None
   build_chat_runtime: Optional[BuildChatRuntime] = None
   selected_content_admitter: SelectedContentAdmitter | None = None
   on_event: Optional[Callable[..., Any]] = None
   on_tool_result: Optional[Callable[..., Any]] = None
+  on_client_tool_result: Optional[Callable[..., Any]] = None
   on_usage: Optional[Callable[..., Any]] = None
   on_tool_timing: Optional[Callable[..., Any]] = None
   on_session_created: Optional[Callable[[GatewaySession, str, ChatInitRequest], None]] = None
@@ -1262,14 +1387,16 @@ class GatewayServerConfig:
   skill_application: object | None = None
   batch_backend: BatchBackend | None = None
   operator_schedule_backend: OperatorScheduleBackend | None = None
+  tool_settings_store_for: ToolSettingsStoreFor | None = None
   identity_resolver: Callable[..., Any] | None = None
-  mcp_user_key_lookup: Callable[[str, str | None], dict[str, Any] | None] | None = None
+  mcp_user_key_lookup: Callable[..., dict[str, Any] | None] | None = None
   audit_hmac_secret_resolver: Callable[[], bytes] = get_audit_hmac_secret
   audit_hmac_key_id_resolver: Callable[[], str] = get_audit_hmac_key_id
   tool_input_redactor: Optional[Callable[..., dict[str, Any]]] = None
   log_name: str = "gateway"
   prefix: str = "/api"
   autonomous_api_dir: Path | None = None
+  approval_continuation_owner: ApprovalContinuationOwner | None = None
   root_continue_hook: RootContinueHook | None = None
   workflow_continue_hook: WorkflowContinueHook | None = None
   child_continue_hook: ChildContinueHook | None = None

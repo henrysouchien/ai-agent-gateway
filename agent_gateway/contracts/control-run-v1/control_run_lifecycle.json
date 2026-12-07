@@ -9,7 +9,8 @@
     "completed",
     "failed",
     "interrupted",
-    "cancelled"
+    "cancelled",
+    "paused"
   ],
   "classification": {
     "starting": {
@@ -65,14 +66,17 @@
       "terminal": true,
       "resumable": true,
       "cancellable": false
+    },
+    "paused": {
+      "active": false,
+      "terminal": true,
+      "resumable": true,
+      "cancellable": false
     }
   },
   "chat_messageable_states": [
-    "starting",
-    "queued",
-    "waiting",
-    "running",
-    "approval_pending",
-    "completed"
+    "completed",
+    "failed",
+    "interrupted"
   ]
 }

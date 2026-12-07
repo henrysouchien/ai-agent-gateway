@@ -176,6 +176,13 @@ def active_skill_admission_from_mapping(value: object) -> ActiveSkillAdmission:
   )
 
 
+def skill_admission_of_approval(skill: object) -> ActiveSkillAdmission | None:
+  """The admission an approval request was asked under, from its stored `skill`; None when it names none."""
+  if skill is None:
+    return None
+  return active_skill_admission_from_mapping({"skill_name": skill, "execution_limits": {}})
+
+
 def autonomous_skill_admission_policy_to_mapping(
   value: AutonomousSkillAdmissionPolicy,
 ) -> dict[str, object]:
@@ -218,6 +225,7 @@ __all__ = [
   "autonomous_skill_admission_policy_from_mapping",
   "autonomous_skill_admission_policy_to_mapping",
   "reconcile_skill_admission",
+  "skill_admission_of_approval",
   "skill_execution_limits_from_mapping",
   "skill_execution_limits_to_mapping",
 ]

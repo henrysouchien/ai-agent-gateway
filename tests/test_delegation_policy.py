@@ -29,6 +29,9 @@ from agent_gateway.approval_store import SQLiteApprovalStore
 from agent_gateway.single_user_policy import SingleUserApprovalPolicy
 
 
+from gateway_test_support.approval_policy_test_support import launching_under
+
+
 def _run(awaitable: Any) -> Any:
   return asyncio.run(awaitable)
 
@@ -169,7 +172,8 @@ def test_delegated_money_boundary_ignores_a_matching_persistent_grant(tmp_path: 
     assert delegated_decision.outcome == "request_user_approval"
     assert delegated_decision.allow_persistent_grant is False
 
-  _run(_case())
+  with launching_under("approve_all"):
+    _run(_case())
 
 
 def test_resolve_policy_wraps_default_and_keeps_the_money_boundary_human(
@@ -216,7 +220,8 @@ def test_resolve_policy_wraps_default_and_keeps_the_money_boundary_human(
 
     assert decision.outcome == "request_user_approval"
 
-  _run(_case())
+  with launching_under("approve_all"):
+    _run(_case())
 
 
 def test_delegated_money_boundary_asks_and_portfolio_config_does_not() -> None:
@@ -242,7 +247,8 @@ def test_delegated_money_boundary_asks_and_portfolio_config_does_not() -> None:
       "irreversible": "request_user_approval",
     }
 
-  _run(_case())
+  with launching_under("approve_all"):
+    _run(_case())
 
 
 def test_code_execute_does_not_ask_in_either_approval_mode() -> None:
@@ -261,7 +267,7 @@ def test_code_execute_does_not_ask_in_either_approval_mode() -> None:
     )
     outcomes: dict[str, str] = {}
     for mode in ("approve_all", "ask_all"):
-      with pin_approval_settings(ApprovalSettings(mode, False)):
+      with pin_approval_settings(ApprovalSettings(mode)):
         decision = await policy.decide(
           payload=payload,
           request=request,

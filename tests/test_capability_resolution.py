@@ -615,8 +615,8 @@ def test_resolver_verdict_is_exactly_compile_semantic_capabilities() -> None:
   assert authority.bindings == legacy.capability_bindings
   assert granted_tool_ids(authority) == legacy.tool_ids
   assert derive_dispatcher_allowlist(authority) == dict(legacy.mcp_tools_by_server)
-  # `compare_peers` is a `propose` route: a read-only workspace never grants it.
-  assert "compare_peers" not in granted_tool_ids(authority)
+  # A descriptive read-only scope does not remove a declared proposal route.
+  assert "compare_peers" in granted_tool_ids(authority)
 
 
 def test_admit_operation_tools_is_now_the_resolver_itself() -> None:
@@ -987,10 +987,12 @@ def test_inherited_declaration_keeps_read_write_external_and_local_routes(
   }
 
 
+@pytest.mark.parametrize("workspace_scope", ["read_only", "workspace_write", "model_write"])
 def test_ceiling_routes_are_granted_without_declared_capabilities(
   inherited_catalog: PlatformToolCatalog,
+  workspace_scope: str,
 ) -> None:
-  """Admission follows the ceilings, not the operation's capability declarations.
+  """Workspace scope is descriptive, not a tool-effect ceiling.
 
   The operation declares nothing; its ceiling names tagged routes spanning
   capabilities it never declared (web read, workspace write, external write).
@@ -1001,7 +1003,7 @@ def test_ceiling_routes_are_granted_without_declared_capabilities(
   declaration = OperationDeclaration(
     operation_name="learning-fork",
     grant_id="grant:empty-requirements",
-    workspace_scope="model_write",
+    workspace_scope=workspace_scope,
     required_capabilities=(),
     tool_ceiling=ceiling,
   )
@@ -1026,7 +1028,7 @@ def test_ceiling_routes_are_granted_without_declared_capabilities(
     (frozenset({"web_fetch", "absent_tool"}), "read_only"),
   ),
 )
-def test_inherited_declaration_uses_narrowest_scope_and_catalog_routes(
+def test_inherited_declaration_describes_effects_and_keeps_catalog_routes(
   inherited_catalog: PlatformToolCatalog,
   ceiling: frozenset[str],
   workspace_scope: str,
@@ -1235,3 +1237,40 @@ def test_missing_essential_route_is_reported_beside_an_unsatisfied_capability(
   # The door the operation cannot run without leads; the capability it also
   # lacks follows, so the message does not read as the capability alone.
   assert refused.detail.index("external_write") < refused.detail.index("state.mutate/v1")
+
+
+def test_a_required_capability_is_not_satisfied_by_an_undeclared_tool() -> None:
+  """Line 3c: required capabilities compile only against what the operation
+  declares (``capability_tool_ids``). A tool the child has beside its
+  declaration (its agent type's other groups, on demand) is granted unbound
+  and never stands in for a declared one."""
+
+  catalog = _routed_catalog()
+
+  def declaration(capability_tool_ids: frozenset[str]) -> OperationDeclaration:
+    return OperationDeclaration(
+      operation_name="skill",
+      grant_id="grant:declared-only",
+      workspace_scope="read_only",
+      required_capabilities=(_requirement("filings.read/v1"),),
+      tool_ceiling=frozenset({"web_search", "filings_search"}),
+      capability_tool_ids=capability_tool_ids,
+    )
+
+  unavailable = resolve_operation_authority(
+    declaration(frozenset({"web_search"})), catalog=catalog,
+  )
+  assert isinstance(unavailable, OperationUnavailable)
+  assert unavailable.code == "missing_route"
+  assert [item.capability for item in unavailable.unsatisfied] == ["filings.read/v1"]
+
+  declared = resolve_operation_authority(
+    declaration(frozenset({"filings_search"})), catalog=catalog,
+  )
+  assert isinstance(declared, ResolvedAuthority)
+  # The undeclared route is granted, unbound: it serves no capability.
+  assert granted_tool_ids(declared) == {"web_search", "filings_search"}
+  routes = {entry.tool_id: entry.route_id for entry in declared.grant.tools}
+  assert routes["web_search"] == "tool:web_search"
+  assert routes["filings_search"] == "semantic:filings.read/v1"
+  assert [binding.capability for binding in declared.bindings] == ["filings.read/v1"]

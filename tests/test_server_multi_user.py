@@ -644,6 +644,7 @@ def _resolver_result_for(user_id: str, *, channel: str = "excel") -> ResolverRes
   return ResolverResult(
     user_id=user_id,
     channel=channel,
+    signed_in_person=channel != "mcp",
     auth_config=_auth_config_for(user_id),
     credential_principal="user",
     risk_user_id=abs(hash(user_id)) % 10_000 + 1,
@@ -773,7 +774,7 @@ def test_channel_profile_allowlist_rejects_disallowed_session_channel_profile(mo
   assert response.json()["detail"] == "Profile 'analyst' is not permitted on channel 'x'"
   assert captured_requests == []
   session = app.state.auth.session_store.get_session(init_response["session_id"])
-  assert session.stream_active is False
+  assert session.turn_phase() == "idle"
   assert session.active_turn is None
   assert subscriber_calls == []
 
@@ -917,6 +918,7 @@ def test_chat_turn_keeps_bound_auth_immutable_without_mid_attempt_refresh() -> N
     return ResolverResult(
       user_id=init_request.user_id,
       channel="web",
+      signed_in_person=True,
       auth_config=AuthConfig.from_dict(
         {
           "provider": "anthropic",
@@ -1051,9 +1053,10 @@ def test_chat_event_log_defers_terminal_close_without_client_flag() -> None:
     )
 
   session = app.state.auth.session_store.get_session(init_response["session_id"])
-  assert session.active_turn is not None
-  assert session.active_turn.event_log.defer_terminal_close is True
-  assert session.active_turn.event_log.closed is True
+  replayable = session.replayable_turn()
+  assert replayable is not None
+  assert replayable.event_log.defer_terminal_close is True
+  assert replayable.event_log.closed is True
 
 
 def test_chat_late_dispatch_failure_logs_traceback(caplog) -> None:
@@ -1239,6 +1242,7 @@ def test_auth_config_to_dict_is_called_before_create_session_boundary() -> None:
     return ResolverResult(
       user_id="alice",
       channel="excel",
+      signed_in_person=True,
       auth_config=tracked,
       credential_principal="service",
       allow_service_for_interactive=True,

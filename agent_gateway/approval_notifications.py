@@ -5,6 +5,7 @@ import inspect
 import json
 import os
 import re
+import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
@@ -16,13 +17,24 @@ from .production_identity import require_production_runtime
 
 ApprovalNotificationChannel = Literal["telegram", "email", "push"]
 ApprovalNotificationState = Literal[
+  "owed",
   "pending",
+  "dispatching",
   "sent",
+  "failed_retryable",
+  "delivery_unknown",
+  "closed",
   "skipped_no_destination",
   "skipped_policy",
-  "failed_retryable",
-  "failed_terminal",
 ]
+
+
+class NotificationNotSent(Exception):
+  """The request provably never left: the row may be sent again."""
+
+
+class NotificationRefused(Exception):
+  """The provider answered and refused: the row may be sent again."""
 
 PUBLIC_APPROVAL_NOTIFICATION_CHANNELS = frozenset({"telegram", "email", "push"})
 
@@ -141,13 +153,15 @@ def build_env_telegram_approval_notification_sender(env: dict[str, str] | None =
   async def _sender(row: dict[str, Any]) -> None:
     # A held send fails the outbox row as ProductionSendHeld (retryable from a
     # production runtime) before any destination is read.
+    # Raising here, before any request is built, is the one failure that proves nothing was
+    # sent. Everything after `_post` starts is unconfirmed unless the provider's body says so.
     require_production_runtime("telegram")
     if row.get("channel") != "telegram":
-      raise RuntimeError("approval notification channel has no configured sender")
+      raise NotificationNotSent("approval notification channel has no configured sender")
     destination = str(row.get("destination") or "").strip()
     message = str(row.get("message") or "").strip()
     if not destination or not message:
-      raise RuntimeError("approval notification row is missing destination or message")
+      raise NotificationNotSent("approval notification row is missing destination or message")
     data = urllib.parse.urlencode(
       {
         "chat_id": destination,
@@ -161,8 +175,26 @@ def build_env_telegram_approval_notification_sender(env: dict[str, str] | None =
       request = urllib.request.Request(url, data=data, method="POST")
       # The urlopen timeout is the sole bound on this POST: the thread has no other
       # cancellation, so a hung Telegram endpoint would otherwise hold it forever.
-      with urllib.request.urlopen(request, timeout=10) as response:
-        response.read()
+      try:
+        with urllib.request.urlopen(request, timeout=10) as response:
+          body = response.read()
+      except urllib.error.HTTPError as exc:
+        # A parsed refusal is the provider's answer; any other HTTP error is unconfirmed.
+        try:
+          refusal = json.loads(exc.read())
+        except Exception:
+          raise exc
+        if isinstance(refusal, dict) and refusal.get("ok") is False:
+          raise NotificationRefused(str(refusal.get("description") or exc.code)[:200]) from exc
+        raise exc
+      try:
+        answer = json.loads(body)
+      except Exception as exc:
+        raise ValueError("unreadable provider answer") from exc
+      if not isinstance(answer, dict) or answer.get("ok") is not True:
+        if isinstance(answer, dict) and answer.get("ok") is False:
+          raise NotificationRefused(str(answer.get("description") or "refused")[:200])
+        raise ValueError("unreadable provider answer")
 
     await asyncio.to_thread(_post)
 
@@ -206,6 +238,8 @@ __all__ = [
   "ApprovalNotificationDestinationResolver",
   "ApprovalNotificationSender",
   "ApprovalNotificationState",
+  "NotificationNotSent",
+  "NotificationRefused",
   "PUBLIC_APPROVAL_NOTIFICATION_CHANNELS",
   "approval_notification_policy_for_request",
   "build_decision_url",

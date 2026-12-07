@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Tuple
 
 from ..child_environment import CODE_EXECUTE_ENVIRONMENT, filter_child_environment
-from ._config import CodeExecutionConfig
+from ._config import CodeExecutionConfig, configured_host_wait_ms
 
 if TYPE_CHECKING:
   from ._backends import ExecutionBackend
@@ -108,11 +108,15 @@ def _host_wait_ms_input(
   tool_input: Dict[str, Any],
   config: CodeExecutionConfig,
 ) -> Tuple[Optional[int], Optional[Dict[str, Any]]]:
-  """The recorded host-wait operand: echoed on the result, never armed as a wait."""
-  default = config.default_host_wait_ms
-  if "host_wait_ms" not in tool_input and default is None:
-    return None, None
-  return _integer_input(tool_input, "host_wait_ms", default=0 if default is None else default)
+  """The host-wait operand: echoed on the result and the wall bound of each nested host/MCP call.
+
+  Absence uses a positive configured default, or None so the call-bound owner
+  applies `DEFAULT_CALL_HOST_WAIT_MS`. A present ``0`` or negative value is
+  refused here; it is not echoed and then replaced.
+  """
+  if "host_wait_ms" not in tool_input:
+    return configured_host_wait_ms(config.default_host_wait_ms), None
+  return _integer_input(tool_input, "host_wait_ms", default=1, minimum=1)
 
 
 def _truncate_text(text: str, max_bytes: int) -> Tuple[str, bool]:

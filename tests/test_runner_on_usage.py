@@ -110,7 +110,7 @@ def test_compaction_event_seam_counts_once_rearms_and_shares_root_total() -> Non
 
     summary = await aggregator.snapshot()
     assert summary.compaction_count == 2
-    assert parent._context_pressure_next_reminder_pct == 60
+    assert parent._context_pressure_next_reminder_pct == 70
     assert child._context_pressure_next_reminder_pct == 50
     assert [
       entry.event["type"]
@@ -1305,6 +1305,147 @@ def test_portable_compaction_cost_keeps_request_tiers_separate(tmp_path: Path) -
   assert assistant_messages[0].event["usage"]["estimated_cost"] == pytest.approx(2.85)
 
 
+def _summary_attempt_runner(
+  provider: ModelProvider, tmp_path: Path, usage_events: list[UsageEvent],
+) -> tuple[AgentRunner, EventLog, AgentSessionLog]:
+  event_log = EventLog()
+  durable_log = AgentSessionLog(path=tmp_path / "summary-attempts.jsonl")
+  runner = AgentRunner(
+    event_log=event_log,
+    dispatcher=_make_dispatcher(event_log),
+    session_id="sess-summary-attempts",
+    capability_execution=stub_bound_capability_execution(
+      provider=provider, model="gpt-6-astra", effort="low", auth_config={"api_key": "k"},
+    ),
+    on_usage=usage_events.append,
+    agent_session_log=durable_log,
+    compaction_trigger=24_000,
+    user_id="alice",
+    billing_mode="byok",
+    rate_table_version="2026-09-11",
+  )
+  return runner, event_log, durable_log
+
+
+_SUMMARY_TEXT = "<summary>" + "Keep the prior research and continue the task. " * 10 + "</summary>"
+
+
+def test_reasoning_allowance_retry_prices_each_summary_request_under_its_own_tier(tmp_path: Path) -> None:
+  # Two 150k-prompt summary requests are each below gpt-6-astra's 272,001-token
+  # tier; their 300k sum is not one request and is never priced as one.
+  priced_provider = CodexProvider()
+
+  class _ReasoningSummaryProvider(_UsageProvider):
+    name = "codex"
+
+    def __init__(self) -> None:
+      self.calls = 0
+
+    def get_model_info(self, model: str) -> ModelInfo:
+      return replace(priced_provider.get_model_info(model), context_window=30_000)
+
+    async def stream(self, client: Any, params: dict[str, Any]):
+      self.calls += 1
+      if self.calls == 1:
+        yield StreamEvent(type="message_start", input_tokens=150_000)
+        yield StreamEvent(type="thinking_delta", thinking_text="Plan the summary. " * 20)
+        yield StreamEvent(type="text_delta", text="<summary>")
+        yield StreamEvent(type="usage_update", output_tokens=8_192)
+        yield StreamEvent(type="message_end", stop_reason="max_tokens")
+        return
+      text = _SUMMARY_TEXT if self.calls == 2 else "Research complete."
+      yield StreamEvent(type="message_start", input_tokens=150_000 if self.calls == 2 else 15_000)
+      yield StreamEvent(type="text_delta", text=text)
+      yield StreamEvent(type="text_end", raw_block={"type": "text", "text": text})
+      yield StreamEvent(type="usage_update", output_tokens=1_000)
+      yield StreamEvent(type="message_end", stop_reason="end_turn")
+
+  usage_events: list[UsageEvent] = []
+  provider = _ReasoningSummaryProvider()
+  runner, event_log, durable_log = _summary_attempt_runner(provider, tmp_path, usage_events)
+
+  _run(runner.run(messages=[{"role": "user", "content": "Earlier research. " * 6_000}]))
+
+  assert provider.calls == 3
+  assert [(event.input_tokens, event.output_tokens) for event in usage_events] == [
+    (150_000, 8_192), (150_000, 1_000), (15_000, 1_000),
+  ]
+  # Base rates ($10 in, $50 out per Mtok) for each request, never the tier's.
+  assert [event.cost_usd for event in usage_events] == pytest.approx([1.9096, 1.55, 0.20])
+  completion = next(entry.event for entry in event_log.entries if entry.event.get("type") == "stream_complete")
+  assert completion["usage"]["estimated_cost"] == pytest.approx(3.6596)
+  summaries, _ = _run(durable_log.query(event_types={"summary"}, order="asc"))
+  (summary,) = summaries
+  assert summary.event["usage"]["output_tokens"] == 1_000
+  assert [usage["output_tokens"] for usage in summary.event["earlier_attempt_usages"]] == [8_192]
+
+
+def test_reasoning_allowance_retry_on_another_provider_prices_the_first_request_as_its_own(
+  tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  # The first summary request was served by Anthropic; the retry failed over to
+  # Codex. Each request is priced and published under the bind that served it.
+  import agent_gateway.server_compaction as server_compaction
+  from agent_gateway.provider_summarize import ProviderSummarizeResult
+  from model_authority.current import INITIAL_MODEL_REGISTRY
+
+  priced_provider = CodexProvider()
+
+  class _MainTurnProvider(_UsageProvider):
+    name = "codex"
+
+    def get_model_info(self, model: str) -> ModelInfo:
+      return replace(priced_provider.get_model_info(model), context_window=30_000)
+
+    async def stream(self, client: Any, params: dict[str, Any]):
+      yield StreamEvent(type="message_start", input_tokens=15_000)
+      yield StreamEvent(type="text_delta", text="Research complete.")
+      yield StreamEvent(type="text_end", raw_block={"type": "text", "text": "Research complete."})
+      yield StreamEvent(type="usage_update", output_tokens=1_000)
+      yield StreamEvent(type="message_end", stop_reason="end_turn")
+
+  anthropic_entry = INITIAL_MODEL_REGISTRY.require("anthropic.claude-sonnet-5-5")
+  attempts: list[int] = []
+
+  async def _summarize(*, capability_execution, max_tokens, **_kwargs):
+    attempts.append(max_tokens)
+    served = capability_execution.bind.to_json()
+    if len(attempts) == 1:
+      served = {
+        **served,
+        "provider": anthropic_entry.provider,
+        "model_key": anthropic_entry.key,
+        "upstream_model": anthropic_entry.upstream_model,
+        "adapter": anthropic_entry.adapter,
+      }
+      return ProviderSummarizeResult(
+        text="<summary>",
+        usage={**empty_usage_totals(), "input_tokens": 100_000, "output_tokens": 8_192, "capability_bind": served},
+        stop_reason="max_tokens",
+        saw_reasoning=True,
+        max_tokens=max_tokens,
+      )
+    return ProviderSummarizeResult(
+      text=_SUMMARY_TEXT,
+      usage={**empty_usage_totals(), "input_tokens": 100_000, "output_tokens": 1_000, "capability_bind": served},
+      stop_reason="end_turn",
+      max_tokens=max_tokens,
+    )
+
+  monkeypatch.setattr(server_compaction, "provider_summarize", _summarize)
+  usage_events: list[UsageEvent] = []
+  runner, _event_log, _durable_log = _summary_attempt_runner(_MainTurnProvider(), tmp_path, usage_events)
+
+  _run(runner.run(messages=[{"role": "user", "content": "Earlier research. " * 6_000}]))
+
+  assert len(attempts) == 2
+  assert [(event.provider, event.model) for event in usage_events] == [
+    ("anthropic", anthropic_entry.upstream_model), ("codex", "gpt-6-astra"), ("codex", "gpt-6-astra"),
+  ]
+  # Sonnet 5.5 ($2 in, $10 out per Mtok) for the first request; Codex's rates for the rest.
+  assert [event.cost_usd for event in usage_events] == pytest.approx([0.28192, 1.05, 0.20])
+
+
 def test_runner_preserves_cumulative_typed_provider_unit_deltas(
   tmp_path: Path,
 ) -> None:
@@ -1814,9 +1955,9 @@ def test_native_compaction_block_counts_once_in_session_summary(
       system_chars=len(system_text),
       tools_chars=0,
       est_system_tokens=1,
-      est_messages_tokens=599,
+      est_messages_tokens=699,
       est_tools_tokens=0,
-      est_total_tokens=600,
+      est_total_tokens=700,
       message_count=len(messages),
       tool_count=len(tools),
     )
@@ -1841,7 +1982,7 @@ def test_native_compaction_block_counts_once_in_session_summary(
   assert summaries[0].compaction_count == 1
   assert provider.calls == 2
   assert all(
-    "Context at 60%" in str(tail)
+    "Context at 70%" in str(tail)
     for tail in provider.request_tails
   )
   assert sum(
@@ -2014,7 +2155,7 @@ def test_server_shutdown_cancels_active_turns_and_each_runner_delivers_its_sessi
   from fastapi.testclient import TestClient
 
   from agent_gateway import create_agent
-  from agent_gateway.session import SessionStream
+  from agent_gateway.session import SessionStream, SlotReservedOutcome
 
   summaries: list[SessionUsageSummary] = []
   streaming = threading.Event()
@@ -2043,7 +2184,9 @@ def test_server_shutdown_cancels_active_turns_and_each_runner_delivers_its_sessi
         rate_table_version="unknown",
       )
       task = asyncio.create_task(runner.run(messages=[{"role": "user", "content": "hello"}]))
-      session.active_turn = SessionStream(event_log=event_log, runner_task=task, session=session)
+      reserve = session.reserve_turn("chat")
+      assert isinstance(reserve, SlotReservedOutcome)
+      session.attach_turn(reserve.claim, SessionStream(event_log=event_log, runner_task=task, session=session))
 
     assert client.portal is not None
     client.portal.call(_start_turn)

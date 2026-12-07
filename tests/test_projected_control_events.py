@@ -10,6 +10,7 @@ import pytest
 from fastapi.routing import APIRoute
 from starlette.requests import Request
 
+from agent_gateway.autonomous_runner import AutonomousRegistry, AutonomousTask
 from agent_gateway.control_plane import events as events_module
 from agent_gateway.control_plane import batches as batches_module
 from agent_gateway.control_plane.events import build_events_router
@@ -116,6 +117,20 @@ def test_autonomous_replay_termination_uses_owner_and_process_fallback(
   assert events_module._autonomous_record_is_terminated(record) is expected
 
 
+def _task(**fields: Any) -> AutonomousTask:
+  # Only the record fields the events route reads; the owner's own reads run on it.
+  record = object.__new__(AutonomousTask)
+  for name, value in fields.items():
+    setattr(record, name, value)
+  return record
+
+
+def _registry(tasks: Mapping[str, AutonomousTask]) -> AutonomousRegistry:
+  registry = object.__new__(AutonomousRegistry)
+  registry._tasks = dict(tasks)
+  return registry
+
+
 async def _open_events(
   *,
   bus: UserEventBus,
@@ -133,7 +148,7 @@ async def _open_events(
     and not control_run_id.startswith("batch_")
   ):
     tasks = {
-      control_run_id: SimpleNamespace(
+      control_run_id: _task(
         task_id=control_run_id,
         control_run_id=control_run_id,
         owner_user_id="alice",
@@ -146,7 +161,7 @@ async def _open_events(
   app = SimpleNamespace(
     state=SimpleNamespace(
       user_event_bus=bus,
-      subprocess_registry=SimpleNamespace(_tasks=dict(tasks or {})),
+      subprocess_registry=_registry(tasks or {}),
     )
   )
   response = await _route(auth).endpoint(
@@ -380,7 +395,7 @@ def test_projected_stream_replays_rehydrated_autonomous_events_after_restart() -
   async def case() -> None:
     auth = _FakeAuth({"control-token": _session()})
     bus = UserEventBus()
-    rehydrated = SimpleNamespace(
+    rehydrated = _task(
       task_id="bg_7",
       control_run_id="run-1",
       user_id="alice",

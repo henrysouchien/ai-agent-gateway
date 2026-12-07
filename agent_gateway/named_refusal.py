@@ -6,6 +6,7 @@ from typing import Literal, Mapping
 NamedRefusalTransport = Literal[
   "busy",
   "conflict",
+  "forbidden",
   "invalid",
   "not_found",
   "unavailable",
@@ -15,6 +16,7 @@ NamedRefusalTransport = Literal[
 _TRANSPORT_STATUS: Mapping[NamedRefusalTransport, int] = {
   "busy": 429,
   "conflict": 409,
+  "forbidden": 403,
   "invalid": 422,
   "not_found": 404,
   "unavailable": 503,

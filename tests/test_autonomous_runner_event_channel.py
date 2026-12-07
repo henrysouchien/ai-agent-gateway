@@ -8,11 +8,13 @@ import json
 import os
 import signal
 import select
+import sqlite3
 import subprocess
 import sys
 import time
 from pathlib import Path
 from typing import Any
+from control_plane.manifest_helpers import read_run_manifest
 
 from dataclasses import replace
 import pytest
@@ -33,6 +35,7 @@ from agent_gateway.claim_signing_authority import (
 from model_authority.current import INITIAL_MODEL_REGISTRY, INITIAL_MODEL_SELECTION_POLICY
 
 from agent_gateway.approval_store import SQLiteApprovalStore
+from gateway_test_support.approval_policy_test_support import registry_launching_under
 from gateway_test_support.control_plane_identity import fake_identity_resolver, fake_mcp_user_key_lookup
 
 
@@ -139,7 +142,7 @@ def _registry(
     "-c",
     _CHILD_IMPORT_PREFIX + child_source,
   ]
-  return registry
+  return registry_launching_under(registry)
 
 
 async def _start(registry: AutonomousRegistry) -> dict[str, Any]:
@@ -312,11 +315,7 @@ def test_autonomous_start_uses_private_event_lifeline_and_lease_fds(
       json.loads(line)
       for line in events_path.read_text(encoding="utf-8").splitlines()
     ] == record.event_lines
-    manifest = json.loads(
-      (tmp_path / f"{payload['task_id']}.task.json").read_text(
-        encoding="utf-8"
-      )
-    )
+    manifest = read_run_manifest(tmp_path, payload['task_id'])
     assert manifest["events_path"] == str(events_path)
     lease_fd = captured["owner_lease_fd"]
     assert lease_fd in captured["pass_fds"]
@@ -826,7 +825,8 @@ class _BlockingTerminalBus:
       raise RuntimeError("durable delivery refused")
     await self.release_terminal.wait()
 
-  async def cleanup_run(self, _user_id: str, _control_run_id: str) -> None:
+  def finalize(self, _user_id: str, _control_run_id: str, *, incarnation: int | None = None) -> None:
+    _ = incarnation
     return None
 
 
@@ -970,7 +970,8 @@ class _ReadyBus:
     if event.get("type") == "ready":
       self.ready.set()
 
-  async def cleanup_run(self, _user_id: str, _control_run_id: str) -> None:
+  def finalize(self, _user_id: str, _control_run_id: str, *, incarnation: int | None = None) -> None:
+    _ = incarnation
     return None
 
 
@@ -1253,6 +1254,7 @@ def test_private_child_operands_are_cold_readable_before_publication(
           actual_child = registry._find_by_control_run_id(control_run_id)
           assert actual_child is not None
           binding, request = await cold._read_executable_binding_for_executor(
+            approval_id=event["approval_id"],
             job_id=actual_child.task_id,
             tool_call_id=event["tool_call_id"],
             nonce=event["nonce"],
@@ -1269,7 +1271,8 @@ def test_private_child_operands_are_cold_readable_before_publication(
           assert request.channel == "cli"
           observed.append(event)
 
-      async def cleanup_run(self, user_id, control_run_id) -> None:
+      def finalize(self, user_id, control_run_id, *, incarnation=None) -> None:
+        _ = user_id, control_run_id, incarnation
         return None
 
     registry = _registry(
@@ -1332,6 +1335,10 @@ def test_private_child_operands_are_cold_readable_before_publication(
     cold = SQLiteApprovalStore(store_path)
     for index in (1, 2):
       binding, request = await cold._read_executable_binding_for_executor(
+        approval_id=next(
+          event["approval_id"] for event in observed
+          if event["tool_call_id"] == f"private-call-{index}"
+        ),
         job_id=record.task_id,
         tool_call_id=f"private-call-{index}",
         nonce=f"original-private-nonce-{index}",
@@ -1359,7 +1366,7 @@ def test_private_child_operands_are_cold_readable_before_publication(
         public_bytes += path.read_bytes()
     assert b"private-canary" not in public_bytes
     assert b"private_executable_capture" not in public_bytes
-    assert b"private-canary" not in registry._manifest_path(record.task_id).read_bytes()
+    assert "private-canary" not in json.dumps(read_run_manifest(registry._log_dir, record.task_id))
 
   asyncio.run(case())
 
@@ -1371,7 +1378,6 @@ def test_private_child_operands_are_cold_readable_before_publication(
   ("credential_generation_ref", True),
   ("nonce", "different-from-public-nonce"),
   ("tool_name", "different-from-public-tool"),
-  ("approval_id", "different-from-public-approval"),
   ("tool_call_id", "different-from-public-call"),
 ])
 def test_private_capture_rejects_forged_child_identity_without_storing_request(
@@ -1388,14 +1394,34 @@ def test_private_capture_rejects_forged_child_identity_without_storing_request(
     payload = await _start(registry)
     status = await registry.wait(payload["task_id"], timeout_sec=60)
     assert status["state"] == "failed"
-    assert await store.get_by_tool_call_id("private-call-1") is None
     with store._connection() as conn:
+      assert conn.execute("SELECT COUNT(*) FROM approval_requests").fetchone()[0] == 0
       assert conn.execute("SELECT COUNT(*) FROM approval_executable_bindings").fetchone()[0] == 0
     assert "private-canary" not in json.dumps(status)
     record = registry._tasks[payload["task_id"]]
     assert not any(
       event.get("type") == "tool_approval_request" for event in record.event_lines or ()
     )
+
+  asyncio.run(case())
+
+
+def test_unmatched_private_capture_never_binds_another_ask(tmp_path: Path) -> None:
+  async def case() -> None:
+    store = SQLiteApprovalStore(tmp_path / "approvals.sqlite3")
+    source = _PRIVATE_CAPTURE_CHILD.replace(
+      "PRIVATE_PAYLOAD_OVERRIDE", "private['approval_id']='another-approval'",
+    ).replace("for index in (1,2):", "for index in (1,):")
+    registry = _registry(tmp_path / "runs", child_source=source, approval_store=store)
+    payload = await _start(registry)
+    status = await registry.wait(payload["task_id"], timeout_sec=60)
+    assert status["state"] == "failed"
+    assert await store.get("another-approval") is None
+    request = await store.get("private-approval-1")
+    assert request is not None and request.state == "denied"
+    with store._connection() as conn:
+      assert conn.execute("SELECT COUNT(*) FROM approval_executable_bindings").fetchone()[0] == 0
+    assert "private-canary" not in json.dumps(status)
 
   asyncio.run(case())
 
@@ -1415,8 +1441,10 @@ def test_private_capture_cannot_overwrite_pending_original_call(tmp_path: Path) 
     payload = await _start(registry)
     status = await registry.wait(payload["task_id"], timeout_sec=60)
     assert status["state"] == "failed"
-    assert await store.get_by_tool_call_id("private-call-1") is None
     with store._connection() as conn:
+      assert conn.execute(
+        "SELECT COUNT(*) FROM approval_requests WHERE tool_call_id = ?", ("private-call-1",),
+      ).fetchone()[0] == 0
       assert conn.execute("SELECT COUNT(*) FROM approval_executable_bindings").fetchone()[0] == 0
 
   asyncio.run(case())
@@ -1449,32 +1477,58 @@ def test_successor_result_frame_is_recorded_in_the_parent_ledger_by_the_drain(
   from agent_gateway.control_plane.autonomous_approval_delivery import (
     decided_approval_continuation,
   )
+  from agent_gateway.tool_availability import parse_tool_answer_record
+  from .test_autonomous_runner import _TOOL_ANSWER
 
   async def case() -> None:
     monkeypatch.setenv("AGENT_API_USER_CLAIM_HMAC_KEY", _HMAC_KEY)
     store = SQLiteApprovalStore(tmp_path / "approvals.sqlite3")
-    first_source = _PRIVATE_CAPTURE_CHILD.replace(
-      "PRIVATE_PAYLOAD_OVERRIDE", "pass",
-    ).replace("for index in (1,2):", "for index in (1,):")
+    first_source = (
+      _PRIVATE_CAPTURE_CHILD.replace("PRIVATE_PAYLOAD_OVERRIDE", "pass")
+      .replace("for index in (1,2):", "for index in (1,):")
+      .replace('"terminal_disposition":"completed"', '"terminal_disposition":"awaiting_approval"')
+    )
     registry = _registry(tmp_path / "runs", child_source=first_source, approval_store=store)
     parked = await _start(registry)
-    assert (await registry.wait(parked["task_id"], timeout_sec=60))["state"] == "completed"
+    assert (await registry.wait(parked["task_id"], timeout_sec=60))["state"] == "awaiting_approval"
     source = registry._tasks[parked["task_id"]]
-    request = await store.get_by_tool_call_id("private-call-1")
+    source.launch_tool_answer = parse_tool_answer_record(_TOOL_ANSWER, source="parked test run")
+    [approval_id] = [
+      event["approval_id"] for event in source.event_lines or ()
+      if event.get("type") == "tool_approval_request"
+    ]
+    request = await store.get(approval_id)
     assert request is not None
-    await store.transition_state(
-      request.approval_id, "approved", expected_state_version=request.state_version,
-      decider_id="owner-1", decider_role="owner",
+    assert request.tool_call_id == "private-call-1"
+    # The parked run keeps its ask open; the test models the owner's approval of it
+    # as a fresh web sign-in's decision: the one a money call executes on.
+    from agent_gateway.approval_policy import ApprovalVote
+    from gateway_test_support.trade_decision_support import promote_money_call_action_grade
+    await store.record_vote(
+      request.approval_id,
+      ApprovalVote(
+        vote_id=f"vote-{request.approval_id}",
+        approval_id=request.approval_id,
+        decider_id="owner-1",
+        decider_role="owner",
+        decision="approved",
+        decision_reason=None,
+        decided_at=request.requested_at,
+        caller_kind="human",
+        decider_signed_in=True,
+      ),
     )
+    promote_money_call_action_grade(store.path, request.approval_id)
     binding, decision = await store._read_executable_binding_for_executor(
+      approval_id=request.approval_id,
       job_id=source.task_id, tool_call_id="private-call-1",
       nonce="original-private-nonce-1", tenant_storage_id="owner-1",
     )
-    signed = decided_approval_continuation(
+    decided = decided_approval_continuation(
       parked={"session_log_path": None, "pack_cursor": None},
       binding=binding, decision=decision,
     )
-    assert isinstance(signed, dict)
+    assert not isinstance(decided, str)
     registry._build_cmd = lambda **_kwargs: [
       sys.executable, "-c", _CHILD_IMPORT_PREFIX + _COMPLETED_RESULT_CHILD,
     ]
@@ -1484,12 +1538,77 @@ def test_successor_result_frame_is_recorded_in_the_parent_ledger_by_the_drain(
       role="owner", profile="analyst", mode="task",
       task="event channel integration", user_id="owner-1",
       user_email="owner@example.test", owner_user_id="owner-1",
-      resumed_from=source.control_run_id, approval_continuation=signed,
+      resumed_from=source.control_run_id, approval_continuation=decided.signed,
+      approval_claim_token=decided.claim_token,
     )
     status = await registry.wait(resumed["task_id"], timeout_sec=60)
     assert status["state"] == "completed"
     assert await store._read_completed_executable_result_for_executor(
       binding=binding,
     ) == ({"placed": 1}, None)
+
+  asyncio.run(case())
+
+
+_OPERATOR_PAUSED_CHILD = """
+import json,os,time
+from pathlib import Path
+from agent_gateway.autonomous_event_channel import (
+  AUTONOMOUS_EVENT_CHANNEL_FD_ENV,
+  adopt_inherited_autonomous_event_channel,
+)
+envelope_path=Path(os.environ["AGENT_AUTONOMOUS_CAPABILITY_ENVELOPE_FILE"])
+envelope=json.loads(envelope_path.read_text(encoding="utf-8"))
+go=envelope_path.with_name(envelope["task_id"] + ".pause-go")
+deadline=time.time()+15
+while not go.exists():
+    if time.time()>deadline:
+        raise SystemExit("owner pause not recorded")
+    time.sleep(0.01)
+channel=adopt_inherited_autonomous_event_channel(
+  int(os.environ[AUTONOMOUS_EVENT_CHANNEL_FD_ENV]),
+  channel_id=envelope["channel_id"],
+)
+channel.start(timeout_seconds=20)
+channel.send_event(
+  {"type":"operator_pause","reason":"operator_pause","safe_boundary":"before_turn"},
+  timeout_seconds=20,
+)
+channel.complete(
+  {"type":"stream_complete","terminal_disposition":"interrupted","reason":"operator_pause"},
+  timeout_seconds=20,
+)
+"""
+
+
+def test_acknowledged_operator_pause_terminal_settles_the_run_paused(
+  monkeypatch,
+  tmp_path: Path,
+) -> None:
+  from agent_gateway.control_plane.runs_helpers import _autonomous_run_from_task
+
+  async def case() -> None:
+    monkeypatch.setenv("AGENT_API_USER_CLAIM_HMAC_KEY", _HMAC_KEY)
+    registry = _registry(tmp_path, child_source=_OPERATOR_PAUSED_CHILD)
+    payload = await _start(registry)
+    record = registry._tasks[payload["task_id"]]
+    assert await registry.pause(record.task_id) == "requested"
+    (tmp_path / f"{payload['task_id']}.pause-go").write_text("1", encoding="utf-8")
+    status = await registry.wait(payload["task_id"], timeout_sec=20)
+    record = registry._tasks[payload["task_id"]]
+
+    assert status["state"] == "paused"
+    assert record.error is None
+    assert record.event_channel_acknowledgement is not None
+    run = _autonomous_run_from_task(record, registry=registry, pending_approval_refs=[])
+    assert run.state == "paused"
+    assert run.terminal_receipt is not None
+    assert run.terminal_receipt.disposition == "paused"
+    manifest = read_run_manifest(tmp_path, payload['task_id'])
+    assert manifest["state"] == "paused"
+    await registry.shutdown(grace_sec=0.1)
+
+    rehydrated = _registry(tmp_path, child_source=_OPERATOR_PAUSED_CHILD)
+    assert rehydrated._tasks[payload["task_id"]].state == "paused"
 
   asyncio.run(case())

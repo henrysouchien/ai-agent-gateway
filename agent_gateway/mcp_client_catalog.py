@@ -12,27 +12,10 @@ from .tool_definition import (
 
 
 _MCP_TOOL_DESCRIPTION_GUIDANCE: dict[str, str] = {
-  "filings_search": (
-    "Argument guidance: scope and page a search instead of rewording it. To search one filing, pass "
-    "document_id copied from a filings_search hit or filings_list; to search one section, pass section "
-    "(a hit's section or section_id). When a response has has_more=true, call its next_call (the same "
-    "arguments plus cursor) until has_more is false; total_matches counts every matching section. For the "
-    "newest filings first pass order='newest' instead of guessing date_from. hits_per_section (1-5) "
-    "returns more match windows from one long section."
-  ),
-  "transcripts_search": (
-    "Argument guidance: scope and page a search instead of rewording it. To search one call, pass "
-    "document_id copied from a transcripts_search hit or transcripts_list. When a response has "
-    "has_more=true, call its next_call (the same arguments plus cursor) until has_more is false; "
-    "total_matches counts every matching speaker turn. For the newest calls first pass order='newest' "
-    "instead of guessing date_from. hits_per_section (1-5) returns more match windows from one long turn. "
-    "Each hit names speaker_name, speaker_role and turn, and carries offset_frame='document'."
-  ),
   "filings_read": (
     "Argument guidance: read from corpus search/list results only. Copy document_id and section "
     "from filings_search or filings_list results. For text windows, copy char_start/char_end from "
-    "filings_search hits and set offset_frame='document'; omit offsets if uncertain, but a read with "
-    "no window over about 60,000 characters is refused with a next_call, so name a section. Follow a "
+    "filings_search hits and set offset_frame='document'; omit offsets if uncertain. Follow a "
     "result's continuation.next_call to read the next window. Do not invent "
     "or normalize section names such as 'Notes to Consolidated Financial Statements' or "
     "'Part I, Item 8'; use the exact returned section, or omit section/offsets and rediscover with "
@@ -45,73 +28,33 @@ _MCP_TOOL_DESCRIPTION_GUIDANCE: dict[str, str] = {
     "char_start, char_end and offset_frame ('document'); pass offset_frame='document' with hit offsets "
     "even when a hit omits it. With no window, read one "
     "section instead: the only supported section values are prepared_remarks and qa; omit section if "
-    "uncertain, but a read with no window over about 60,000 characters is refused with a next_call. "
+    "uncertain. "
     "Follow a result's continuation.next_call to read the next window. Do not use filings_read for "
     "transcript document_ids."
   ),
-  "filings_outline": (
-    "Argument guidance: copy document_id from filings_search or filings_list results. Use the outline "
-    "to find where a topic sits instead of searching blind or paging by hand: it lists each section "
-    "with a section_id and char_start/char_end. Then read it with filings_read(document_id, "
-    "section=<section_id>), or read part of a section by copying char_start/char_end from the "
-    "outline and setting offset_frame='document'. depth=2 also lists the headings and note titles "
-    "inside each section with their own char_start/char_end. The outline holds no filing text and "
-    "is not a citation source: cite from the read. Do not pass transcript document_ids such as "
-    "fmp_transcripts:*; use transcripts_outline for transcripts."
-  ),
-  "transcripts_outline": (
-    "Argument guidance: copy document_id from transcripts_search or transcripts_list results. Use the "
-    "outline to find a speaker's turn or a Q&A exchange instead of searching blind: it lists every "
-    "turn with speaker_name, speaker_role, char_start/char_end and qa_exchange (the turn number is "
-    "the one a transcripts_search hit carries). Then read a turn with transcripts_read(document_id, "
-    "char_start, char_end, offset_frame='document') using the turn's char_start/char_end, or read "
-    "a section (prepared_remarks or qa) or one speaker. The outline holds no transcript text and is "
-    "not a citation source: cite from the read. Do not use filings_outline for transcript "
-    "document_ids."
-  ),
   "get_filings": (
-    "Argument guidance: this is not a broad filing-list endpoint. Call only after deriving a "
-    "fiscal/reporting integer year and integer quarter, then pass ticker, year, quarter, and "
-    "optional source when selecting supported modes such as 8k, 20f, or 6k. Do not pass form_type, "
-    "form_types, limit, period, fiscal_year, or quarter='FY'. For discovery/listing, use corpus "
-    "filings_search/filings_list or a parser discovery tool before get_filings."
-  ),
-  "get_filing_tables": (
-    "Argument guidance: requires ticker plus integer year and quarter. Optional filters are "
-    "singular section, table_id, source, and accession. Do not pass form_type, limit, query, "
-    "text, period, fiscal_period, sections, or table_type; sections is invalid, use section."
+    "Argument guidance: do not pass form_type, form_types, limit, period, fiscal_year, or quarter='FY'."
   ),
   "search_filing_tables": (
     "Argument guidance: use description for the table text/keyword search, period_from/period_to "
     "for date bounds, and section_key for section filters. Do not pass query, text, year, quarter, "
-    "form_type, fiscal_period, or period. After metadata search, call get_filing_tables with the "
+    "fiscal_period, or period. After metadata search, call get_filing_tables with the "
     "returned table_id to read table contents."
   ),
   "get_filing_document": (
     "Argument guidance: read filing text from parser filing coordinates only. Do not pass corpus "
-    "document_id values, raw edgar: accessions, table_id/table_ids, offset_frame, output, or excerpt "
-    "window arguments. For specific sections, first call get_filing_sections and copy the exact "
+    "document_id values, raw edgar: accessions, table_id/table_ids, or output. For specific "
+    "sections, first call get_filing_sections and copy the exact "
     "returned section key/name; do not invent topical section names such as outlook, director "
-    "nominees, use_of_proceeds, or normalized Item labels. For topical text search, use "
+    "nominees, or use_of_proceeds. For topical text search, use "
     "search_filing_text. For tables, use search_filing_tables/get_filing_tables. For cited excerpt "
     "windows, use filings_read with a document_id and offsets copied from corpus results."
-  ),
-  "get_event_filings": (
-    "Argument guidance: use for event-driven filings only, such as 8-K, proxy, offering, merger, "
-    "or ownership-related filings. Do not request periodic 10-K or 10-Q filings here; for periodic "
-    "filings use get_filings or corpus filings_search/filings_list, then read content with "
-    "get_filing_document/get_filing_sections or filings_read."
   ),
   "get_model_insights": (
     "Argument guidance: use only for internally modeled ModelInsights readbacks. Pass research_file_id, "
     "optional model_insights_id, and optional format='agent'. Do not pass ticker or query; if you only "
     "have a ticker, first resolve the typed research file through research-corpus-mcp.thesis_list or "
     "research-corpus-mcp.list_research_files, then retry with the returned research_file_id."
-  ),
-  "industry_peer_comparison": (
-    "Argument guidance: Pass symbol=<TICKER> (the company's ticker). Do not pass ticker. Use this for portfolio "
-    "peer/industry comparison readbacks. For custom peer sets or metric-specific comparisons, use "
-    "compare_peers with its schema-supported symbol and peer arguments."
   ),
   "get_price_target": (
     "Argument guidance: use only for internally modeled PriceTarget readbacks. Pass research_file_id, "
@@ -160,28 +103,6 @@ _MCP_TOOL_DESCRIPTION_GUIDANCE: dict[str, str] = {
 
 
 _MCP_TOOL_PROPERTY_DESCRIPTION_GUIDANCE: dict[str, dict[str, str]] = {
-  "filings_search": {
-    "document_id": (
-      "Optional document_id, or a list of them, copied from a filings_search hit or filings_list. Searches "
-      "only those filings."
-    ),
-    "section": (
-      "Optional section to search inside: the section or section_id returned on a hit, such as "
-      "'Item 1A. Risk Factors' or 'item_1a'. Do not invent names."
-    ),
-    "cursor": "The next_cursor of the previous response, unchanged. Prefer calling its next_call.",
-    "hits_per_section": "Match windows returned per matching section, 1 to 5 (default 1).",
-    "order": "'relevance' (default) or 'newest' (latest filing first). Use newest instead of guessing date_from.",
-  },
-  "transcripts_search": {
-    "document_id": (
-      "Optional transcript document_id, or a list of them, copied from a transcripts_search hit or "
-      "transcripts_list. Searches only those calls."
-    ),
-    "cursor": "The next_cursor of the previous response, unchanged. Prefer calling its next_call.",
-    "hits_per_section": "Match windows returned per matching speaker turn, 1 to 5 (default 1).",
-    "order": "'relevance' (default) or 'newest' (latest call first). Use newest instead of guessing date_from.",
-  },
   "filings_read": {
     "document_id": (
       "Exact document_id copied from filings_search or filings_list. Do not synthesize it. "
@@ -224,38 +145,24 @@ _MCP_TOOL_PROPERTY_DESCRIPTION_GUIDANCE: dict[str, dict[str, str]] = {
     ),
   },
   "get_filings": {
-    "ticker": "Ticker or SEC symbol only. Do not use this tool for broad discovery without year/quarter.",
-    "year": "Required integer fiscal/reporting year, for example 2024. Do not omit or pass strings like FY2024.",
-    "quarter": "Required integer quarter from 1 to 4. For annual filings, use the parser's required integer quarter, not 'FY'.",
+    "ticker": "Ticker or SEC symbol only.",
+    "year": "Integer fiscal/reporting year, for example 2024. Do not pass strings like FY2024.",
+    "quarter": "Integer quarter from 1 to 4. For annual filings, use an integer quarter, not 'FY'.",
     "source": "Optional supported filing source/mode such as 8k, 20f, or 6k. Do not use form_type.",
-  },
-  "get_filing_tables": {
-    "year": "Integer fiscal year, for example 2024. Do not pass strings like '2024-FY'.",
-    "quarter": "Integer fiscal quarter from 1 to 4. Do not pass string values.",
-    "section": "Optional singular section filter. Do not pass sections.",
-    "table_id": "Optional table_id returned by search_filing_tables to read one table.",
   },
   "search_filing_tables": {
     "description": "Plain text table description or keyword query. Use this instead of query or text.",
     "period_from": "Optional lower period/date bound. Do not use fiscal_period or period.",
     "period_to": "Optional upper period/date bound. Do not use fiscal_period or period.",
-    "section_key": "Optional section filter key. Do not use section, sections, or form_type.",
+    "section_key": "Optional section filter key. Do not use section or sections.",
   },
   "get_filing_document": {
-    "section": (
-      "Exact section key/name returned by get_filing_sections. Do not pass topical labels or normalized "
-      "aliases; use search_filing_text for topical search."
-    ),
     "sections": (
-      "Exact section keys/names returned by get_filing_sections. Do not pass topical labels or normalized "
-      "aliases; use search_filing_text for topical search."
+      "Exact section keys/names returned by get_filing_sections. Do not pass topical labels; "
+      "use search_filing_text for topical search."
     ),
     "ticker": "Ticker or SEC symbol plus parser period/form coordinates, not a corpus document_id.",
     "accession": "Use only a parser-supported accession value. Do not pass raw edgar: document_id strings.",
-  },
-  "get_event_filings": {
-    "form_type": "Event filing form only, for example 8-K or proxy forms. Do not pass 10-K or 10-Q.",
-    "ticker": "Ticker or SEC symbol for event-filing discovery. Use get_filings for periodic 10-K/10-Q filings.",
   },
   "get_model_insights": {
     "research_file_id": (
@@ -264,9 +171,6 @@ _MCP_TOOL_PROPERTY_DESCRIPTION_GUIDANCE: dict[str, dict[str, str]] = {
     ),
     "model_insights_id": "Optional specific ModelInsights id; omit to read the latest current-model insights.",
     "format": "Optional output format such as 'agent'. This does not change the required research_file_id identity.",
-  },
-  "industry_peer_comparison": {
-    "symbol": "Ticker/company symbol accepted by this tool. Do not pass ticker; use symbol.",
   },
   "get_price_target": {
     "research_file_id": (
@@ -347,6 +251,10 @@ class CollisionFilterResult:
   tool_to_server: dict[str, str]
   prefixed_to_original: dict[str, str]
   mcp_tool_names: set[str]
+  duplicate_tool_names: dict[str, tuple[str, ...]]
+  # (server, advertised name) -> every server offering that name, for each
+  # withheld duplicate copy
+  withheld_sources: dict[tuple[str, str], tuple[str, ...]]
 
 
 @dataclass
@@ -357,6 +265,8 @@ class LogicalToolAliasResult:
   mcp_tool_names: set[str]
   logical_tool_definitions: dict[str, list[dict[str, Any]]]
   alias_generation: tuple[LogicalToolAliasProvenance, ...]
+  # alias name -> servers offering its withheld source, for each withheld alias
+  withheld_aliases: dict[str, tuple[str, ...]]
 
 
 def add_logical_tool_aliases(
@@ -368,6 +278,7 @@ def add_logical_tool_aliases(
   logical_server_routes: Mapping[str, str],
   logical_tool_aliases: Mapping[str, Mapping[str, str]],
   policy_server_for_tool: Any | None,
+  withheld_sources: Mapping[tuple[str, str], tuple[str, ...]],
   transport_only_servers: set[str] | None = None,
 ) -> LogicalToolAliasResult:
   merged = list(tool_definitions)
@@ -377,6 +288,7 @@ def add_logical_tool_aliases(
   logical_definitions: dict[str, list[dict[str, Any]]] = {}
   alias_generation: list[LogicalToolAliasProvenance] = []
   transport_only = set(transport_only_servers or set())
+  withheld_aliases: dict[str, tuple[str, ...]] = {}
 
   def record_alias_generation(
     *,
@@ -424,6 +336,18 @@ def add_logical_tool_aliases(
     physical_server = logical_server_routes.get(logical_server)
     if not physical_server:
       raise ValueError(f"logical tool aliases require a physical route for {logical_server}")
+    # An alias whose source name was withheld as a duplicate is withheld with it.
+    withheld_here = {
+      alias_name: withheld_sources[(physical_server, original_name)]
+      for alias_name, original_name in aliases.items()
+      if (physical_server, original_name) in withheld_sources
+    }
+    withheld_aliases.update(withheld_here)
+    aliases = {
+      alias_name: original_name
+      for alias_name, original_name in aliases.items()
+      if alias_name not in withheld_here
+    }
     physical_definitions = {
       original_name
       for owner, original_name in definitions_by_owner_and_original
@@ -578,6 +502,7 @@ def add_logical_tool_aliases(
     mcp_tool_names=names,
     logical_tool_definitions=logical_definitions,
     alias_generation=tuple(alias_generation),
+    withheld_aliases=withheld_aliases,
   )
 
 
@@ -589,19 +514,47 @@ def apply_collision_filtering(
   logger: logging.Logger,
 ) -> CollisionFilterResult:
   existing_names = set(builtin_tool_names)
-  seen_mcp_names: dict[str, str] = {}
+  # One server serves a name once: its first definition is the one exposed.
+  definitions_by_server: dict[str, dict[str, dict[str, Any]]] = {}
+  for server_name, state in servers.items():
+    definitions: dict[str, dict[str, Any]] = {}
+    for tool in state.published_tool_definitions:
+      tool_name = f"{state.tool_prefix}{tool['name']}" if state.tool_prefix else tool["name"]
+      if tool_name in definitions:
+        logger.warning(
+          "Skipping MCP tool %s from %s: the server advertises it more than once.",
+          tool_name,
+          server_name,
+        )
+        continue
+      definitions[tool_name] = tool
+    definitions_by_server[server_name] = definitions
+  # A name two servers both offer has no single owner: it is withheld from the
+  # catalog and reported, never resolved to whichever server connected first.
+  servers_by_name: dict[str, list[str]] = {}
+  for server_name, definitions in definitions_by_server.items():
+    for tool_name in definitions:
+      if tool_name not in existing_names:
+        servers_by_name.setdefault(tool_name, []).append(server_name)
+  duplicate_tool_names = {
+    name: tuple(offered_by)
+    for name, offered_by in servers_by_name.items()
+    if len(offered_by) > 1
+  }
   merged: list[dict[str, Any]] = []
   tool_to_server: dict[str, str] = {}
   prefixed_to_original: dict[str, str] = {}
+  # (server, advertised name) of every withheld copy, so a logical alias that
+  # routes to it is withheld with it.
+  withheld_sources: dict[tuple[str, str], tuple[str, ...]] = {}
 
   for server_name, state in servers.items():
     prefix = state.tool_prefix
     filtered: list[dict[str, Any]] = []
     filtered_names: set[str] = set()
 
-    for tool in state.published_tool_definitions:
+    for tool_name, tool in definitions_by_server[server_name].items():
       original_name = tool["name"]
-      tool_name = f"{prefix}{original_name}" if prefix else original_name
       if tool_name in existing_names:
         logger.warning(
           "Skipping MCP tool %s from %s: collides with built-in tool. "
@@ -612,19 +565,16 @@ def apply_collision_filtering(
         )
         continue
 
-      first_server = seen_mcp_names.get(tool_name)
-      if first_server:
+      if tool_name in duplicate_tool_names:
         logger.warning(
-          "Skipping MCP tool %s from %s: collides with MCP tool from %s. "
-          "Fix: add \"tool_prefix\" to the \"%s\" server config to namespace its tools.",
+          "Withholding MCP tool %s: offered by servers %s. "
+          "Fix: add \"tool_prefix\" to one server config to namespace its tools.",
           tool_name,
-          server_name,
-          first_server,
-          server_name,
+          ", ".join(duplicate_tool_names[tool_name]),
         )
+        withheld_sources[(server_name, original_name)] = duplicate_tool_names[tool_name]
         continue
 
-      seen_mcp_names[tool_name] = server_name
       tool_to_server[tool_name] = server_name
       if prefix:
         prefixed_to_original[tool_name] = original_name
@@ -651,6 +601,8 @@ def apply_collision_filtering(
     tool_to_server=tool_to_server,
     prefixed_to_original=prefixed_to_original,
     mcp_tool_names=set(tool_to_server.keys()),
+    duplicate_tool_names=duplicate_tool_names,
+    withheld_sources=withheld_sources,
   )
 
 

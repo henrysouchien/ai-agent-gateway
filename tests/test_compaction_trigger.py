@@ -40,40 +40,40 @@ def _decision(
 
 def test_context_pressure_decision_exact_threshold_and_band_hysteresis() -> None:
   below = _decision(
-    est_tokens=599,
+    est_tokens=699,
     context_limit=1_000,
     next_threshold_pct=_SETTINGS.context_pressure_reminder_pct,
   )
   at_initial = _decision(
-    est_tokens=600,
+    est_tokens=700,
     context_limit=1_000,
     next_threshold_pct=below.next_threshold_pct,
   )
   below_next = _decision(
-    est_tokens=699,
+    est_tokens=799,
     context_limit=1_000,
     next_threshold_pct=at_initial.next_threshold_pct,
   )
   at_next = _decision(
-    est_tokens=700,
+    est_tokens=800,
     context_limit=1_000,
     next_threshold_pct=below_next.next_threshold_pct,
   )
 
-  assert (below.reminder_pct, below.next_threshold_pct) == (None, 60)
-  assert (at_initial.reminder_pct, at_initial.next_threshold_pct) == (60, 70)
-  assert (below_next.reminder_pct, below_next.next_threshold_pct) == (None, 70)
-  assert (at_next.reminder_pct, at_next.next_threshold_pct) == (70, 80)
+  assert (below.reminder_pct, below.next_threshold_pct) == (None, 70)
+  assert (at_initial.reminder_pct, at_initial.next_threshold_pct) == (70, 80)
+  assert (below_next.reminder_pct, below_next.next_threshold_pct) == (None, 80)
+  assert (at_next.reminder_pct, at_next.next_threshold_pct) == (80, 90)
 
 
 def test_context_pressure_decision_jump_and_jitter_do_not_rearm() -> None:
   initial = _decision(
-    est_tokens=650,
+    est_tokens=750,
     context_limit=1_000,
-    next_threshold_pct=60,
+    next_threshold_pct=70,
   )
   below_next = _decision(
-    est_tokens=749,
+    est_tokens=849,
     context_limit=1_000,
     next_threshold_pct=initial.next_threshold_pct,
   )
@@ -93,40 +93,39 @@ def test_context_pressure_decision_jump_and_jitter_do_not_rearm() -> None:
     next_threshold_pct=drop.next_threshold_pct,
   )
   reset = _decision(
-    est_tokens=650,
+    est_tokens=750,
     context_limit=1_000,
-    next_threshold_pct=60,
+    next_threshold_pct=70,
   )
 
-  assert (initial.reminder_pct, initial.next_threshold_pct) == (65, 75)
+  assert (initial.reminder_pct, initial.next_threshold_pct) == (75, 85)
   assert (below_next.reminder_pct, below_next.next_threshold_pct) == (
     None,
-    75,
+    85,
   )
   assert (jump.reminder_pct, jump.next_threshold_pct) == (89, 99)
   assert (drop.reminder_pct, drop.next_threshold_pct) == (None, 99)
   assert (jitter.reminder_pct, jitter.next_threshold_pct) == (None, 99)
-  assert (reset.reminder_pct, reset.next_threshold_pct) == (65, 75)
+  assert (reset.reminder_pct, reset.next_threshold_pct) == (75, 85)
 
 
 def test_context_pressure_decision_uses_exact_integer_boundary_math() -> None:
   context_limit = 10**30 + 7
-  threshold_tokens = (60 * context_limit + 99) // 100
+  threshold_tokens = (70 * context_limit + 99) // 100
 
   below = _decision(
     est_tokens=threshold_tokens - 1,
     context_limit=context_limit,
-    next_threshold_pct=60,
+    next_threshold_pct=70,
   )
   at_or_above = _decision(
     est_tokens=threshold_tokens,
     context_limit=context_limit,
-    next_threshold_pct=60,
+    next_threshold_pct=70,
   )
 
   assert below.reminder_pct is None
-  assert at_or_above.reminder_pct == 60
-
+  assert at_or_above.reminder_pct == 70
 
 def _model(context_window: int) -> ModelInfo:
   return ModelInfo(id="m", provider="anthropic", context_window=context_window, max_output_tokens=16_384)
@@ -137,23 +136,22 @@ def test_disabled_trigger_stays_none() -> None:
 
 
 @pytest.mark.parametrize(("context_window", "expected_trigger"), [
-  (1_000_000, 250_000),
-  (1_048_576, 262_144),
+  (1_000_000, 850_000),
+  (1_048_576, 891_289),
 ])
 def test_large_window_scales_trigger_up(context_window: int, expected_trigger: int) -> None:
-  # 160k legacy trigger on a 1M-window model -> 25% of the window, not 160k.
+  # 160k legacy trigger on a 1M-window model -> 85% of the window, not 160k.
   trig = effective_compaction_trigger(160_000, _model(context_window), _SETTINGS)
   assert trig == expected_trigger
 
 
 def test_small_window_keeps_configured_floor() -> None:
-  # 200k window: 25% == 50k, below the configured floor.
-  assert effective_compaction_trigger(160_000, _model(200_000), _SETTINGS) == 160_000
+  # 200k window: 85% == 170k, above 160k floor; explicit 180k floor stays 180k.
+  assert effective_compaction_trigger(160_000, _model(200_000), _SETTINGS) == 170_000
 
 
 def test_configured_value_is_a_floor_when_window_pct_is_lower() -> None:
-  # A configured trigger higher than the window-derived value wins (never
-  # compacts later than legacy on a tiny window).
+  # A configured trigger higher than the window-derived value wins.
   assert effective_compaction_trigger(180_000, _model(200_000), _SETTINGS) == 180_000
 
 
@@ -162,7 +160,7 @@ def test_missing_window_falls_back_to_default_limit() -> None:
     pass
 
   assert model_context_window(_NoWindow(), _SETTINGS) == _SETTINGS.model_context_limit
-  assert effective_compaction_trigger(160_000, _NoWindow(), _SETTINGS) == 160_000
+  assert effective_compaction_trigger(180_000, _NoWindow(), _SETTINGS) == 180_000
   assert effective_compaction_trigger(10_000, _NoWindow(), _SETTINGS) == int(
     _SETTINGS.model_context_limit * _SETTINGS.compaction_trigger_pct / 100
   )

@@ -899,7 +899,7 @@ def test_openai_response_failed_after_inference_is_one_error_row_with_its_usage(
 
   [row] = _rows()
   assert (row["status"], row["error_type"], row["input_tokens"], row["output_tokens"]) == (
-    "error", "RuntimeError", 18, 7,
+    "error", "ProviderStreamError", 18, 7,
   )
 
 
@@ -919,7 +919,7 @@ def test_openai_error_after_response_created_is_one_error_row() -> None:
     asyncio.run(drain())
 
   [row] = _rows()
-  assert (row["status"], row["error_type"], row["input_tokens"]) == ("error", "RuntimeError", 0)
+  assert (row["status"], row["error_type"], row["input_tokens"]) == ("error", "ProviderStreamError", 0)
 
 
 @pytest.mark.parametrize(
@@ -975,7 +975,7 @@ def test_codex_failure_after_the_request_was_sent_is_one_error_row(failure_event
     asyncio.run(scenario())
 
   [row] = _rows()
-  assert (row["status"], row["error_type"], row["auth_kind"]) == ("error", "RuntimeError", "oauth_subscription")
+  assert (row["status"], row["error_type"], row["auth_kind"]) == ("error", "ProviderStreamError", "oauth_subscription")
 
 
 # ── Agent SDK: run() writes the row ──────────────────────────────────────────────────

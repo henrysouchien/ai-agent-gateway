@@ -1,4 +1,7 @@
 import asyncio
+from functools import partial
+from agent.autonomous.launch_admission import answer_tool_question
+from api.product_tool_registration import product_tool_registration_composition
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -53,7 +56,7 @@ class _StubRunner:
     self.calls: list[dict[str, Any]] = []
     # sub_agent reads the child's scope from the parent's declared run_context.
     self._dispatcher = SimpleNamespace(
-      run_context=run_context_for_test(registry_scope=NoRegistryScope()),
+      run_context=run_context_for_test(profile_name="analyst", registry_scope=NoRegistryScope()),
     )
 
   async def spawn_sub_agent(self, task: str, **kwargs: Any):
@@ -75,6 +78,7 @@ def test_make_run_agent_handler_bounds_session_injection_to_admitted_scope(
   runner.capability_execution = capability_execution_resolver.resolve("session.driver")
   handler = make_run_agent_handler(
     [runner],
+    tool_answerer=partial(answer_tool_question, catalog=product_tool_registration_composition().catalog, claim_signing_authority=None, storage_root=None, commercial_work_start=None),
     skill_loader=None,
     mcp_client=_StubMcpClient(),
     mcp_session_inject_servers={"browser"},

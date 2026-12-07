@@ -18,7 +18,9 @@ import sqlite3
 
 _DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _CHANGE_SET_RE = re.compile(r"^reviewed-change:v1:[0-9a-f]{64}$")
-_REFERENCE_PREFIX = "approval-ref:v1:"
+# v2 names the approval id of the ask the reference was minted for. v1 named the
+# provider's tool call id, which repeats across runs; a v1 reference is malformed.
+_REFERENCE_PREFIX = "approval-ref:v2:"
 
 
 class RawPatchAuthorizationError(RuntimeError):
@@ -311,20 +313,21 @@ def release_claim(
     raise RawPatchAuthorizationError("raw patch claim changed before release")
 
 
-def encode_reference(tool_call_id: str) -> str:
-  normalized = str(tool_call_id or "").strip()
-  if not normalized or normalized != tool_call_id:
-    raise RawPatchAuthorizationError("tool_call_id must be canonical text")
+def encode_reference(approval_id: str) -> str:
+  normalized = str(approval_id or "").strip()
+  if not normalized or normalized != approval_id:
+    raise RawPatchAuthorizationError("approval_id must be canonical text")
   return f"{_REFERENCE_PREFIX}{normalized}"
 
 
 def decode_reference(reference: str) -> str:
+  """The approval id an opaque reference names; anything else is malformed."""
   if not isinstance(reference, str) or not reference.startswith(_REFERENCE_PREFIX):
     raise RawPatchAuthorizationError("authorization reference is malformed")
-  tool_call_id = reference[len(_REFERENCE_PREFIX):]
-  if not tool_call_id or tool_call_id.strip() != tool_call_id:
+  approval_id = reference[len(_REFERENCE_PREFIX):]
+  if not approval_id or approval_id.strip() != approval_id:
     raise RawPatchAuthorizationError("authorization reference is malformed")
-  return tool_call_id
+  return approval_id
 
 
 def consume(

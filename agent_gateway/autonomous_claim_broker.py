@@ -10,7 +10,7 @@ import struct
 import threading
 import time
 from dataclasses import dataclass
-from typing import Any, Mapping
+from typing import Any, Literal, Mapping
 
 from .launch_nonce_store import (
   ConsumedLaunchNonce,
@@ -23,7 +23,7 @@ from .autonomous_launch_envelope import (
   AutonomousLaunchEnvelope,
   _decode_broker_verified_autonomous_launch_envelope,
 )
-from .claim_signing_authority import GatewayClaimSigningAuthority
+from .claim_signing_authority import ClaimSubjectNotDelegatedError, GatewayClaimSigningAuthority
 from .autonomous_frame_metrics import FrameCapFinding, FrameCapMetrics
 
 
@@ -342,6 +342,12 @@ class _BrokerBinding:
   envelope: AutonomousLaunchEnvelope
   user_id: str
   user_email: str | None
+  risk_user_id: str
+  tenant_id: str | None
+  storage_id: str
+  role: Literal["owner", "invite"]
+  session_id: str
+  channel: str
   session_expires_at: int
   monotonic_expires_at: float
 
@@ -427,12 +433,24 @@ class AutonomousClaimBroker:
       child_socket.set_inheritable(False)
       server_socket.setblocking(False)
       child_socket.setblocking(False)
+      from .admission import require_inherited_role, session_owner_user_id
+
       self._authority = authority
       self._binding = _BrokerBinding(
         envelope_json=envelope_json,
         envelope=envelope,
         user_id=session.user_id,
         user_email=session.user_email,
+        risk_user_id=(
+          str(session.risk_user_id)
+          if session.risk_user_id is not None
+          else ""
+        ),
+        tenant_id=getattr(session, "tenant_id", None),
+        storage_id=session_owner_user_id(session),
+        role=require_inherited_role(session),
+        session_id=session.session_id,
+        channel=str(session.channel or ""),
         session_expires_at=session.expires_at,
         monotonic_expires_at=monotonic_expires_at,
       )
@@ -590,6 +608,198 @@ class AutonomousClaimBroker:
           deadline=self._binding.monotonic_expires_at,
           progress_timeout_seconds=self._io_timeout_seconds,
         )
+        op = request.get("op")
+        if op == "sign_investment_job_principal":
+          from agent_workflow_contracts.models import AdmittedTenant
+          from .investment_capability_claim import (
+            INVESTMENT_PRINCIPAL_CLAIM_TOOLS,
+            InvestmentCapabilityClaimError,
+            issue_investment_job_principal_claim,
+          )
+
+          _exact_fields(
+            request,
+            frozenset({
+              "jti",
+              "op",
+              "request_id",
+              "tool_name",
+              "version",
+            }),
+            message="autonomous claim broker investment sign contract is invalid",
+          )
+          request_id = request["request_id"]
+          tool_name = request["tool_name"]
+          jti = request["jti"]
+          if (
+            request["version"] != AUTONOMOUS_CLAIM_BROKER_PROTOCOL_VERSION
+            or type(request_id) is not str
+            or _REQUEST_ID_RE.fullmatch(request_id) is None
+            or type(tool_name) is not str
+            or tool_name not in INVESTMENT_PRINCIPAL_CLAIM_TOOLS
+            or type(jti) is not str
+            or not jti.strip()
+          ):
+            raise AutonomousClaimBrokerError(
+              "autonomous claim broker investment sign request is invalid"
+            )
+          current_wall_time = time.time()
+          current_monotonic_time = time.monotonic()
+          if current_wall_time < self._last_wall_time:
+            raise AutonomousClaimBrokerError(
+              "autonomous claim broker detected wall-clock rollback"
+            )
+          self._last_wall_time = current_wall_time
+          if (
+            current_wall_time >= self._binding.session_expires_at
+            or current_monotonic_time >= self._binding.monotonic_expires_at
+          ):
+            raise AutonomousClaimBrokerError(
+              "autonomous claim broker session authority has expired"
+            )
+          try:
+            token = issue_investment_job_principal_claim(
+              user_id=self._binding.risk_user_id,
+              tenant=AdmittedTenant(
+                tenant_id=self._binding.tenant_id,
+                storage_id=self._binding.storage_id,
+                role=self._binding.role,
+              ),
+              session_id=self._binding.session_id,
+              channel=self._binding.channel,
+              tool_name=tool_name,
+              request_id=self._binding.envelope.control_run_id,
+              jti=jti,
+            )
+          except InvestmentCapabilityClaimError as exc:
+            _send_frame(
+              self._server_socket,
+              {
+                "code": "investment_capability_claim_unavailable",
+                "ok": False,
+                "reason": str(exc),
+                "version": AUTONOMOUS_CLAIM_BROKER_PROTOCOL_VERSION,
+              },
+              deadline=_io_deadline(self._io_timeout_seconds),
+            )
+            continue
+          _send_frame(
+            self._server_socket,
+            {
+              "ok": True,
+              "op": "sign_investment_job_principal",
+              "request_id": request_id,
+              "token": token,
+              "version": AUTONOMOUS_CLAIM_BROKER_PROTOCOL_VERSION,
+            },
+            deadline=_io_deadline(self._io_timeout_seconds),
+          )
+          self._claims_served += 1
+          continue
+        if request.get("op") == "sign_investment_capability_claim":
+          from .admission import AdmittedTenant
+          from .investment_capability_claim import (
+            INVESTMENT_CAPABILITY_FACADE_TOOLS,
+            InvestmentCapabilityClaimError,
+            issue_investment_capability_claim,
+          )
+
+          _exact_fields(
+            request,
+            frozenset({
+              "jti",
+              "op",
+              "policy_bundle_hash",
+              "request_id",
+              "skill_run_id",
+              "tool_name",
+              "version",
+            }),
+            message="autonomous claim broker investment capability sign request has unexpected fields",
+          )
+          request_id = request["request_id"]
+          tool_name = request["tool_name"]
+          jti = request["jti"]
+          skill_run_id = request["skill_run_id"]
+          policy_bundle_hash = request["policy_bundle_hash"]
+          if (
+            request["version"] != AUTONOMOUS_CLAIM_BROKER_PROTOCOL_VERSION
+            or type(request_id) is not str
+            or _REQUEST_ID_RE.fullmatch(request_id) is None
+            or type(tool_name) is not str
+            or tool_name not in INVESTMENT_CAPABILITY_FACADE_TOOLS
+            or type(jti) is not str
+            or not jti.strip()
+            or type(skill_run_id) is not str
+            or not skill_run_id.strip()
+            or (policy_bundle_hash is not None and type(policy_bundle_hash) is not str)
+          ):
+            raise AutonomousClaimBrokerError(
+              "autonomous claim broker investment capability sign request is invalid"
+            )
+          current_wall_time = time.time()
+          current_monotonic_time = time.monotonic()
+          if current_wall_time < self._last_wall_time:
+            raise AutonomousClaimBrokerError(
+              "autonomous claim broker detected wall-clock rollback"
+            )
+          self._last_wall_time = current_wall_time
+          if (
+            current_wall_time >= self._binding.session_expires_at
+            or current_monotonic_time >= self._binding.monotonic_expires_at
+          ):
+            raise AutonomousClaimBrokerError(
+              "autonomous claim broker session authority has expired"
+            )
+          workload = self._binding.envelope.workload
+          try:
+            token = issue_investment_capability_claim(
+              user_id=self._binding.risk_user_id,
+              tenant=AdmittedTenant(
+                tenant_id=self._binding.tenant_id,
+                storage_id=self._binding.storage_id,
+                role=self._binding.role,
+              ),
+              session_id=self._binding.session_id,
+              skill_run_id=skill_run_id,
+              channel=self._binding.channel,
+              tool_name=tool_name,
+              request_id=self._binding.envelope.control_run_id,
+              jti=jti,
+              skill=workload.skill,
+              admitted_skill_execution_limits=workload.admitted_skill_execution_limits,
+              policy_bundle_hash=policy_bundle_hash,
+              research_file_id=(
+                workload.research_file_id
+                if tool_name == "start_quant_research"
+                else None
+              ),
+            )
+          except InvestmentCapabilityClaimError as exc:
+            _send_frame(
+              self._server_socket,
+              {
+                "code": "investment_capability_claim_unavailable",
+                "ok": False,
+                "reason": str(exc),
+                "version": AUTONOMOUS_CLAIM_BROKER_PROTOCOL_VERSION,
+              },
+              deadline=_io_deadline(self._io_timeout_seconds),
+            )
+            continue
+          _send_frame(
+            self._server_socket,
+            {
+              "ok": True,
+              "op": "sign_investment_capability_claim",
+              "request_id": request_id,
+              "token": token,
+              "version": AUTONOMOUS_CLAIM_BROKER_PROTOCOL_VERSION,
+            },
+            deadline=_io_deadline(self._io_timeout_seconds),
+          )
+          self._claims_served += 1
+          continue
         _exact_fields(
           request,
           frozenset({
@@ -661,6 +871,10 @@ class AutonomousClaimBroker:
     except LaunchNonceStoreError as exc:
       # The store mints its own refusal code; a store outage stays distinct
       # from a broker-policy rejection.
+      self._reject(exc.code, _rejection_reason(exc))
+    except ClaimSubjectNotDelegatedError as exc:
+      # A placed runtime asked to sign for someone it was not placed for is a
+      # misplaced launch, not a broker fault; it keeps the authority's own code.
       self._reject(exc.code, _rejection_reason(exc))
     except (OSError, ValueError) as exc:
       self._reject("broker_failure", _rejection_reason(exc))
@@ -949,6 +1163,187 @@ class AutonomousClaimSigner:
         "autonomous claim broker claim binding is invalid"
       )
     return dict(claim)
+
+  def sign_investment_job_principal_claim(
+    self,
+    *,
+    tool_name: str,
+    jti: str,
+  ) -> str:
+    """Request a parent-signed Ed25519 investment job-principal claim over the broker."""
+    from .investment_capability_claim import (
+      INVESTMENT_PRINCIPAL_CLAIM_TOOLS,
+      InvestmentCapabilityClaimError,
+    )
+
+    if (
+      type(tool_name) is not str
+      or tool_name not in INVESTMENT_PRINCIPAL_CLAIM_TOOLS
+      or type(jti) is not str
+      or not jti.strip()
+    ):
+      raise InvestmentCapabilityClaimError(
+        "investment job principal claim request is invalid"
+      )
+    request_id = os.urandom(16).hex()
+    with self._lock:
+      if self._closed:
+        raise InvestmentCapabilityClaimError(
+          "autonomous claim signer is closed"
+        )
+      try:
+        deadline = _io_deadline(self._io_timeout_seconds)
+        _send_frame(
+          self._socket,
+          {
+            "jti": jti,
+            "op": "sign_investment_job_principal",
+            "request_id": request_id,
+            "tool_name": tool_name,
+            "version": AUTONOMOUS_CLAIM_BROKER_PROTOCOL_VERSION,
+          },
+          deadline=deadline,
+        )
+        response = _recv_frame(
+          self._socket,
+          deadline=deadline,
+        )
+      except (AutonomousClaimBrokerError, OSError) as exc:
+        self.close()
+        raise InvestmentCapabilityClaimError(
+          "autonomous claim broker investment signing failed"
+        ) from exc
+    if (
+      response.get("ok") is False
+      and response.get("code") == "investment_capability_claim_unavailable"
+    ):
+      raise InvestmentCapabilityClaimError(
+        str(response.get("reason") or "investment capability claim signing is unavailable")
+      )
+    try:
+      _raise_if_rejected(response)
+      _exact_fields(
+        response,
+        frozenset({
+          "ok",
+          "op",
+          "request_id",
+          "token",
+          "version",
+        }),
+        message="autonomous claim broker investment sign response is invalid",
+      )
+    except AutonomousClaimBrokerError as exc:
+      self.close()
+      raise InvestmentCapabilityClaimError(str(exc)) from exc
+    token = response["token"]
+    if (
+      response["ok"] is not True
+      or response["op"] != "sign_investment_job_principal"
+      or response["request_id"] != request_id
+      or response["version"] != AUTONOMOUS_CLAIM_BROKER_PROTOCOL_VERSION
+      or type(token) is not str
+      or not token.strip()
+    ):
+      self.close()
+      raise InvestmentCapabilityClaimError(
+        "autonomous claim broker returned invalid investment token"
+      )
+    return token
+
+  def sign_investment_capability_claim(
+    self,
+    *,
+    tool_name: str,
+    jti: str,
+    skill_run_id: str,
+    policy_bundle_hash: str | None = None,
+  ) -> str:
+    """Request a parent-signed Ed25519 investment capability claim over the broker."""
+    from .investment_capability_claim import (
+      INVESTMENT_CAPABILITY_FACADE_TOOLS,
+      InvestmentCapabilityClaimError,
+    )
+
+    if (
+      type(tool_name) is not str
+      or tool_name not in INVESTMENT_CAPABILITY_FACADE_TOOLS
+      or type(jti) is not str
+      or not jti.strip()
+      or type(skill_run_id) is not str
+      or not skill_run_id.strip()
+      or (policy_bundle_hash is not None and type(policy_bundle_hash) is not str)
+    ):
+      raise InvestmentCapabilityClaimError(
+        "investment capability claim request is invalid"
+      )
+    request_id = os.urandom(16).hex()
+    with self._lock:
+      if self._closed:
+        raise InvestmentCapabilityClaimError(
+          "autonomous claim signer is closed"
+        )
+      try:
+        deadline = _io_deadline(self._io_timeout_seconds)
+        _send_frame(
+          self._socket,
+          {
+            "jti": jti,
+            "op": "sign_investment_capability_claim",
+            "policy_bundle_hash": policy_bundle_hash,
+            "request_id": request_id,
+            "skill_run_id": skill_run_id,
+            "tool_name": tool_name,
+            "version": AUTONOMOUS_CLAIM_BROKER_PROTOCOL_VERSION,
+          },
+          deadline=deadline,
+        )
+        response = _recv_frame(
+          self._socket,
+          deadline=deadline,
+        )
+      except (AutonomousClaimBrokerError, OSError) as exc:
+        self.close()
+        raise InvestmentCapabilityClaimError(
+          "autonomous claim broker investment capability signing failed"
+        ) from exc
+    if (
+      response.get("ok") is False
+      and response.get("code") == "investment_capability_claim_unavailable"
+    ):
+      raise InvestmentCapabilityClaimError(
+        str(response.get("reason") or "investment capability claim signing is unavailable")
+      )
+    try:
+      _raise_if_rejected(response)
+      _exact_fields(
+        response,
+        frozenset({
+          "ok",
+          "op",
+          "request_id",
+          "token",
+          "version",
+        }),
+        message="autonomous claim broker investment capability sign response is invalid",
+      )
+    except AutonomousClaimBrokerError as exc:
+      self.close()
+      raise InvestmentCapabilityClaimError(str(exc)) from exc
+    token = response["token"]
+    if (
+      response["ok"] is not True
+      or response["op"] != "sign_investment_capability_claim"
+      or response["request_id"] != request_id
+      or response["version"] != AUTONOMOUS_CLAIM_BROKER_PROTOCOL_VERSION
+      or type(token) is not str
+      or not token.strip()
+    ):
+      self.close()
+      raise InvestmentCapabilityClaimError(
+        "autonomous claim broker returned invalid investment capability token"
+      )
+    return token
 
   def close(self) -> None:
     with self._lock:

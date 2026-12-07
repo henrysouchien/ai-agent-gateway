@@ -1,4 +1,8 @@
 from __future__ import annotations
+from tests.skill_placement_support import registered_skill_placement
+from functools import partial
+from agent.autonomous.launch_admission import answer_tool_question
+from api.product_tool_registration import product_tool_registration_composition
 from agent_gateway.registry_scope import RegistryScope
 from agent_gateway.registry_scope import NoRegistryScope
 from gateway_test_support.run_context_test_support import run_context_for_test
@@ -180,7 +184,6 @@ def _owners(
       children=children,
     ),
     capability_execution_resolver=resolver,
-    session=_session(),
     route_registered=lambda tool_id: tool_id in known,
     containment=containment,
     resolve_tool_authority=lambda tool_ids: resolve_operation_authority(
@@ -278,6 +281,7 @@ def test_spawn_keeps_the_turns_snapshot_and_a_later_mint_does_not_inherit_it() -
   runner = _BackgroundRunner()
   handler = make_run_agent_handler(
     [runner],
+    tool_answerer=partial(answer_tool_question, catalog=product_tool_registration_composition().catalog, claim_signing_authority=None, storage_root=None, commercial_work_start=None),
     parent_session=session,
     mcp_client=_McpClient(),
     local_tool_handlers={"web_search": _tool, "file_read": _tool, "memory_read": _tool},
@@ -297,6 +301,102 @@ def test_spawn_keeps_the_turns_snapshot_and_a_later_mint_does_not_inherit_it() -
   assert later.selection_snapshot is None
 
 
+def test_team_spawned_child_retains_direct_board_tools_and_turn_budget_through_admit() -> None:
+  from agent_gateway.team_tools import (
+    CURRENT_TEAM_CHILD_OVERRIDE,
+    TeamChildRuntimeOverride,
+    get_current_team_caller_role,
+  )
+
+  resolver = _resolver()
+  session = _session()
+  root_context(
+    session,
+    withheld_tools=frozenset(),
+    research_file_id=42,
+    selection_provenance=default_root_provenance(resolver.selection_policy),
+  )
+
+  spawn_calls: list[dict[str, Any]] = []
+
+  class _CapturingRunner(_BackgroundRunner):
+    _spill_dir_provider = None
+    _skill_run_id = None
+    _job_id = None
+    async def spawn_sub_agent(self, task: str, **kwargs: Any):
+      spawn_calls.append({"task": task, **kwargs})
+      return None, {"code": "captured_for_test", "message": "ok"}
+
+  runner = _CapturingRunner()
+  seen_roles: list[str] = []
+
+  async def _board_tool(_params: dict[str, Any], **_kw: Any):
+    seen_roles.append(get_current_team_caller_role())
+    return {"ok": True}, None
+
+  board_defs = tuple(
+    {
+      "name": name,
+      "description": f"Team board tool {name}",
+      "input_schema": {"type": "object", "properties": {}},
+    }
+    for name in ("post_team_message", "read_team_board", "wait_team_board", "team_status")
+  )
+  override = TeamChildRuntimeOverride(
+    role="nvda_specialist",
+    write_scope="none",
+    mode="analyst_readonly",
+    admitted_tools=frozenset({"web_search", "file_read"}),
+    turn_budget=4,
+    board_tool_handlers={
+      "post_team_message": _board_tool,
+      "read_team_board": _board_tool,
+      "wait_team_board": _board_tool,
+      "team_status": _board_tool,
+    },
+    board_tool_defs=board_defs,
+  )
+  handler = make_run_agent_handler(
+    [runner],
+    tool_answerer=partial(
+      answer_tool_question,
+      catalog=product_tool_registration_composition().catalog,
+      claim_signing_authority=None,
+      storage_root=None,
+      commercial_work_start=None,
+    ),
+    parent_session=session,
+    mcp_client=_McpClient(),
+    local_tool_handlers={"web_search": _tool, "file_read": _tool},
+    excluded_tools=set(),
+    user_id="actor-test",
+    trusted_research_file_id=42,
+    capability_execution_resolver=resolver,
+  )
+
+  async def _run() -> None:
+    token = CURRENT_TEAM_CHILD_OVERRIDE.set(override)
+    try:
+      _res, error = await handler({"objective": "Analyze NVDA", "background": False})
+      assert error == {"code": "captured_for_test", "message": "ok"}, error
+    finally:
+      CURRENT_TEAM_CHILD_OVERRIDE.reset(token)
+    assert len(spawn_calls) == 1
+    call = spawn_calls[0]
+    assert call["turn_budget_override"] == 4
+    dispatcher = call["dispatcher"]
+    local_names = set(dispatcher.local_tool_handlers().keys())
+    def_names = {str(d.get("name") or "") for d in dispatcher.get_tool_definitions()}
+    for tool_name in ("post_team_message", "read_team_board", "wait_team_board", "team_status"):
+      assert tool_name in local_names, f"{tool_name} stripped from sub_local by admit()"
+      assert tool_name in def_names, f"{tool_name} stripped from admitted_provider_definitions by admit()"
+    # Invoking the admitted board tool runs with CURRENT_TEAM_CALLER_ROLE == "nvda_specialist".
+    await dispatcher.local_tool_handlers()["post_team_message"]({"text": "hi"})
+    assert seen_roles == ["nvda_specialist"]
+
+  asyncio.run(_run())
+
+
 # --- (a) one context for both doors -------------------------------------
 
 
@@ -307,6 +407,11 @@ class _BackgroundRunner:
     self.capability_execution = _resolver().resolve("session.driver")
     self._full_session_id = "session-admission"
     self._agent_session_log = object()
+    self._dispatcher = SimpleNamespace(
+      run_context=run_context_for_test(
+        profile_name="analyst", registry_scope=NoRegistryScope(),
+      ),
+    )
     self.background_calls: list[dict[str, Any]] = []
 
   def _get_tool_definitions(self) -> list[dict[str, Any]]:
@@ -340,6 +445,7 @@ def _door_context(
   session = _session()
   handler = make_run_agent_handler(
     [runner],
+    tool_answerer=partial(answer_tool_question, catalog=product_tool_registration_composition().catalog, claim_signing_authority=None, storage_root=None, commercial_work_start=None),
     parent_session=session,
     mcp_client=_McpClient(),
     local_tool_handlers={
@@ -362,7 +468,7 @@ def _door_context(
   assert error is None, error
   assert result is not None
   logged = [
-    record.getMessage().split(": ", 1)[1]
+    record.getMessage().split(": ", 1)[1].split("; tool answer: ", 1)[0]
     for record in caplog.records
     if record.getMessage().startswith("admitted ")
   ]
@@ -422,6 +528,7 @@ def test_spawn_reads_approval_authority_after_runtime_setup(
   session.approval_route = NO_APPROVAL_ROUTE
   handler = make_run_agent_handler(
     [runner],
+    tool_answerer=partial(answer_tool_question, catalog=product_tool_registration_composition().catalog, claim_signing_authority=None, storage_root=None, commercial_work_start=None),
     parent_session=session,
     mcp_client=_McpClient(),
     local_tool_handlers={"web_search": _tool, "file_read": _tool},
@@ -744,6 +851,7 @@ def test_spawn_adapter_preserves_depth_refusal_and_ordinary_final_recovery(
   ))
   handler = make_run_agent_handler(
     [runner],
+    tool_answerer=partial(answer_tool_question, catalog=product_tool_registration_composition().catalog, claim_signing_authority=None, storage_root=None, commercial_work_start=None),
     parent_session=session,
     mcp_client=_McpClient(),
     local_tool_handlers={"web_search": _tool, "file_read": _tool},
@@ -784,6 +892,7 @@ def test_child_session_cannot_regain_the_roots_spawn_authority() -> None:
 
   assert isinstance(result, Refusal)
   assert result.reason == "grant_exceeds_parent"
+  assert "allowed:" in result.detail
   assert parent.job_id == "child-1"
   assert parent.depth == 1
 
@@ -907,6 +1016,62 @@ def test_ticker_only_child_under_research_bound_parent_refuses_binding_ambiguous
   assert no_binding_child.wire.research_binding == AdmittedResearchBinding(
     research_file_id=42,
   )
+
+
+def test_admit_preserves_and_inherits_binding_scope_and_validates_strictly() -> None:
+  from pydantic import ValidationError
+  from agent_workflow_contracts.models import AdmittedBindingScope
+
+  scope = AdmittedBindingScope(
+    statements=("cash_flow", "income_statement"),
+    roles=("statement.cf.operating_cash_flow",),
+  )
+  scoped_child = admit(
+    _request(
+      binding=AdmittedResearchBinding(
+        research_file_id=42,
+        ticker="AAPL",
+        binding_scope=scope,
+      )
+    ),
+    _root(research_binding=AdmittedResearchBinding(research_file_id=42)),
+    owners=_owners(_PlainResolver()),
+  )
+  assert isinstance(scoped_child, AdmittedContext)
+  assert scoped_child.wire.research_binding.binding_scope == scope
+  dumped = scoped_child.wire.model_dump(mode="json")
+  assert dumped["research_binding"]["binding_scope"] == {
+    "statements": ["cash_flow", "income_statement"],
+    "roles": ["statement.cf.operating_cash_flow"],
+  }
+
+  inherited_child = admit(
+    _request(binding=AdmittedResearchBinding(research_file_id=42, ticker="AAPL")),
+    _root(
+      research_binding=AdmittedResearchBinding(
+        research_file_id=42,
+        ticker="AAPL",
+        binding_scope=scope,
+      )
+    ),
+    owners=_owners(_PlainResolver()),
+  )
+  assert isinstance(inherited_child, AdmittedContext)
+  assert inherited_child.wire.research_binding.binding_scope == scope
+
+  unscoped = AdmittedResearchBinding(research_file_id=42, ticker="AAPL")
+  assert "binding_scope" not in unscoped.model_dump(mode="json")
+
+  for invalid_scope in (
+    {"statements": ["kpi"]},
+    {"statements": [True]},
+    {"statements": "cash_flow"},
+    {"roles": [True]},
+    {"roles": ["   "]},
+    {"statements": ["cash_flow"], "extra": 1},
+  ):
+    with pytest.raises(ValidationError):
+      AdmittedBindingScope.model_validate(invalid_scope)
 # --- (c) no side effect -------------------------------------------------
 
 
@@ -1006,9 +1171,9 @@ def test_admitted_grant_is_the_semantic_owners_executable_grant() -> None:
   )
 
   assert isinstance(result, AdmittedContext)
-  assert result.wire.tool_grant == ("file_read", "web_search")
-  assert tuple(entry.tool_id for entry in result.tool_authority.grant.tools) == (
-    "file_read", "web_search",
+  assert result.wire.tool_grant == ("file_read", "web_search", "write_record")
+  assert result.wire.tool_grant == tuple(
+    entry.tool_id for entry in result.tool_authority.grant.tools
   )
 
 
@@ -1159,7 +1324,7 @@ def test_admitted_and_continued_model_children_preserve_loopback_routing(
   owner_session_host_policy.get_local_tool_effect = lambda _name: "read"
   route_file = tmp_path / "run-route.json"
   route_file.write_bytes(serialize_run_route({
-    "schema": "run-route/2", "preset": "kimi_dev", "pool": ["ollama_cloud", "ollama"],
+    "schema": "run-route/2", "preset": "dev", "pool": ["ollama_cloud", "ollama"],
     "enforcement": "strict",
     "set_by": "test", "set_at": "2026-11-05T18:00:00Z", "reason": "replay fixture",
   }))
@@ -1935,7 +2100,7 @@ def test_interactive_sdk_and_autonomous_bound_root_parks_locate_after_cold_reope
     approval_id, call_id, nonce = await _root_approval(
       reopened, session=session, with_binding=with_binding,
     )
-    await link_root_park(reopened, admission, tool_call_id=call_id, nonce=nonce)
+    await link_root_park(reopened, admission, approval_id=approval_id, tool_call_id=call_id, nonce=nonce)
     cold = SQLiteApprovalStore(path)
     assert await cold._locate_root_turn_for_approval(
       approval_id=approval_id, tenant_storage_id=session.owner_user_id,
@@ -1977,7 +2142,7 @@ def test_interactive_root_turn_records_before_tools_in_dispatchers_store(
     old_route = DurableLocalApprovalRoute(old_store, SingleUserApprovalPolicy(store=old_store), session)
     session.approval_route = old_route
     deps = GatewayDispatcherDeps(
-      mcp_client=SimpleNamespace(is_mcp_tool=lambda _name: False),
+      mcp_client=SimpleNamespace(is_mcp_tool=lambda _name: False, get_configured_server_configs=lambda names: {}),
       approval_store=store if durable else None,
       approval_policy=SingleUserApprovalPolicy(store=store) if durable else None,
       mcp_meta_inject_servers=frozenset(),
@@ -1985,6 +2150,7 @@ def test_interactive_root_turn_records_before_tools_in_dispatchers_store(
     session._gateway_dispatcher_deps = deps
     execution = _root_execution()
     skill_application = compile_skill_application(
+      placement=registered_skill_placement(),
       skills_root=Path(__file__).resolve().parents[3] / "api/memory/workspace/notes/skills",
       source_prefix=PurePosixPath("skills"),
       tool_registration_catalog=build_product_tool_registration_composition().catalog,
@@ -2008,9 +2174,10 @@ def test_interactive_root_turn_records_before_tools_in_dispatchers_store(
       return SimpleNamespace(
         registry_scope=_kwargs["registry_scope"],
         active_tool_definitions=lambda: [{"name": "file_read"}, {"name": "unbound"}],
+        answer_tool_definitions=lambda: {"file_read": {"name": "file_read"}, "unbound": {"name": "unbound"}},
         unregistered_needs_approval=lambda *_args: False,
         input_preparation_context_factory=None,
-        ce_bundle=None, child_code_execution_factory=None, child_code_execution_binder=None,
+        ce_bundle=None, child_code_execution_factory=None, child_code_execution_binder=None, source_registry=None,
       )
 
     async def prepare_runtime_coordination(**_kwargs: Any) -> Any:
@@ -2029,7 +2196,7 @@ def test_interactive_root_turn_records_before_tools_in_dispatchers_store(
           user_id=owner_user_id,
           request_id="root-request",
         ),
-        event_log=EventLog(), session_id=session.session_id, request_approval=None,
+        event_log=EventLog(), session_id=session.session_id,
         needs_approval=lambda *_args: False,
         local_tool_handlers={"file_read": tool_handler},
         _excel_tool_dispatcher_cls=lambda **kwargs: kwargs["base"],
@@ -2060,8 +2227,7 @@ def test_interactive_root_turn_records_before_tools_in_dispatchers_store(
       profile_denied_mcp_servers=set(), skill_catalog_entries=[],
       workspace_dir=None, local_tool_handlers={"file_read": tool_handler},
       code_execution_extra_env={}, system_prompt="root", approval_fn=lambda *_args: False,
-      excluded_tools=set(), profile_deferred_mcp_tools=None, profile_allowed_mcp_tools_by_server=None,
-      profile_describe_mcp_scope_block=None, tool_surface=None, live_tool_surface=None,
+      tool_answer=None,
       fms_rebinder=None, stage_skill_name=None, filesystem_access_mode="trusted_local_unconfined",
     )
     dispatcher = await runtime_chat_builder._assemble_chat_runtime(
@@ -2083,14 +2249,18 @@ def test_interactive_root_turn_records_before_tools_in_dispatchers_store(
     admission = current_root_turn(session)
     assert admission is not None
     assert admission.capability_bind is execution.bind
-    assert admission.tool_grant == {"tool_ids": None, "withheld_tools": ["unbound"]}
+    assert admission.tool_grant["tool_ids"] is None
+    withheld_tools = admission.tool_grant["withheld_tools"]
+    assert isinstance(withheld_tools, list)
+    assert "unbound" not in withheld_tools
+    assert isinstance(admission.tool_grant.get("tool_answer"), dict)
     assert session.approval_route is old_route  # Capturing does not rebind session routing.
     if durable:
       assert dispatcher._approval_store is store
       approval_id, call_id, nonce = await _root_approval(
         dispatcher._approval_store, session=session, with_binding=True,
       )
-      await link_root_park(store, admission, tool_call_id=call_id, nonce=nonce)
+      await link_root_park(store, admission, approval_id=approval_id, tool_call_id=call_id, nonce=nonce)
       assert await SQLiteApprovalStore(store.path)._locate_root_turn_for_approval(
         approval_id=approval_id, tenant_storage_id=session.owner_user_id,
       ) == (session.session_id, call_id, nonce, admission.turn_id)
@@ -2160,3 +2330,29 @@ def test_historical_root_provenance_migration_keeps_unknown_and_integrity(
       assert json.loads(record.selection_snapshot_json) == context.selection_snapshot.to_json()
 
   asyncio.run(case())
+
+
+def test_root_context_populates_parent_tool_answer() -> None:
+  from agent_gateway.tool_availability import ToolAnswer, ToolAnswerSituation
+
+  answer = ToolAnswer(
+    available=frozenset({"file_read"}),
+    shown=("file_read",),
+    on_demand={},
+    not_here=(),
+    connect=(),
+    overrides=(),
+    defaults_version=1,
+    defaults_hash="test",
+    situation=ToolAnswerSituation("analyst", "web", "chat_turn"),
+  )
+  session = _session()
+  captured = root_context(
+    session,
+    withheld_tools=frozenset(),
+    research_file_id=None,
+    selection_provenance=None,
+    tool_answer=answer,
+  )
+  assert captured.tool_answer is answer
+  assert current_parent_context(session).tool_answer is answer

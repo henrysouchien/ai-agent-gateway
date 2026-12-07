@@ -633,16 +633,35 @@ def render_checklist_projection(checklist: TodoChecklist) -> str:
   )
 
 
-def render_open_items_reminder(checklist: TodoChecklist, *, sent: int, bound: int) -> str:
-  """The stop-time reminder (§6). ``sent`` counts this reminder."""
+def render_open_items_reminder(
+  checklist: TodoChecklist, *, sent: int, bound: int, after_answer: bool = False
+) -> str:
+  """The stop-time reminder (§6). ``sent`` counts this reminder.
+
+  ``after_answer`` is a stop whose reply carried the answer: the analyst
+  already has it, so a finished list is closed with ``todo`` alone and no
+  further text, and the run ends on that update
+  (``TodoSessionState.closes_after_answer``).
+  """
   open_items = checklist.open_items()
   noun = "item" if len(open_items) == 1 else "items"
-  return (
+  head = (
     f"You stopped with {len(open_items)} checklist {noun} still open:\n"
     + render_checklist(checklist, open_only=True)
-    + "\n\nContinue them, or update the checklist: mark items done if they are finished, "
-    "abandoned if they no longer apply, or blocked with the reason if you are waiting on "
-    f"the analyst or on data you cannot get. (Reminder {sent} of {bound}.)"
+    + "\n\n"
+  )
+  statuses = (
+    "mark items done if they are finished, abandoned if they no longer apply, or blocked "
+    "with the reason if you are waiting on the analyst or on data you cannot get"
+  )
+  if after_answer:
+    return head + (
+      "The analyst already has your answer. If it is complete, update the checklist with "
+      f"`{TODO_TOOL_NAME}` alone and write nothing more: {statuses}. Once no item is open the "
+      f"run ends on that update. If work is left, continue it. (Reminder {sent} of {bound}.)"
+    )
+  return head + (
+    f"Continue them, or update the checklist: {statuses}. (Reminder {sent} of {bound}.)"
   )
 
 
@@ -656,16 +675,20 @@ def render_analyst_edit_note(checklist: TodoChecklist) -> str:
 
 
 TODO_REMINDER_BOUND = 3
+TODO_TOOL_NAME = "todo"
 
 
 _TURN_SCAN_PAGE = 64
 
 
-def _prompt_first_line(content: Any) -> str | None:
-  """The first line of an analyst's request, or ``None`` for a message the
-  runner wrote itself (a continuation nudge, a notification) or one with no text."""
-  from .server_compaction import is_runner_injected_user_text
+def _prompt_first_line(event: Mapping[str, Any]) -> str | None:
+  """The first line of an analyst's ``user_message`` request, or ``None`` for a
+  message the runner wrote itself (a continuation nudge, a notification) or one
+  with no text. The row's recorded ``origin`` decides which; a row without one
+  falls back to matching the runner's own wording."""
+  from .server_compaction import is_runner_injected_user_message
 
+  content = event.get("content")
   if isinstance(content, str):
     text = content
   elif isinstance(content, Sequence):
@@ -677,7 +700,7 @@ def _prompt_first_line(content: Any) -> str | None:
   else:
     return None
   text = text.strip()
-  if is_runner_injected_user_text(text):
+  if is_runner_injected_user_message({"origin": event.get("origin"), "content": text}):
     return None
   head = text.split("\n\n## Current Session Context", 1)[0].strip()
   return next((ln.strip() for ln in head.splitlines() if ln.strip()), None)
@@ -703,8 +726,11 @@ class TodoSessionState:
   edit note); every model mutation is checked against it. ``reminders_sent``
   and ``moved_since_reminder`` are the stop-time bound (§6) and live only
   with the running turn: ``reset_turn`` runs at each analyst turn start.
-  ``pending_analyst_note`` is set by an analyst edit while a turn runs and
-  consumed by the runner at its next request boundary.
+  ``answer_reminder_turn`` is the model turn whose answer a reminder followed,
+  so the reply to it can be recognised as bookkeeping
+  (``closes_after_answer``). ``pending_analyst_note`` is set by an analyst
+  edit while a turn runs and consumed by the runner at its next request
+  boundary.
   """
 
   def __init__(
@@ -723,6 +749,7 @@ class TodoSessionState:
     self.model_seen_revision = checklist.revision
     self.reminders_sent = 0
     self.moved_since_reminder = True
+    self.answer_reminder_turn: int | None = None
     self.pending_analyst_note: str | None = None
     self.root_deliverable: str | None = None
     self.invoked_skills: tuple[str, ...] = ()
@@ -785,7 +812,7 @@ class TodoSessionState:
           if skill_name:
             invoked_newest_first.append(skill_name)
         elif ev_type == "user_message" and ev.get("client_kind") != "operator":
-          first_line = _prompt_first_line(ev.get("content"))
+          first_line = _prompt_first_line(ev)
           if first_line is not None:
             root_deliverable = first_line[:TODO_CONTENT_MAX_CHARS]
             found_user_turn = True
@@ -859,6 +886,7 @@ class TodoSessionState:
   def reset_turn(self) -> None:
     self.reminders_sent = 0
     self.moved_since_reminder = True
+    self.answer_reminder_turn = None
 
   def reminder_due(self) -> bool:
     """Open items, within the bound, and movement since the last reminder."""
@@ -868,12 +896,32 @@ class TodoSessionState:
       and self.moved_since_reminder
     )
 
-  def next_reminder(self) -> str:
+  def next_reminder(self, *, answer_turn: int | None) -> str:
+    """Count and render the reminder. ``answer_turn`` is the model turn whose
+    reply carried the answer, or ``None`` when the stop wrote no answer."""
     self.reminders_sent += 1
     self.moved_since_reminder = False
+    self.answer_reminder_turn = answer_turn
     self.mark_projected()
     return render_open_items_reminder(
-      self.checklist, sent=self.reminders_sent, bound=TODO_REMINDER_BOUND
+      self.checklist,
+      sent=self.reminders_sent,
+      bound=TODO_REMINDER_BOUND,
+      after_answer=answer_turn is not None,
+    )
+
+  def closes_after_answer(self, *, turn: int, tool_names: Sequence[str]) -> bool:
+    """Whether model turn ``turn`` is checklist bookkeeping after an answer:
+    the next turn after a reminder that followed the answer, made only of
+    ``todo`` calls, leaving no item pending or in progress. The run settles on
+    it without another model turn, so the answer stays the last text the
+    analyst gets; any other reply is work and runs as before."""
+    return (
+      self.answer_reminder_turn is not None
+      and turn == self.answer_reminder_turn + 1
+      and bool(tool_names)
+      and all(name == TODO_TOOL_NAME for name in tool_names)
+      and not self.checklist.open_items()
     )
 
   def note_tool_call(self) -> None:
@@ -913,6 +961,7 @@ __all__ = [
   "MODEL_OPS",
   "OPEN_STATUSES",
   "TODO_REMINDER_BOUND",
+  "TODO_TOOL_NAME",
   "TODO_SNAPSHOT_EVENT_TYPE",
   "TODO_STATUSES",
   "TodoActor",

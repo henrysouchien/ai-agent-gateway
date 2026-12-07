@@ -154,8 +154,8 @@ def placed_approval_bundle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> P
     mint_user_runtime_credentials(
       org_claim_key="approval-path-test-org-key-at-least-32-bytes",
       identity=UserRuntimeIdentity(
-        key="private-api-key", channel="excel", slug="alice",
-        email="alice@example.test", risk_user_id=17, role="analyst",
+        slug="alice",
+        email="alice@example.test", risk_user_id=17, role="invite",
         capabilities=("research",),
       ),
       storage_id="17",
@@ -225,12 +225,13 @@ def test_placed_approval_requires_explicit_transport(
 
 
 @pytest.mark.parametrize("transport", ["local", "agentcore"])
-def test_placed_approval_http_authentication_uses_transport_not_port(
+def test_placed_approval_calls_carry_the_approval_signed_claim_on_every_transport(
   placed_approval_bundle: Path,
   monkeypatch: pytest.MonkeyPatch,
   transport: str,
 ) -> None:
-  # A LocalProcess edge on 8090 has the same URL as the AgentCore tunnel.
+  # A LocalProcess edge on 8090 has the same URL as the AgentCore tunnel; both
+  # transports, blocking and async, sign each call with the approval key.
   monkeypatch.setenv(APPROVALS_EGRESS_URL_ENV, APPROVALS_EGRESS_URL)
   monkeypatch.setenv("HANK_APPROVAL_TRANSPORT", transport)
   requests: list[httpx.Request] = []
@@ -254,30 +255,29 @@ def test_placed_approval_http_authentication_uses_transport_not_port(
     lambda **kwargs: async_client(transport=mock_transport, **kwargs),
   )
   subsystem = build_runtime_approval_subsystem()
+  # One public call per transport: LocalProcess posts it on the blocking transport,
+  # AgentCore on the async one; the claim checks below hold for whichever it was.
   assert asyncio.run(subsystem.store.get("approval-not-found")) is None
   assert len(requests) == 1
-  headers = requests[0].headers
-  if transport == "agentcore":
-    assert not any(name in headers for name in AGENT_API_CLAIM_HEADERS.values())
-    return
 
-  claim = {key: headers[name] for key, name in AGENT_API_CLAIM_HEADERS.items()}
   bundle = load_user_runtime_credentials({
     USER_RUNTIME_CREDENTIALS_FILE_ENV: str(placed_approval_bundle),
   })
   assert bundle is not None
-  assert claim["user_id"] == bundle.approval_claim_signing.user_id
-  assert claim["user_email"] == bundle.approval_claim_signing.user_email
-  canonical = canonical_agent_api_claim_bytes(
-    audience=claim["audience"], issued_at=int(claim["issued_at"]),
-    expiry=int(claim["expiry"]), user_id=claim["user_id"],
-    user_email=claim["user_email"], nonce=claim["nonce"],
-  )
-  approval_signature = hmac.new(
-    bundle.approval_claim_signing.key.encode(), canonical, hashlib.sha256,
-  ).hexdigest()
-  risk_signature = hmac.new(
-    bundle.claim_signing.key.encode(), canonical, hashlib.sha256,
-  ).hexdigest()
-  assert claim["signature"] == approval_signature
-  assert claim["signature"] != risk_signature
+  for request in requests:
+    claim = {key: request.headers[name] for key, name in AGENT_API_CLAIM_HEADERS.items()}
+    assert claim["user_id"] == bundle.approval_claim_signing.user_id
+    assert claim["user_email"] == bundle.approval_claim_signing.user_email
+    canonical = canonical_agent_api_claim_bytes(
+      audience=claim["audience"], issued_at=int(claim["issued_at"]),
+      expiry=int(claim["expiry"]), user_id=claim["user_id"],
+      user_email=claim["user_email"], nonce=claim["nonce"],
+    )
+    approval_signature = hmac.new(
+      bundle.approval_claim_signing.key.encode(), canonical, hashlib.sha256,
+    ).hexdigest()
+    risk_signature = hmac.new(
+      bundle.claim_signing.key.encode(), canonical, hashlib.sha256,
+    ).hexdigest()
+    assert claim["signature"] == approval_signature
+    assert claim["signature"] != risk_signature

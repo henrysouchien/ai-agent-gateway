@@ -18,7 +18,7 @@ control plane's authenticated deciders; no dispatcher executes on it.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Generic, TypeVar, Union
 
 from .autonomous_approval_channel import AutonomousApprovalChannelChild
@@ -149,17 +149,49 @@ def child_approval_route(
 ) -> ApprovalRoute[_StoreT, _PolicyT]:
   """The route an in-process child of ``route``'s owner admits with.
 
-  A child of a detached run asks through the run's channel, but its job is not
-  the run's: the parent admits a private executable capture only for the run's
-  own job, and no relaunch can restore an in-process child. Its route therefore
-  carries no capture writer, so its ask is the public request and a live wait.
+  A child of a detached run asks through the run's channel and private capture
+  writer, naming its own job alongside the run's verified ``owner_job_id``, so
+  the ask parks both the child and the detached process.
   """
 
   if isinstance(route, DurableLocalApprovalRoute):
     return InProcessDelegatedApprovalRoute(route)
-  if isinstance(route, ParentDelegatedApprovalRoute):
-    return replace(route, private_capture_writer=None)
   return route
+
+
+def route_parks_owner_on_child_park(
+  route: ApprovalRoute[_StoreT, _PolicyT],
+) -> bool:
+  """Whether a parked descendant on ``route`` parks its owning runner's turn."""
+
+  return (
+    isinstance(route, ParentDelegatedApprovalRoute)
+    and route.private_capture_writer is not None
+  )
+
+
+def route_carries_prepared_authorization(
+  route: ApprovalRoute[_StoreT, _PolicyT],
+  *,
+  human_hold: bool,
+) -> bool:
+  """Whether a registered prepared authorization has custody on this route.
+
+  The apply of a prepared raw-patch authorization is executed by the process
+  that owns the ledger, which resolves its reference to an approval row and the
+  prepared bytes written beside it. A route with a ledger writes both. A
+  detached child owns no ledger: its parent writes them from the child's
+  private capture lane, but only for a request settled under the launch
+  authority; a request held for a human has no byte-carrying row yet.
+  """
+
+  if route_ledger(route) is not None:
+    return True
+  return (
+    isinstance(route, ParentDelegatedApprovalRoute)
+    and route.private_capture_writer is not None
+    and not human_hold
+  )
 
 
 def route_store(
@@ -234,7 +266,9 @@ __all__ = [
   "ParentDelegatedApprovalRoute",
   "bind_session_approval_route",
   "child_approval_route",
+  "route_carries_prepared_authorization",
   "route_ledger",
+  "route_parks_owner_on_child_park",
   "route_policy",
   "route_session",
   "route_store",

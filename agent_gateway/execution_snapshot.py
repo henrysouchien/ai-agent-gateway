@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import datetime
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
 from agent_workflow_contracts import (
@@ -17,12 +17,32 @@ from agent_workflow_contracts import (
 from agent_workflow_contracts.models import AdmittedContextWire
 
 
+class MissingGrantedToolDefinitionsError(ValueError):
+  """Raised when an admitted ToolGrant names tool(s) absent from provider definitions."""
+
+  code: str = "missing_granted_tool_definitions"
+
+  def __init__(self, missing_tools: Iterable[str]) -> None:
+    self.missing_tools: tuple[str, ...] = tuple(sorted(missing_tools))
+    super().__init__(
+      "provider tool definitions are missing for grant: " + ", ".join(self.missing_tools)
+    )
+
+
 def provider_tool_definitions_for_grant(
   definitions: Sequence[Mapping[str, Any]],
   *,
   grant: ToolGrant,
 ) -> tuple[ProviderToolDefinition, ...]:
-  """Freeze exactly the provider definitions named by one resolved grant."""
+  """Freeze exactly the provider definitions named by one resolved grant.
+
+  The grant is the child's *available* set, so every granted tool has its
+  definition frozen here, shown or not. Which of them the child is first shown
+  is not recorded in this tuple: the snapshot's
+  ``admitted_context.on_demand_tool_ids`` marks the on-demand part, and a load
+  reads the frozen definition (``sealed_tool_loads.SealedToolSet``), so a
+  resume replays the same schemas.
+  """
 
   if not isinstance(grant, ToolGrant):
     raise TypeError("grant must be a ToolGrant")
@@ -39,10 +59,7 @@ def provider_tool_definitions_for_grant(
     by_name[snapshot.name] = snapshot
   missing = granted_set - by_name.keys()
   if missing:
-    raise ValueError(
-      "provider tool definitions are missing for grant: "
-      + ", ".join(sorted(missing))
-    )
+    raise MissingGrantedToolDefinitionsError(missing)
   return tuple(by_name[name] for name in exact_granted_tools if name in by_name)
 
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Collection
 import hashlib
 import json
 import time
@@ -9,6 +10,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from agent_gateway.approval_store import SQLiteApprovalStore
 from fastapi import HTTPException
 
 from model_authority.bind import CapabilityBind
@@ -464,6 +466,64 @@ def test_batch_parent_rebind_carries_authenticated_session_token() -> None:
   assert parent.session_token == "caller-issued-jwt"
 
 
+def test_batch_parent_rebound_to_storage_id_preserves_callback_issuer_and_keeper() -> None:
+  """When a batch parent is rebound from login slug to storage_id, it must carry the
+  authenticated session's per-turn callback token issuer and edge binding keeper so
+  long-running batch child stages never hit 401 session expired after 60 minutes."""
+  handle = CredentialHandle(
+    handle_id="user:1:anthropic",
+    provider="anthropic",
+    principal="user",
+    tenant_id="tenant-a",
+    actor_id="1",
+  )
+
+  async def fake_issuer(turn_id: str) -> str:
+    return f"delegated-{turn_id}"
+
+  def fake_keeper(token: str) -> Any:
+    return token
+
+  session = GatewaySession(
+    session_id="sess-login-slug",
+    api_key_hash="hash-slug",
+    created_at=100,
+    expires_at=3700,
+    user_id="henry",
+    risk_user_id=1,
+    role="owner",
+    kind="control",
+    auth_config={"provider": "anthropic", "api_key": "user-secret"},
+    session_token="expiring-60m-client-jwt",
+    session_credential_handle=handle,
+    channel="cli",
+  )
+  session.tool_callback_token_issuer = fake_issuer
+  session.tool_callback_binding_keeper = fake_keeper
+
+  _resolver, execution = batches._batch_capability_execution_context(
+    app_state=SimpleNamespace(gateway_config=_config()),
+    user_id="1",
+    authenticated_session=session,
+  )
+
+  parent = batches._batch_parent_session(
+    user_id="1",
+    user_email=None,
+    role=session.role,
+    tenant_id="tenant-a",
+    channel=session.channel,
+    authenticated_session=session,
+    session_driver_execution=execution,
+  )
+
+  assert parent is not session
+  assert parent.user_id == "1"
+  assert parent.tool_callback_token_issuer is fake_issuer
+  assert parent.tool_callback_binding_keeper is fake_keeper
+  assert parent.session_token is None
+
+
 def test_sessionless_batch_parent_carries_no_session_token() -> None:
   service_handle = CredentialHandle(
     handle_id="service:batch:anthropic",
@@ -626,22 +686,54 @@ class _DispatchRegistry:
     self.status = "running"
     self.launch_record = {
       "approval_policy": "approve_all",
-      "approve_live_orders": False,
     }
 
-  def launch_approval_settings(self, _batch_id: int) -> dict[str, object]:
+  def launch_approval_settings(self, batch_id: int) -> dict[str, Any]:
     return dict(self.launch_record)
 
   def close(self) -> None:
     return None
 
-  def lookup_batch_dispatch(self, **_kwargs: Any) -> None:
+  def lookup_batch_dispatch(
+    self, *, user_id: str, dispatch_key: str, request_spec: dict[str, Any],
+  ) -> None:
     return None
 
-  def list_active_batches(self, _user_id: str) -> list[dict[str, Any]]:
+  def list_batches(self, user_id: str, limit: int = 20) -> list[dict[str, Any]]:
+    raise AssertionError("unused")
+
+  def record_batch_dispatch_rejection(
+    self, *, user_id: str, dispatch_key: str, request_spec: dict[str, Any],
+    status_code: int, detail: Any,
+  ) -> Any:
+    raise AssertionError("unused")
+
+  def list_active_batches(self, user_id: str) -> list[dict[str, Any]]:
     return []
 
-  def get_batch_digest(self, _batch_id: int) -> dict[str, Any]:
+  def list_child_outcomes(self, batch_id: int) -> list[batches.BatchChildOutcome]:
+    raise AssertionError("unused")
+
+  def cancel_batch_children(self, batch_id: int) -> list[batches.BatchChildCancelOutcome]:
+    raise AssertionError("unused")
+
+  def child_cancel_outcomes(self, batch_id: int) -> list[batches.BatchChildCancelOutcome]:
+    raise AssertionError("unused")
+
+
+  def get_batch_verdict_matrix(self, batch_id: int) -> list[dict[str, Any]]:
+    raise AssertionError("unused")
+
+  def get_batch_candidates(self, batch_id: int, top_n: int) -> list[dict[str, Any]]:
+    raise AssertionError("unused")
+
+  def get_batch_proposals(self, batch_id: int) -> list[dict[str, Any]]:
+    raise AssertionError("unused")
+
+  def get_batch_failures(self, batch_id: int) -> list[dict[str, Any]]:
+    raise AssertionError("unused")
+
+  def get_batch_digest(self, batch_id: int) -> dict[str, Any]:
     return {
       "batch_id": 17,
       "user_id": "alice",
@@ -651,10 +743,10 @@ class _DispatchRegistry:
 
   def transition_status_if_current(
     self,
-    _batch_id: int,
+    batch_id: int,
     status: str,
     *,
-    expected_statuses: set[str],
+    expected_statuses: Collection[str],
     error: str | None = None,
   ) -> bool:
     _ = error
@@ -681,6 +773,7 @@ def _dispatch_app_state(
   controller: Any,
   task_registry: batches.BatchTaskRegistry,
   gateway_config: SimpleNamespace,
+  approval_store: SQLiteApprovalStore | None = None,
 ) -> SimpleNamespace:
   return SimpleNamespace(
     batch_backend=batches.BatchBackend(
@@ -705,7 +798,7 @@ def _dispatch_app_state(
     ),
     gateway_config=gateway_config,
     batch_task_registry=task_registry,
-    gateway_approval_store=None,
+    gateway_approval_store=approval_store or SQLiteApprovalStore(tmp_path / "approvals.sqlite3"),
     gateway_approval_policy=None,
     user_event_bus=_DispatchEventBus(),
     gateway_claim_signing_authority=GatewayClaimSigningAuthority(
@@ -979,10 +1072,7 @@ def test_batch_credential_unavailable_remains_a_503(monkeypatch: pytest.MonkeyPa
       "credential_unavailable", "no active credential", capability_id="session.driver",
     )
 
-  registry = SimpleNamespace(
-    lookup_batch_dispatch=lambda **_kwargs: None,
-    close=lambda: None,
-  )
+  registry = _DispatchRegistry()
   backend = SimpleNamespace(registry_for_user=lambda _user_id: registry)
   monkeypatch.setattr(batches, "_batch_backend", lambda _state: backend)
   monkeypatch.setattr(batches, "_task_registry_for_state", lambda _state: SimpleNamespace())
@@ -1226,15 +1316,20 @@ def test_batch_keeps_its_launch_approval_settings_after_the_operator_file_flips(
 ) -> None:
   """A headless batch decides under the snapshot taken when its row was created."""
 
-  from agent_gateway.run_settings import set_operator_setting
   from agent_gateway.single_user_policy import current_approval_settings
 
   async def _run() -> None:
-    monkeypatch.setenv("HANK_RUN_SETTINGS_PATH", str(tmp_path / "operator.json"))
-    set_operator_setting("approval_policy", launch_value)
+    store = SQLiteApprovalStore(tmp_path / "approvals.sqlite3")
+
+    async def set_row(value: str) -> None:
+      await store.set_approval_policy(
+        tenant_storage_id="alice", approval_policy=value,  # pyright: ignore[reportArgumentType]
+        decider_id="alice", caller_kind="human", channel="test",
+      )
+
+    await set_row(launch_value)
     launch_record = {
       "approval_policy": launch_value,
-      "approve_live_orders": False,
     }
     seen: list[dict[str, object]] = []
     service_handle = CredentialHandle(
@@ -1247,20 +1342,14 @@ def test_batch_keeps_its_launch_approval_settings_after_the_operator_file_flips(
     registry = _DispatchRegistry()
     registry.launch_record = launch_record
 
-    def read_persisted_launch(_batch_id: int) -> dict[str, object]:
-      # The row is the launch snapshot. Flipping the file in this read is the
-      # mid-batch change: a pin that re-snapshots the live file binds the flip.
-      set_operator_setting("approval_policy", flipped)
-      return dict(launch_record)
-
-    registry.launch_approval_settings = read_persisted_launch
-
     class _Controller:
       def acquire_batch_run(self, _payload: dict[str, Any], **_kwargs: Any):
         return 17, "alice", None
 
       async def run_acquired_batch(self, *_args: Any, **_kwargs: Any) -> None:
         async def stage_body() -> None:
+          # The owner flips its row mid-batch; the stage keeps the launch record.
+          await set_row(flipped)
           seen.append(current_approval_settings().record())
 
         await stage_body()
@@ -1276,6 +1365,7 @@ def test_batch_keeps_its_launch_approval_settings_after_the_operator_file_flips(
       controller=_Controller(),
       task_registry=task_registry,
       gateway_config=_config(service_handle=service_handle),
+      approval_store=store,
     )
     monkeypatch.setattr(
       batches,
@@ -1293,6 +1383,6 @@ def test_batch_keeps_its_launch_approval_settings_after_the_operator_file_flips(
     assert task is not None
     await task
     assert seen == [launch_record]
-    assert current_approval_settings().approval_policy == flipped
+    assert (await store.get_approval_policy(tenant_storage_id="alice")).approval_policy == flipped
 
   asyncio.run(_run())

@@ -19,6 +19,7 @@ from hank_model_transport.capability_execution import (
   CapabilityExecutionResolver,
   materialize_frozen_bind,
 )
+from hank_model_transport.providers import installed_adapter_providers
 from hank_model_transport.providers.anthropic_oauth import is_anthropic_generation_ref
 from model_authority.bind import CapabilityBind
 from model_authority.binding import CapabilityResolutionError
@@ -43,6 +44,7 @@ from .runner_callbacks import (
 )
 from .runner_background_lifecycle import _runner_module_attr
 from .runner_session_lifecycle import _runner_attr
+from .tool_dispatcher import _ParentDecidedExecutor
 from .runner_state import ToolResultContext, normalized_run_config
 from .runner_usage import (
   build_usage_event as _build_usage_event,
@@ -116,11 +118,13 @@ class _UnmaterializableParkedBindExecutor:
   async def admit_approved_binding(
     self,
     *,
+    approval_id: str,
     job_id: str,
     tool_call_id: str,
     nonce: str,
   ) -> tuple[Any | None, dict[str, Any] | None]:
     admitted, error = await self._executor.admit_approved_binding(
+      approval_id=approval_id,
       job_id=job_id,
       tool_call_id=tool_call_id,
       nonce=nonce,
@@ -145,6 +149,21 @@ class _UnmaterializableParkedBindExecutor:
     raise RuntimeError(
       f"unmaterializable parked capability bind {self._parked_bind.model_key!r} cannot execute admitted binding"
     )
+
+class _MissingParkedBindExecutor:
+  """Refuse replay when the exact approval park cannot be restored."""
+
+  def __init__(self, dispatcher: Any) -> None:
+    self._dispatcher = dispatcher
+
+  async def admit_approved_binding(self, **_kwargs: Any) -> Any:
+    return None, self._dispatcher._approved_binding_error(
+      "not_restorable",
+      "The exact approval park and its capability bind cannot be restored.",
+    )
+
+  async def execute_admitted_binding(self, *_args: Any, **_kwargs: Any) -> Any:
+    raise RuntimeError("a missing approval park cannot execute")
 
 class RunnerHooksLifecycleMixin:
   if TYPE_CHECKING:
@@ -360,145 +379,65 @@ class RunnerHooksLifecycleMixin:
 
   async def _parked_capability_bind_from_log(
     self,
+    approval_id: str,
     tool_call_id: str,
-    *,
-    session_log: AgentSessionLog | None,
-  ) -> CapabilityBind | None:
-    if session_log is None:
-      return None
-    entries, _ = await session_log.query(
-      event_types={"assistant_message"},
+  ) -> tuple[bool, CapabilityBind | None]:
+    """Recover a delegated ask's parked bind from its park in the source log.
+
+    The park is the one awaiting-approval terminal naming ``approval_id``: none,
+    or more than one, is not restorable, as is a bind it records that does not
+    parse. A park written before parks recorded their bind carries none; it
+    resumes as it did, on the bind of the assistant message that made the call,
+    else on the runner's own bind (None). Returns ``(restorable, bind)``.
+    """
+    from .approval_continuation import ApprovalContinuationOwner
+
+    executor = getattr(self, "_resume_approved_executor", None)
+    continuation = executor.continuation if isinstance(executor, _ParentDecidedExecutor) else None
+    raw_path = continuation.get("session_log_path") if isinstance(continuation, Mapping) else None
+    # The predecessor's journal is read, never opened as a writer.
+    source_log: AgentSessionLog | None = (
+      AgentSessionLog(
+        path=Path(raw_path.strip()),
+        _create_active_on_open=False,
+        _repair_manifest_on_open=False,
+      )
+      if isinstance(raw_path, str) and raw_path.strip()
+      else getattr(self, "_agent_session_log", None)
     )
-    for entry in reversed(entries):
-      ev = entry.event
-      blocks = ev.get("content_blocks")
-      if not isinstance(blocks, list) or not any(
-        isinstance(block, Mapping)
-        and block.get("type") == "tool_use"
-        and block.get("id") == tool_call_id
-        for block in blocks
+    if source_log is None:
+      return False, None
+    matches = []
+    async for entry in source_log.iter_from():
+      event = entry.event
+      if (
+        event.get("type") == "stream_complete"
+        and event.get("terminal_disposition") == "awaiting_approval"
+        and event.get("approval_id") == approval_id
       ):
-        continue
-      raw_bind = (ev.get("usage") or {}).get("capability_bind")
-      if raw_bind is None:
-        return None
-      return CapabilityBind.from_json(raw_bind)
-    return None
+        matches.append(event)
+    if len(matches) != 1:
+      return False, None
+    if "capability_bind" not in matches[0]:
+      return True, await ApprovalContinuationOwner.extract_pre_revision_parked_capability_bind(
+        source_log, tool_call_id,
+      )
+    raw_bind = matches[0]["capability_bind"]
+    if not isinstance(raw_bind, dict):
+      return False, None
+    try:
+      return True, CapabilityBind.from_json(raw_bind)
+    except (TypeError, ValueError):
+      return False, None
 
   async def _restore_resume_approved_capability_execution(self) -> None:
     """Restore the parked capability execution before replaying an approved call."""
-    approved_call = getattr(self, "_resume_approved_call", None)
-    if approved_call is None:
-      return
-    initial_execution = getattr(self, "_capability_execution", None)
-    if not isinstance(initial_execution, BoundCapabilityExecution):
-      return
-    resolver = initial_execution.resolver
-    if resolver is None:
-      return
-    initial_bind = initial_execution.bind
-    executor = getattr(self, "_resume_approved_executor", None)
-    continuation = getattr(executor, "_continuation", None)
-    if isinstance(continuation, Mapping):
-      raw_log_path = continuation.get("session_log_path")
-      authoritative_log: AgentSessionLog | None = (
-        AgentSessionLog(
-          path=Path(raw_log_path.strip()),
-          _create_active_on_open=False,
-          _repair_manifest_on_open=False,
-        )
-        if isinstance(raw_log_path, str) and raw_log_path.strip()
-        else getattr(self, "_agent_session_log", None)
-      )
-    else:
-      authoritative_log = getattr(self, "_agent_session_log", None)
+    from .approval_continuation import ApprovalContinuationOwner
 
-    parked_bind = await self._parked_capability_bind_from_log(
-      approved_call.tool_call_id,
-      session_log=authoritative_log,
+    await ApprovalContinuationOwner.restore_runner_parked_capability_execution(
+      self,
+      unmaterializable_executor_cls=_UnmaterializableParkedBindExecutor,
     )
-    if parked_bind is None:
-      return
-    if (
-      parked_bind.capability_id != initial_bind.capability_id
-      or parked_bind.run_mode != initial_bind.run_mode
-      or parked_bind.credential_principal != initial_bind.credential_principal
-    ):
-      raise ValueError("resumed approved capability bind changes execution authority")
-    if (
-      parked_bind.provider == "anthropic"
-      and isinstance(continuation, Mapping)
-      and "credential_generation_ref" in continuation
-    ):
-      raw_gen = continuation.get("credential_generation_ref")
-      if isinstance(raw_gen, str) and is_anthropic_generation_ref(raw_gen):
-        parked_bind = parked_bind.model_copy(update={"credential_ref": raw_gen})
-    if parked_bind == initial_bind:
-      return
-    gateway_session = getattr(self, "_gateway_session", None)
-    user_scope = (
-      getattr(gateway_session, "risk_user_id", None)
-      or getattr(self, "_usage_user_id", None)
-    )
-    lane = (
-      "fallback_hop"
-      if parked_bind.model_key != initial_bind.model_key
-      else resolver.selection_lane(initial_bind)
-    )
-    try:
-      parked_execution = materialize_frozen_bind(
-        resolver,
-        parked_bind,
-        selection_lane=lane,
-        user_scope=user_scope,
-        base_config=self._auth_config,
-      )
-    except CapabilityResolutionError:
-      if executor is not None:
-        setattr(
-          self,
-          "_resume_approved_executor",
-          _UnmaterializableParkedBindExecutor(
-            self._dispatcher,
-            executor=executor,
-            parked_bind=parked_bind,
-          ),
-        )
-      return
-    self._install_capability_execution({}, parked_execution)
-    spawning_context = self._dispatcher.capture_spawning_turn().context
-    if (
-      parked_execution.bind.model_key != initial_bind.model_key
-      and spawning_context is not None
-      and spawning_context.selection_snapshot is not None
-    ):
-      role = resolver._fallback_role(
-        initial_bind,
-        spawning_context.selection_snapshot,
-        spawning_context.selection_provenance.role
-        if spawning_context.selection_provenance is not None
-        else None,
-      )
-      chain = project_fallback_chain(
-        resolver.registry,
-        resolver.selection_policy,
-        initial_bind.capability_id,
-        role,
-        selection_snapshot=spawning_context.selection_snapshot,
-      )
-      for idx, entry in enumerate(chain.entries):
-        if entry.model_key == parked_execution.bind.model_key:
-          progress = resolver._fallback_progress_for(
-            spawning_context.selection_snapshot,
-            initial_bind.capability_id,
-            role,
-            initial_bind.model_key,
-            initial_bind.selection_source,
-            create=True,
-          )
-          if progress is not None:
-            progress.positions[resolver._fallback_position(parked_execution.bind)] = idx
-          break
   @staticmethod
   def _usage_has_tokens(usage_totals: Dict[str, int]) -> bool:
     return _runner_module_attr("_usage_has_tokens", _usage_has_tokens)(usage_totals)
@@ -508,10 +447,31 @@ class RunnerHooksLifecycleMixin:
     return _runner_module_attr("_usage_delta", _usage_delta)(before, after)
 
   def _build_usage_event(self, *, model: str, usage_totals: _UsageTotals) -> UsageEvent:
-    cost = self._estimate_usage_cost(model, usage_totals)
-    # Fallback can replace the provider mid-session; its pricing table owns
-    # this event's version, not the identity captured at session creation.
-    rate_table = getattr(self._provider, "_rate_table", None)
+    bind_receipt = usage_totals.get("capability_bind")
+    serving_provider = self._provider
+    if (
+      isinstance(bind_receipt, dict)
+      and bind_receipt.get("provider")
+      and str(bind_receipt["provider"]) != getattr(self._provider, "name", None)
+    ):
+      adapter_id = str(bind_receipt.get("adapter") or "")
+      provider_cls = installed_adapter_providers().get(adapter_id)
+      if provider_cls is not None:
+        serving_provider = provider_cls()
+    if serving_provider is self._provider:
+      cost = self._estimate_usage_cost(model, usage_totals)
+    else:
+      cost = _runner_attr(self, "_estimate_usage_cost", _estimate_usage_cost)(
+        serving_provider, model, usage_totals,
+      )
+    # Fallback or failover can replace the provider mid-session; its pricing
+    # table owns this event's version, not the identity captured at creation.
+    rate_table = getattr(serving_provider, "_rate_table", None)
+    provider_name = (
+      str(bind_receipt["provider"])
+      if isinstance(bind_receipt, dict) and bind_receipt.get("provider")
+      else getattr(serving_provider, "name", None)
+    )
     return _runner_attr(self, "_build_usage_event", _build_usage_event)(
       user_id=self._usage_user_id,
       session_id=self._full_session_id,
@@ -519,7 +479,7 @@ class RunnerHooksLifecycleMixin:
       parent_turn_id=self._parent_turn_id,
       timestamp=_runner_attr(self, "time", time).time(),
       model=model,
-      provider_name=getattr(self._provider, "name", None),
+      provider_name=provider_name,
       usage_totals=usage_totals,
       cost_total=float(cost.total),
       rate_table_version=getattr(rate_table, "version", self._rate_table_version),
@@ -550,9 +510,20 @@ class RunnerHooksLifecycleMixin:
       recorded["fallback"] = None
     return recorded
 
+  def set_spend_ceiling_usd(self, max_usd: float | None) -> None:
+    """Configure a supported per-run dollar ceiling (allows a final closing answer before abort)."""
+    if max_usd is not None and (isinstance(max_usd, bool) or float(max_usd) <= 0.0):
+      raise ValueError("max_usd must be a positive number or None")
+    self._spend_ceiling_usd: float | None = float(max_usd) if max_usd is not None else None
+    self._spend_ceiling_spent_usd: float = 0.0
+    self._spend_ceiling_final_issued: bool = False
+
   async def _call_on_usage(
     self, usage_event: UsageEvent, *, usage_state: UsageState = "succeeded"
   ) -> None:
+    cost_delta = float(getattr(usage_event, "cost_usd", 0.0) or 0.0)
+    if cost_delta > 0.0:
+      self._spend_ceiling_spent_usd = float(getattr(self, "_spend_ceiling_spent_usd", 0.0)) + cost_delta
     await _runner_attr(self, "_call_usage_event_hook", _call_usage_event_hook)(
       self._aggregator,
       usage_event,

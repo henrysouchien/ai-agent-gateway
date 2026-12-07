@@ -17,7 +17,7 @@ from agent_gateway.control_run_lifecycle import (
 )
 from agent_gateway.event_adapter import adapt_control_event
 from agent_gateway.events import DEFAULT_SCHEMA_VERSION
-from agent_gateway.event_log import UserEventBus
+from agent_gateway.event_log import CursorAheadOfRunError, UserEventBus
 from agent_gateway.session import (
   AuthManager,
   GatewaySession,
@@ -290,19 +290,11 @@ def _event_run_id(event: dict[str, Any]) -> str | None:
   return None
 
 
-def _autonomous_record_for_run(app_state: Any, run_id: str) -> Any | None:
+def _autonomous_run_for_owner(app_state: Any, run_id: str, owner_user_id: str) -> Any | None:
   registry = getattr(app_state, "subprocess_registry", None)
-  tasks = getattr(registry, "_tasks", None)
-  if not isinstance(tasks, dict):
+  if registry is None:
     return None
-  record = tasks.get(run_id)
-  if record is not None:
-    return record
-  return next((task for task in tasks.values() if getattr(task, "control_run_id", None) == run_id), None)
-
-
-def _autonomous_record_owner_user_id(record: Any) -> str:
-  return str(getattr(record, "owner_user_id", None) or "").strip()
+  return registry.run_for_owner(run_id, owner_user_id)
 
 
 def _autonomous_replay_events_for_record(record: Any) -> list[dict[str, Any]]:
@@ -336,10 +328,11 @@ async def _seed_autonomous_replay_buffer(
   user_event_bus: UserEventBus,
   app_state: Any,
   run_id: str | None,
+  owner_user_id: str,
 ) -> str | None:
   if run_id is None:
     return None
-  record = _autonomous_record_for_run(app_state, run_id)
+  record = _autonomous_run_for_owner(app_state, run_id, owner_user_id)
   if record is None:
     return None
   control_run_id = getattr(record, "control_run_id", None)
@@ -348,7 +341,7 @@ async def _seed_autonomous_replay_buffer(
   events = _autonomous_replay_events_for_record(record)
   if events:
     await user_event_bus.seed_replay_buffer(
-      _autonomous_record_owner_user_id(record),
+      owner_user_id,
       control_run_id,
       events,
       terminated=_autonomous_record_is_terminated(record),
@@ -407,14 +400,10 @@ def _run_visible_to_session(
       and _channel_matches(session.channel, authenticated.channel)
     )
 
-  record = _autonomous_record_for_run(app_state, run_id)
+  record = _autonomous_run_for_owner(app_state, run_id, session_owner_user_id(authenticated))
   if record is None:
     return run_id.startswith("batch_")
-  return (
-    _autonomous_record_owner_user_id(record)
-    == session_owner_user_id(authenticated)
-    and _channel_matches(getattr(record, "channel", None), authenticated.channel)
-  )
+  return _channel_matches(getattr(record, "channel", None), authenticated.channel)
 
 
 def _event_visible_to_session(
@@ -571,6 +560,7 @@ def build_events_router(
         user_event_bus=user_event_bus,
         app_state=request.app.state,
         run_id=scoped_run_id,
+        owner_user_id=session_owner_user_id(authenticated),
       )
       if autonomous_run_id is not None:
         scoped_run_id = autonomous_run_id
@@ -589,11 +579,22 @@ def build_events_router(
         control_run_id=scoped_run_id,
       )
     else:
-      subscription = await user_event_bus.subscribe_entries(
-        session_owner_user_id(authenticated),
-        control_run_id=scoped_run_id,
-        after_seq=normalized_after_seq,
-      )
+      try:
+        subscription = await user_event_bus.subscribe_entries(
+          session_owner_user_id(authenticated),
+          control_run_id=scoped_run_id,
+          after_seq=normalized_after_seq,
+        )
+      except CursorAheadOfRunError as exc:
+        raise HTTPException(
+          status_code=409,
+          detail={
+            "error": "cursor_ahead_of_run",
+            "run_id": exc.control_run_id,
+            "after_seq": exc.after_seq,
+            "last_seq": exc.last_seq,
+          },
+        ) from exc
 
     async def event_generator() -> AsyncIterator[bytes]:
       try:

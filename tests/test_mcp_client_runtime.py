@@ -76,6 +76,31 @@ def test_parent_close_contexts_routes_suppression_and_logger(monkeypatch) -> Non
   assert str(logger.debugs[0][1]) == "close failed"
 
 
+def test_parent_close_contexts_exits_in_calling_task_and_enforces_timeout(monkeypatch) -> None:
+  logger = _CaptureLogger()
+  seen_tasks: list[asyncio.Task[object] | None] = []
+
+  class _SameTaskContext:
+    async def __aexit__(self, exc_type, exc, tb):
+      seen_tasks.append(asyncio.current_task())
+
+  class _HangingContext:
+    async def __aexit__(self, exc_type, exc, tb):
+      await asyncio.sleep(60)
+
+  monkeypatch.setattr(mcp_client_module, "log", logger)
+
+  async def _run() -> asyncio.Task[object] | None:
+    caller = asyncio.current_task()
+    await McpClientManager._close_contexts([_SameTaskContext()])
+    await McpClientManager._close_contexts([_HangingContext()], close_timeout_seconds=0.01)
+    return caller
+
+  caller_task = asyncio.run(_run())
+  assert seen_tasks == [caller_task]
+  assert any("timed out" in str(args[0]) for args in logger.warnings)
+
+
 def test_parent_suppression_wrapper_uses_parent_filter_alias_and_logger(monkeypatch) -> None:
   events: list[object] = []
 
@@ -157,18 +182,25 @@ def test_runtime_read_claude_config_refuses_every_non_config_document(tmp_path: 
   config_path = tmp_path / "mcp.json"
   load = __import__("json").load
 
-  assert read_claude_config(None, json_load=load) == {}
-  assert read_claude_config(tmp_path / "absent.json", json_load=load) == {}
+  def read_config(path: Path | None):
+    return read_claude_config(path, json_load=load, read_bytes=mcp_client_module.mcp_config_snapshot)
+
+  assert read_config(None) == {}
+  assert read_config(tmp_path / "absent.json") == {}
 
   for stored in ("[]", '"text"', "null", '{"mcpServers": []}', '{"mcpServers": null}', "", "{"):
+    mcp_client_module.reset_mcp_config_snapshots()
     config_path.write_text(stored, encoding="utf-8")
     with pytest.raises(McpConfigError):
-      read_claude_config(config_path, json_load=load)
+      read_config(config_path)
   config_path.write_bytes(b"\xff\xfe")
+  mcp_client_module.reset_mcp_config_snapshots()
   with pytest.raises(McpConfigError):
-    read_claude_config(config_path, json_load=load)
+    read_config(config_path)
 
   config_path.write_text('{"mcpServers": {}}', encoding="utf-8")
-  assert read_claude_config(config_path, json_load=load) == {"mcpServers": {}}
+  mcp_client_module.reset_mcp_config_snapshots()
+  assert read_config(config_path) == {"mcpServers": {}}
   config_path.write_text("{}", encoding="utf-8")
-  assert read_claude_config(config_path, json_load=load) == {}
+  mcp_client_module.reset_mcp_config_snapshots()
+  assert read_config(config_path) == {}

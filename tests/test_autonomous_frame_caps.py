@@ -715,7 +715,7 @@ def test_private_capture_preserves_original_cap_error_if_finding_send_fails(
   def fail_finding(*args: Any, **kwargs: Any) -> None:
     raise diagnostic_error
 
-  monkeypatch.setattr(event_module.AutonomousEventChannelChild, "_send_event", fail_finding)
+  monkeypatch.setattr(event_module.AutonomousEventChannelChild, "_admit_event", fail_finding)
   before = event_module.frame_cap_metrics.snapshot()
   with create_autonomous_event_channel(io_timeout_seconds=1) as pair:
     pair.child.start(timeout_seconds=1)

@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import Annotated, Any, Callable, Literal
 
-from fastapi import APIRouter, Response
+from fastapi import APIRouter, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 from agent_gateway.user_identity_mapping import StorageIdentityFinding
@@ -18,8 +19,14 @@ from agent_gateway.auth import (
 )
 from agent_gateway.subject_assertion import SubjectVerificationUnavailable
 from agent_gateway.approval_route import bind_session_approval_route
+from agent_gateway.approvals import caller_kind_from_presence
+from agent_gateway import connection_ceremony as _connection_ceremony
 from hank_model_transport.providers.anthropic_oauth import ANTHROPIC_USER_SCOPE_FIELD
-from agent_gateway.session import AuthManager
+from agent_gateway.session import (
+  AuthManager,
+  PresentRunMustBeMapping,
+  init_context_run_attribution,
+)
 from agent_gateway.ttl_policy import (
   CONTROL_SESSION_TTL,
   TtlResolver,
@@ -27,6 +34,7 @@ from agent_gateway.ttl_policy import (
   resolve_ttl_seconds,
 )
 
+log = logging.getLogger(__name__)
 
 CONTROL_SESSION_TTL_SECONDS = 900
 McpAuthority = Annotated[int, Field(strict=True, gt=0)] | None
@@ -38,6 +46,7 @@ class ControlSessionRequest(BaseModel):
   user_email: str | None = None
   request_id: str | None = None
   subject_assertion: str | None = None
+  edge_excel_auth_at_assertion: str | None = None
   context: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -242,8 +251,20 @@ def build_session_router(
   async def control_session(
     payload: ControlSessionRequest,
     response: Response,
+    request: Request,
   ) -> ControlSessionResponse | JSONResponse:
     auth.validate_api_key(payload.api_key)
+    # Refuse a present malformed run before create_session, so a 422 leaves
+    # no orphan control session.
+    try:
+      run_attribution = init_context_run_attribution(payload.context)
+    except PresentRunMustBeMapping as exc:
+      raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except ValueError as exc:
+      return JSONResponse(
+        {"error": "invalid_run_attribution", "message": str(exc)},
+        status_code=422,
+      )
     try:
       resolved_user_id = (
         payload.user_id
@@ -273,6 +294,9 @@ def build_session_router(
       allow_service_credentials_for_interactive
     )
 
+    resolved_signed_in_person = False
+    resolved_sign_in_method = None
+    resolved_signed_in_at: int | None = None
     if credentials_resolver is not None:
       try:
         result = await credentials_resolver(payload.api_key, payload)
@@ -287,6 +311,9 @@ def build_session_router(
         return _error_response(MissingUserIdError("credential resolver must return user_id."))
 
       resolved_channel = _normalize_channel(result.channel)
+      resolved_signed_in_person = result.signed_in_person
+      resolved_sign_in_method = result.sign_in_method
+      resolved_signed_in_at = result.signed_in_at
       resolved_user_email = result.user_email or resolved_user_email
       try:
         resolved_risk_user_id = int(result.risk_user_id) if result.risk_user_id is not None else 0
@@ -379,8 +406,23 @@ def build_session_router(
     except StorageIdentityFinding as exc:
       return _resolver_contract_error(str(exc), user_id=resolved_user_id)
     session.channel = resolved_channel
+    # Who presents this session: the person's presence (a key is access only); with no
+    # credentials resolver there is none to read and the session is an agent's. Chat init
+    # classifies the same way.
+    session.caller_kind = caller_kind_from_presence(signed_in_person=resolved_signed_in_person)
+    session.signed_in_person = resolved_signed_in_person
+    session.sign_in_method = resolved_sign_in_method
+    session.signed_in_at = resolved_signed_in_at
+    session.run_attribution = run_attribution
     session.is_public = False
     bind_session_approval_route(session, approval_store, approval_policy)
+    await _connection_ceremony.bind_terminal_connection(
+      request,
+      session,
+      app_state=request.app.state,
+      claimed_channel=_claimed_channel(payload),
+      context=payload.context if isinstance(payload.context, dict) else None,
+    )
 
     response.headers["Cache-Control"] = "private, no-store"
     return ControlSessionResponse(

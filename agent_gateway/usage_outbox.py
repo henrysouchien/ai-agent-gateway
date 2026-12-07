@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+import errno
 import hashlib
 import json
 import logging
@@ -429,9 +431,7 @@ class CommercialUsageOutbox:
       for version in (1, 2, 3)
     }
     self._prepare_private_parent()
-    self._harden_storage_files()
     self._migrate()
-    self._harden_storage_files()
 
   def _prepare_private_parent(self) -> None:
     self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -451,15 +451,26 @@ class CommercialUsageOutbox:
       )
 
   def _harden_storage_files(self) -> None:
-    for path in (
-      self.path,
-      Path(f"{self.path}-wal"),
-      Path(f"{self.path}-shm"),
-    ):
+    flags = (
+      os.O_RDONLY
+      | os.O_CREAT
+      | getattr(os, "O_NOFOLLOW", 0)
+      | getattr(os, "O_NONBLOCK", 0)
+      | getattr(os, "O_CLOEXEC", 0)
+    )
+    try:
+      fd = os.open(self.path, flags, 0o600)
+    except OSError as exc:
+      if exc.errno in {errno.ELOOP, errno.EISDIR, errno.ENOTDIR}:
+        raise CommercialUsageOutboxError(
+          "commercial outbox storage file identity is invalid"
+        ) from exc
+      raise CommercialUsageOutboxError(
+        "commercial outbox storage metadata is unavailable"
+      ) from exc
+    try:
       try:
-        value = path.lstat()
-      except FileNotFoundError:
-        continue
+        value = os.fstat(fd)
       except OSError as exc:
         raise CommercialUsageOutboxError(
           "commercial outbox storage metadata is unavailable"
@@ -473,11 +484,13 @@ class CommercialUsageOutbox:
           "commercial outbox storage file identity is invalid"
         )
       try:
-        os.chmod(path, 0o600)
+        os.fchmod(fd, 0o600)
       except OSError as exc:
         raise CommercialUsageOutboxError(
           "commercial outbox storage file cannot be made private"
         ) from exc
+    finally:
+      os.close(fd)
 
   def _connect(self) -> sqlite3.Connection:
     self._harden_storage_files()
@@ -492,14 +505,13 @@ class CommercialUsageOutbox:
       connection.execute("PRAGMA foreign_keys=ON")
       connection.execute("PRAGMA journal_mode=WAL")
       connection.execute(f"PRAGMA synchronous={self._synchronous}")
-      self._harden_storage_files()
       return connection
     except BaseException:
       connection.close()
       raise
 
   def _migrate(self) -> None:
-    with self._connect() as connection:
+    with closing(self._connect()) as connection:
       version = int(connection.execute("PRAGMA user_version").fetchone()[0])
       if version > OUTBOX_SCHEMA_VERSION:
         raise CommercialUsageOutboxError(
@@ -847,7 +859,7 @@ class CommercialUsageOutbox:
       prepared.append((event_id, digest, payload_json, *facts))
     created_text = _utc_text(created_at or _utc_now())
 
-    with self._connect() as connection:
+    with closing(self._connect()) as connection:
       connection.execute("BEGIN IMMEDIATE")
       try:
         for (
@@ -910,7 +922,7 @@ class CommercialUsageOutbox:
     current_text = _utc_text(current)
     expires_text = _utc_text(current + lease_for)
     lease_token = str(uuid4())
-    with self._connect() as connection:
+    with closing(self._connect()) as connection:
       connection.execute("BEGIN IMMEDIATE")
       try:
         connection.execute(
@@ -1066,7 +1078,7 @@ class CommercialUsageOutbox:
     ingest_decided_at: str | None = None,
   ) -> bool:
     normalized_error = error[:4_096] if error is not None else None
-    with self._connect() as connection:
+    with closing(self._connect()) as connection:
       cursor = connection.execute(
         """
         UPDATE commercial_usage_outbox
@@ -1084,7 +1096,7 @@ class CommercialUsageOutbox:
       return cursor.rowcount == 1
 
   def get(self, event_id: str) -> CommercialUsageOutboxRow | None:
-    with self._connect() as connection:
+    with closing(self._connect()) as connection:
       row = connection.execute(
         "SELECT * FROM commercial_usage_outbox WHERE event_id = ?", (event_id,)
       ).fetchone()
@@ -1104,7 +1116,7 @@ class CommercialUsageOutbox:
       or occurred_until <= occurred_from
     ):
       raise ValueError("commercial usage source partition is invalid")
-    with self._connect() as connection:
+    with closing(self._connect()) as connection:
       rows = connection.execute(
         """
         SELECT * FROM commercial_usage_outbox
@@ -1357,7 +1369,7 @@ class CommercialUsageOutbox:
     ):
       raise ValueError("commercial reconciliation evidence content digest is invalid")
     recorded_text = _utc_text(recorded_at or _utc_now())
-    with self._connect() as connection:
+    with closing(self._connect()) as connection:
       connection.execute("BEGIN IMMEDIATE")
       try:
         existing = connection.execute(
@@ -1473,7 +1485,7 @@ class CommercialUsageOutbox:
     request_id: str,
     session_id: str,
   ) -> CommercialUsageReconciliationRow | None:
-    with self._connect() as connection:
+    with closing(self._connect()) as connection:
       row = connection.execute(
         """
         SELECT * FROM commercial_usage_reconciliation_reports
@@ -1499,7 +1511,7 @@ class CommercialUsageOutbox:
       or recorded_until <= recorded_from
     ):
       raise ValueError("commercial reconciliation report partition is invalid")
-    with self._connect() as connection:
+    with closing(self._connect()) as connection:
       rows = connection.execute(
         """
         SELECT * FROM commercial_usage_reconciliation_reports
@@ -1528,7 +1540,7 @@ class CommercialUsageOutbox:
     current = now or _utc_now()
     current_text = _utc_text(current)
     expires_text = _utc_text(current + lease_for)
-    with self._connect() as connection:
+    with closing(self._connect()) as connection:
       connection.execute("BEGIN IMMEDIATE")
       try:
         connection.execute(
@@ -1592,7 +1604,7 @@ class CommercialUsageOutbox:
   def enable_reconciliation_shipping(self) -> int:
     """Explicitly release held evidence after a reconciliation shipper is configured."""
     self._reconciliation_shipping_enabled = True
-    with self._connect() as connection:
+    with closing(self._connect()) as connection:
       cursor = connection.execute(
         "UPDATE commercial_usage_reconciliation_shipments "
         "SET state = 'pending' WHERE state = 'held'"
@@ -1672,7 +1684,7 @@ class CommercialUsageOutbox:
     next_attempt_at: str | None = None,
     error: str | None = None,
   ) -> bool:
-    with self._connect() as connection:
+    with closing(self._connect()) as connection:
       cursor = connection.execute(
         """
         UPDATE commercial_usage_reconciliation_shipments
@@ -1692,7 +1704,7 @@ class CommercialUsageOutbox:
 
   def health(self, *, now: datetime | None = None) -> dict[str, Any]:
     current = now or _utc_now()
-    with self._connect() as connection:
+    with closing(self._connect()) as connection:
       quick_check = str(connection.execute("PRAGMA quick_check").fetchone()[0])
       journal_mode = str(connection.execute("PRAGMA journal_mode").fetchone()[0]).lower()
       synchronous = int(connection.execute("PRAGMA synchronous").fetchone()[0])

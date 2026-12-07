@@ -10,6 +10,10 @@ import time
 from typing import Any
 import uuid
 
+from .code_execution._tool_defs import (
+  code_cell_nested_completions,
+  is_code_cell_ledger_event,
+)
 from .fork_ledger import ForkLedger, ReceiptClaim
 from .fork_task_registry import ForkLaunchDecision, ForkTaskRegistry
 from .session_capabilities import is_shared_community_session
@@ -479,13 +483,19 @@ def successful_memory_write_from_events(
       continue
     if bool(event.get("fork")) != fork:
       continue
-    if (
-      event.get("type") == "tool_call_complete"
-      and event.get("tool_name") == "memory_write"
-      and not bool(event.get("is_error"))
-      and event.get("error") is None
-    ):
-      return True
+    candidates = (
+      [*code_cell_nested_completions(event), event]
+      if is_code_cell_ledger_event(event)
+      else [event]
+    )
+    for candidate in candidates:
+      if (
+        candidate.get("type") == "tool_call_complete"
+        and candidate.get("tool_name") == "memory_write"
+        and not bool(candidate.get("is_error"))
+        and candidate.get("error") is None
+      ):
+        return True
   return False
 
 

@@ -319,6 +319,7 @@ def test_same_before_lifecycle_effects_cannot_both_report_applied(
   plans = [
     TopLevelSkillCompletionEffectPlan.canonical_json_update(
       workspace_path=workspace,
+      person=None,
       target_path=target_path,
       update=_next_state,
     )
@@ -337,6 +338,7 @@ def test_same_before_lifecycle_effects_cannot_both_report_applied(
         apply_completion_effect(
           plan.durable_payload(),
           expected_workspace=workspace,
+          expected_person=None,
         )
       )
     except BaseException as exc:
@@ -370,6 +372,7 @@ def test_different_same_before_lifecycle_effects_have_one_winner(
   plans = [
     TopLevelSkillCompletionEffectPlan.canonical_json_update(
       workspace_path=workspace,
+      person=None,
       target_path=target_path,
       update=lambda _exists, _before, source=source: {
         "skill-a": {
@@ -393,6 +396,7 @@ def test_different_same_before_lifecycle_effects_have_one_winner(
         apply_completion_effect(
           plan.durable_payload(),
           expected_workspace=workspace,
+          expected_person=None,
         )
       )
     except BaseException as exc:
@@ -427,6 +431,7 @@ def test_lifecycle_plan_conflicts_on_intervening_state_update(
 
   plan = TopLevelSkillCompletionEffectPlan.canonical_json_update(
     workspace_path=workspace,
+    person=None,
     target_path=target_path,
     update=lambda _exists, before: {
       **(dict(before) if isinstance(before, dict) else {}),
@@ -449,6 +454,7 @@ def test_lifecycle_plan_conflicts_on_intervening_state_update(
     apply_completion_effect(
       plan.durable_payload(),
       expected_workspace=workspace,
+      expected_person=None,
     )
   assert SkillStateStore(target_path).get("skill-a") == {
     "run_count": 2,

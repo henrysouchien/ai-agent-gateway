@@ -1,11 +1,15 @@
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from typing import Any
 
 from agent_workflow_contracts import TaskResult
 from pydantic import ValidationError
 
+from .code_execution._tool_defs import (
+  code_cell_nested_completions,
+  is_code_cell_ledger_event,
+)
 from .skill_lifecycle import (
   SkillLifecycleArtifactIdentity,
   SkillLifecycleScope,
@@ -155,16 +159,24 @@ def _canonical_task_result_evidence(
 def extract_last_failed_door_answer(
   entries: Iterable[Any],
 ) -> dict[str, Any] | None:
-  """Copy the last failed tool's answer, independent of its door namespace."""
+  """Copy the last failed tool's answer, independent of its door namespace.
 
-  last_answer: dict[str, Any] | None = None
-  for entry in entries:
-    event = _entry_event(entry)
-    if event is None or event.get("type") != "tool_call_complete":
-      continue
+  A failure is superseded when a later call of the same tool succeeded (no
+  ``error`` dict and status not ``error``): a recovered refusal is not a
+  failure. Returns the last failure no later success of its tool recovered,
+  or None when every failure was recovered.
+  """
+
+  unrecovered: list[dict[str, Any]] = []
+  for event in tool_call_completions(entries):
     result = event.get("result")
     if not isinstance(result, dict):
-      continue
+      # A call that failed before or outside its handler (input preparation,
+      # an excluded tool, an unhandled exception) carries the error on the
+      # event and no result; it is still a call that failed.
+      result = {"error": event.get("error")} if isinstance(event.get("error"), dict) else None
+      if result is None:
+        continue
     error = result.get("error")
     if isinstance(error, dict):
       data = error.get("data")
@@ -178,13 +190,14 @@ def extract_last_failed_door_answer(
       code = result.get("error_type")
       next_call = result.get("next_call")
     else:
+      unrecovered = [a for a in unrecovered if a["tool_name"] != event.get("tool_name")]
       continue
-    last_answer = {
+    unrecovered.append({
       "tool_name": event.get("tool_name"),
       "code": code,
       "next_call": next_call,
-    }
-  return last_answer
+    })
+  return unrecovered[-1] if unrecovered else None
 
 
 def extract_fms_results(
@@ -193,9 +206,8 @@ def extract_fms_results(
   door_names: set[str] | None = None,
 ) -> list[dict[str, Any]]:
   results: list[dict[str, Any]] = []
-  for entry in entries:
-    event = _entry_event(entry)
-    if event is None or not _is_fms_door_event(event, door_names=door_names):
+  for event in tool_call_completions(entries):
+    if not _is_fms_door_event(event, door_names=door_names):
       continue
     result = event.get("result")
     if not isinstance(result, dict):
@@ -208,7 +220,7 @@ def extract_fms_results(
 
 def extract_door_results(entries: Iterable[Any]) -> list[dict[str, Any]]:
   """Collect terminal (``fms_*``) and context (``get_*_context``) door answers
-  in entry order, each annotated with its ``tool_name``.
+  in call order (``tool_call_completions``), each annotated with its ``tool_name``.
 
   The last answer decides the child's outcome and a later accepted door
   supersedes an earlier refusal (``classify_child_outcome``), so order is
@@ -216,10 +228,7 @@ def extract_door_results(entries: Iterable[Any]) -> list[dict[str, Any]]:
   """
 
   results: list[dict[str, Any]] = []
-  for entry in entries:
-    event = _entry_event(entry)
-    if event is None or event.get("type") != "tool_call_complete":
-      continue
+  for event in tool_call_completions(entries):
     tool_name = event.get("tool_name")
     if not isinstance(tool_name, str) or not (
       is_declared_terminal_door(tool_name) or is_context_door_name(tool_name)
@@ -234,11 +243,41 @@ def extract_door_results(entries: Iterable[Any]) -> list[dict[str, Any]]:
   return results
 
 
+def tool_call_completions(entries: Iterable[Any]) -> Iterator[dict[str, Any]]:
+  """Yield the run's ``tool_call_complete`` records in call order.
+
+  A door answered inside a ``code_execute`` cell has no event of its own: the
+  cell channel keeps that call's completion, in this same record, on the
+  cell's ledger (``result.nested_calls[].completion``), and the cell's own
+  completion carries the ledger. The runner finishes one tool call before it
+  starts the next, so every call a cell made settled before the cell did and
+  after every call recorded ahead of it: the cell's kept completions, in
+  ledger order, come immediately before the cell's.
+
+  Only a code cell's result is read this way: the host writes that ledger. Any
+  other tool's result is the tool's own data, and a ``nested_calls`` field in
+  it is never a door answer.
+  """
+
+  for entry in entries:
+    event = _entry_event(entry)
+    if event is None:
+      continue
+    if is_code_cell_ledger_event(event):
+      yield from code_cell_nested_completions(event)
+    if event.get("type") == "tool_call_complete":
+      yield event
+
+
 def extract_artifact_events(entries: Iterable[Any]) -> list[dict[str, Any]]:
   events: list[dict[str, Any]] = []
   for entry in entries:
     event = _entry_event(entry)
-    if event is not None and event.get("type") == "artifact_ready":
+    if (
+      event is not None
+      and event.get("type") == "artifact_ready"
+      and event.get("origin") != "readback"
+    ):
       events.append(dict(event))
   return events
 
@@ -248,8 +287,6 @@ def _is_fms_door_event(
   *,
   door_names: set[str] | None = None,
 ) -> bool:
-  if event.get("type") != "tool_call_complete":
-    return False
   tool_name = event.get("tool_name")
   if door_names is not None:
     if tool_name not in door_names:
@@ -380,4 +417,5 @@ __all__ = [
   "extract_artifact_events",
   "extract_fms_results",
   "extract_door_results",
+  "tool_call_completions",
 ]

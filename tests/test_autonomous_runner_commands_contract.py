@@ -70,6 +70,44 @@ def test_direct_skill_large_context_remains_envelope_only(monkeypatch) -> None:
   assert "--context" not in cmd
 
 
+def test_direct_skill_command_carries_objective_after_context() -> None:
+  cmd = _build(
+    mode="skill",
+    skill="build-model",
+    context="Ticker: ACME",
+    objective=" Job job_1, brief revision 1.\nScope: the build. ",
+  )
+  assert cmd[cmd.index("--context") + 2:] == [
+    "--objective",
+    "Job job_1, brief revision 1.\nScope: the build.",
+  ]
+
+
+def test_a_skill_command_without_objective_is_unchanged() -> None:
+  base = {"mode": "skill", "skill": "build-model", "ticker": "acme", "context": "Ticker: ACME"}
+  assert _build(objective=None, **base) == _build(**base)
+  assert "--objective" not in _build(**base)
+
+
+def test_direct_skill_large_objective_remains_envelope_only(monkeypatch) -> None:
+  from agent_gateway import autonomous_runner_commands
+
+  monkeypatch.setattr(
+    autonomous_runner_commands.os,
+    "sysconf",
+    lambda name: {"SC_PAGE_SIZE": 4096, "SC_ARG_MAX": 2 * 1024 * 1024}[name],
+  )
+  monkeypatch.setattr(autonomous_runner_commands.os, "environ", {})
+  cmd = _build(
+    mode="skill",
+    skill="build-model",
+    context="Ticker: ACME",
+    objective="x" * (200 * 1024),
+  )
+  assert "--objective" not in cmd
+  assert cmd[cmd.index("--context") + 1] == "Ticker: ACME"
+
+
 def test_pack_command_is_closed_to_exact_pack_name() -> None:
   assert _build(mode="pack", pack=" morning-pack ") == [
     "/usr/bin/python3",
@@ -113,6 +151,9 @@ def test_every_mode_carries_delivery_suppression(overrides, tail) -> None:
     {"mode": "once", "context": "review"},
     {"mode": "task", "task": "work", "context": "review"},
     {"mode": "pack", "pack": "morning", "context": "review"},
+    {"mode": "once", "objective": "Build it."},
+    {"mode": "task", "task": "work", "objective": "Build it."},
+    {"mode": "pack", "pack": "morning", "objective": "Build it."},
     {"mode": "skill", "skill": "thesis-review", "pack": "morning"},
     {"mode": "skill", "skill": "thesis-review", "deliver": 0},
   ],

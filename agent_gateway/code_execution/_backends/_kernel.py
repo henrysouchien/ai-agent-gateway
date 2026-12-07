@@ -79,6 +79,10 @@ class _KernelProcess:
     process = self.process
     return process.pid if process is not None and process.returncode is None else None
 
+  @property
+  def needs_disposal(self) -> bool:
+    return False
+
   async def start(self, env: Dict[str, str]) -> asyncio.subprocess.Process:
     self.spawn_env = dict(env)
     spawn = asyncio.create_task(asyncio.create_subprocess_exec(
@@ -178,6 +182,7 @@ class KernelState:
     self.lock = asyncio.Lock()
     self._close_lock = asyncio.Lock()
     self.runner: _KernelProcess | None = None
+    self.pending_disposals: list[_KernelProcess] = []
     self.cells: Dict[str, Dict[str, Any]] = {}
     self.user_ns_locals: Dict[str, str] = {}
     self.closed = False
@@ -202,9 +207,28 @@ class KernelState:
       for cell in self.cells.values():
         cell["interrupt"].set()
       try:
+        still_pending: list[_KernelProcess] = []
+        first_error: BaseException | None = None
+        for pending in list(self.pending_disposals):
+          try:
+            await pending.aclose()
+          except BaseException as exc:
+            if pending.needs_disposal:
+              still_pending.append(pending)
+            if first_error is None:
+              first_error = exc
+        self.pending_disposals = still_pending
         runner = self.runner
         if runner is not None:
-          await runner.aclose()
+          try:
+            await runner.aclose()
+          except BaseException as exc:
+            if runner.needs_disposal and runner not in self.pending_disposals:
+              self.pending_disposals.append(runner)
+            if first_error is None:
+              first_error = exc
+        if first_error is not None:
+          raise first_error
       finally:
         tasks = [cell["cell_task"] for cell in self.cells.values()]
         if tasks:

@@ -4,7 +4,7 @@ import asyncio
 import hashlib
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Literal
+from typing import Any, Literal
 
 import pytest
 
@@ -14,6 +14,8 @@ from agent_gateway.agent_result_content import (
   make_get_agent_result_content_handler,
 )
 from agent_gateway.approval_route import NoApprovalRoute
+from agent_gateway.model_bound_wire import serialize_model_bound_result
+from agent_gateway.tool_result_compaction import MODEL_TOOL_RESULT_MAX_CHARS
 from agent_gateway.agent_session_log import AgentSessionLog
 from agent_gateway.task_registry import TaskEntry, TaskRegistry, TaskState
 from agent_gateway.final_narrative_artifact import (
@@ -399,6 +401,7 @@ def test_terminal_narrative_pages_reassemble_exact_utf8(tmp_path: Path) -> None:
     await _append_completion(log, result, envelope)
     handler = make_get_agent_result_content_handler([_runner(log, workspace)], caller=_root)
 
+    expected = ("alpha🙂\n" * 8_000) + "terminal"
     chunks: list[str] = []
     after_char = 0
     while True:
@@ -411,11 +414,119 @@ def test_terminal_narrative_pages_reassemble_exact_utf8(tmp_path: Path) -> None:
       assert page is not None
       assert page["kind"] == "agent_result_content"
       assert page["value_kind"] == "terminal_narrative"
+      assert page["task_id"] == result.attempt.physical_task_id
       chunks.append(page["content"])
+      # Every page says how much of the report is still unread.
+      assert page["remaining_chars"] == len(expected) - len("".join(chunks))
       if page["end"]:
         break
       after_char = page["next_cursor"]["after_char"]
-    assert "".join(chunks) == ("alpha🙂\n" * 8_000) + "terminal"
+    assert len(chunks) > 1
+    assert "".join(chunks) == expected
+
+  _run(_case())
+
+
+@pytest.mark.parametrize(
+  ("chars", "pages"),
+  [
+    # The sizes child reports came in at in live runs: one page, nothing left behind.
+    pytest.param(30_000, 1, id="report-just-over-a-page"),
+    pytest.param(34_500, 1, id="report-with-a-short-tail"),
+    # A long result still pages, and its last page takes the short remainder.
+    pytest.param(52_000, 2, id="two-pages"),
+  ],
+)
+def test_a_report_that_nearly_fits_a_page_is_delivered_whole(tmp_path: Path, chars: int, pages: int) -> None:
+  async def _case() -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    # Prose-shaped: one line break per 72 characters, as a report has.
+    line = ("finding " * 9)[:71] + "\n"
+    text = (line * (chars // len(line) + 1))[:chars]
+    reference = publish_final_narrative(
+      workspace_dir=workspace,
+      sub_agent_id="sub:1",
+      terminal_event_seq=7,
+      text=text,
+    )
+    result = _task_result(values=TaskResultValues(
+      terminal_narrative=terminal_narrative_content_handle(reference),
+    ))
+    envelope, materialization = _envelope(result)
+    log = AgentSessionLog(tmp_path / "session.jsonl")
+    await _append_completion(log, result, envelope)
+    handler = make_get_agent_result_content_handler([_runner(log, workspace)], caller=_root)
+
+    delivered: list[dict[str, Any]] = []
+    after_char = 0
+    while True:
+      page, error = await handler({
+        "content_id": materialization.source.content_id,
+        "read_grant_id": materialization.read_grant.grant_id,
+        "after_char": after_char,
+      })
+      assert error is None and page is not None
+      assert len(serialize_model_bound_result(page)) <= MODEL_TOOL_RESULT_MAX_CHARS
+      delivered.append(page)
+      if page["end"]:
+        break
+      after_char = page["next_cursor"]["after_char"]
+
+    assert len(delivered) == pages
+    assert "".join(page["content"] for page in delivered) == text
+    assert delivered[-1]["remaining_chars"] == 0
+
+  _run(_case())
+
+
+@pytest.mark.parametrize(
+  "text",
+  [
+    pytest.param("漢字仮名" * 12_000, id="cjk"),
+    pytest.param("🙂🚀🧮" * 9_000, id="emoji"),
+    pytest.param(("🙂🧮漢a" * 9_000) + "terminal", id="mixed"),
+  ],
+)
+def test_non_ascii_pages_serialize_within_model_tool_result_cap(
+  tmp_path: Path,
+  text: str,
+) -> None:
+  async def _case() -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    reference = publish_final_narrative(
+      workspace_dir=workspace,
+      sub_agent_id="sub:1",
+      terminal_event_seq=7,
+      text=text,
+    )
+    result = _task_result(values=TaskResultValues(
+      terminal_narrative=terminal_narrative_content_handle(reference),
+    ))
+    envelope, materialization = _envelope(result)
+    log = AgentSessionLog(tmp_path / "session.jsonl")
+    await _append_completion(log, result, envelope)
+    handler = make_get_agent_result_content_handler([_runner(log, workspace)], caller=_root)
+
+    chunks: list[str] = []
+    after_char = 0
+    while True:
+      page, error = await handler({
+        "content_id": materialization.source.content_id,
+        "read_grant_id": materialization.read_grant.grant_id,
+        "after_char": after_char,
+      })
+      assert error is None
+      assert page is not None
+      assert len(serialize_model_bound_result(page)) <= MODEL_TOOL_RESULT_MAX_CHARS
+      chunks.append(page["content"])
+      if page["end"]:
+        break
+      assert page["next_cursor"]["after_char"] == after_char + len(page["content"])
+      after_char = page["next_cursor"]["after_char"]
+    assert len(chunks) > 1
+    assert "".join(chunks) == text
 
   _run(_case())
 
@@ -604,6 +715,60 @@ def test_successful_read_marks_registry_result_content_read(tmp_path: Path) -> N
     })
     assert error is None
     assert page is not None
+
+  _run(_case())
+
+
+def test_foreign_read_grant_id_for_authorized_content_explains_mismatch_and_offers_next_call(
+  tmp_path: Path,
+) -> None:
+  async def _case() -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    log = AgentSessionLog(tmp_path / "session.jsonl")
+    ref_a = publish_final_narrative(
+      workspace_dir=workspace,
+      sub_agent_id="sub:a",
+      terminal_event_seq=3,
+      text="Child A report\n" + ("alpha " * 300),
+    )
+    res_a = _task_result(
+      values=TaskResultValues(terminal_narrative=terminal_narrative_content_handle(ref_a)),
+      task_id="bg-a",
+    )
+    env_a, mat_a = _envelope(res_a)
+    await _append_completion(log, res_a, env_a)
+
+    ref_b = publish_final_narrative(
+      workspace_dir=workspace,
+      sub_agent_id="sub:b",
+      terminal_event_seq=4,
+      text="Child B report\n" + ("beta " * 300),
+    )
+    res_b = _task_result(
+      values=TaskResultValues(terminal_narrative=terminal_narrative_content_handle(ref_b)),
+      task_id="bg-b",
+    )
+    env_b, mat_b = _envelope(res_b)
+    await _append_completion(log, res_b, env_b)
+
+    handler = make_get_agent_result_content_handler([_runner(log, workspace)], caller=_root)
+    page, error = await handler({
+      "content_id": mat_a.source.content_id,
+      "read_grant_id": mat_b.read_grant.grant_id,
+    })
+    assert page is None and error is not None
+    assert error["code"] == "result_content_unavailable"
+    assert "belongs to a different agent result" in error["message"]
+    assert "omit read_grant_id" in error["message"]
+    assert error["next_call"] == {
+      "tool_name": "get_agent_result_content",
+      "arguments": {"content_id": mat_a.source.content_id},
+    }
+
+    retry_page, retry_error = await handler(error["next_call"]["arguments"])
+    assert retry_error is None and retry_page is not None
+    assert retry_page["content"].startswith("Child A report\n")
 
   _run(_case())
 

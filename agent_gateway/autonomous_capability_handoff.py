@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+from agent_workflow_contracts.ids import JobId
+
 import inspect
 from dataclasses import dataclass, field
-from typing import Awaitable, Callable, Literal, TypeAlias
+from typing import Any, Awaitable, Callable, Literal, TypeAlias
 
 from model_authority.bind import CapabilityBind
 from model_authority.binding import RunMode
@@ -10,6 +12,8 @@ from model_authority.capabilities import SESSION_DRIVER_CAPABILITY
 from agent_workflow_contracts import OperationUnavailable, ResolvedAuthority
 from .admission import AdmittedContext, ParentContext, Refusal
 from hank_model_transport.capability_execution import MaterializedCredential
+from .launch_facts import LaunchFacts
+from .tool_availability import ToolAnswer, ToolRulesDocument
 
 
 AutonomousCapabilityBindingSource: TypeAlias = Literal["start", "resume", "schedule"]
@@ -20,6 +24,20 @@ def _required_text(value: object, *, field_name: str) -> str:
   if not text:
     raise ValueError(f"{field_name} must be non-empty")
   return text
+
+
+@dataclass(frozen=True, slots=True)
+class ResumedToolState:
+  """What a resumed start knows of its source's tools.
+
+  ``admitted``: the source ran under an admitted context (a resume never
+  re-admits it). ``tool_answer``: the source's recorded launch answer, if any.
+  ``continuation``: an approval or input continuation is being started.
+  """
+
+  admitted: bool
+  tool_answer: ToolAnswer | None
+  continuation: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,7 +76,20 @@ class AutonomousCapabilityBindingRequest:
   # team workspace, shared subject): the facts operation admission reads to
   # tell an enrolled invite from an unenrolled one (R24 operation-admission (1):
   # the launch edge handed admission no subject, so every invite was refused).
-  capabilities: frozenset[str] = frozenset()
+  capabilities: frozenset[str] = field(kw_only=True)
+  # Typed facts the launch already holds (binding, portfolio scope, dispatch
+  # refs). The skill catalog derives context keys from this; the gateway does
+  # not name them.
+  launch_facts: LaunchFacts | None = None
+  # The launch's tool rules (the document its entry parsed with the
+  # tool-availability owner): the launch layer of the owner's settings. A
+  # resume carries its source's rules, for a fresh question on a plain resume.
+  tool_rules: ToolRulesDocument | None = None
+  # A resume's source state; ``None`` on a fresh start.
+  resumed_tool_state: ResumedToolState | None = None
+  # The normalized pack name for ``mode="pack"``.
+  pack: str | None = None
+  job_id: JobId | None = None
 
   def admission_subject(self) -> dict[str, object]:
     """The launch's trusted subject facts in the shape the server policies read
@@ -118,6 +149,8 @@ class AutonomousCapabilityBindingRequest:
     if self.required_bind is not None:
       if not isinstance(self.required_bind, CapabilityBind):
         raise TypeError("required_bind must be CapabilityBind")
+    if self.launch_facts is not None and type(self.launch_facts) is not LaunchFacts:
+      raise TypeError("launch_facts must be LaunchFacts")
 
 
 @dataclass(frozen=True, slots=True)
@@ -130,6 +163,8 @@ class AutonomousCapabilityBinding:
     compare=False,
   )
   admitted: AdmittedContext[ResolvedAuthority] | None = None
+  # The tool-availability answer for an unadmitted launch, asked at the start.
+  tool_answer: ToolAnswer | None = None
 
   def __post_init__(self) -> None:
     if not isinstance(self.bind, CapabilityBind):
@@ -140,6 +175,8 @@ class AutonomousCapabilityBinding:
       )
     if self.admitted is not None and self.bind != self.admitted.wire.capability_bind:
       raise ValueError("autonomous capability binding does not match admitted context")
+    if self.admitted is not None and self.tool_answer is not None:
+      raise ValueError("an admitted launch carries its answer in the admitted context, not tool_answer")
     materialized = self.materialized_credential
     if not isinstance(materialized, MaterializedCredential):
       raise ValueError(
@@ -166,12 +203,16 @@ class AutonomousLaunchAdmissionRefused(Exception):
       self.code = refusal.reason
       self.classification = refusal.classification
       self.next_call = refusal.next_call
+      self.missing_context_keys: tuple[str, ...] = ()
+      self.missing_routes: tuple[str, ...] = ()
     else:
       self.reason = None
       self.owner = None
-      self.code = "operation_unavailable"
+      self.code = refusal.refusal_code or "operation_unavailable"
       self.classification = None
       self.next_call = None
+      self.missing_context_keys = refusal.missing_context_keys
+      self.missing_routes = refusal.missing_routes
     self.http_status = (
       403
       if isinstance(refusal, Refusal) and refusal.reason in {
@@ -190,15 +231,20 @@ class AutonomousLaunchAdmissionRefused(Exception):
   def from_unavailable(cls, unavailable: OperationUnavailable) -> AutonomousLaunchAdmissionRefused:
     return cls(unavailable)
 
-  def payload(self) -> dict[str, str]:
+  def payload(self) -> dict[str, Any]:
     if self.reason is not None and self.owner is not None:
-      payload = {"owner": self.owner, "reason": self.reason, "detail": self.detail}
+      refused: dict[str, Any] = {"owner": self.owner, "reason": self.reason, "detail": self.detail}
       if self.classification is not None:
-        payload["classification"] = self.classification
+        refused["classification"] = self.classification
       if self.next_call is not None:
-        payload["next_call"] = self.next_call
-      return payload
-    return {"code": self.code, "detail": self.detail}
+        refused["next_call"] = self.next_call
+      return refused
+    unavailable: dict[str, Any] = {"code": self.code, "detail": self.detail}
+    if self.missing_context_keys:
+      unavailable["missing_context_keys"] = list(self.missing_context_keys)
+    if self.missing_routes:
+      unavailable["missing_routes"] = list(self.missing_routes)
+    return unavailable
 
 
 

@@ -24,7 +24,6 @@ from agent_gateway.agent_session_log_layout import (
 # A launch always carries the parent's approval settings snapshot.
 _DEFAULT_APPROVAL_SETTINGS: dict[str, Any] = {
   "approval_policy": "approve_all",
-  "approve_live_orders": False,
 }
 
 def _control_authority(
@@ -154,6 +153,7 @@ def _ordinary_session_authority(
   bind: CapabilityBind | None = None,
   dispatch_scope: AutonomousDispatchScope | None = None,
   role: str = "owner",
+  capabilities: tuple[str, ...] = (),
 ) -> AutonomousSessionAuthority:
   resolved_bind = bind or _bind()
   handle = _credential_handle(
@@ -171,6 +171,7 @@ def _ordinary_session_authority(
       user_email="owner@example.test",
       risk_user_id=7,
       role=role,
+      capabilities=capabilities,
       kind="chat",
       channel="cli",
       purpose=AUTONOMOUS_RUNTIME_SESSION_PURPOSE,

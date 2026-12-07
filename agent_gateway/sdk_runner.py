@@ -13,11 +13,10 @@ from .approval_policy import (
   ApprovalDecision as PolicyApprovalDecision,
   ApprovalRequest as PolicyApprovalRequest,
   RunContext,
-  utc_now,
 )
 from . import admission as _admission
 from .agent_session_log import AgentSessionLog
-from .approval_enrichment import effective_trade_approval_expiry_seconds, enrich_trade_approval_args
+from .approval_enrichment import enrich_trade_approval_args
 from .approval_route import (
   NO_APPROVAL_ROUTE,
   ApprovalRoute,
@@ -31,15 +30,21 @@ from .event_log import EventLog
 from .context_capture import ContextCapture, build_context_manifest_event, canonical_manifest_digest
 from hank_model_transport.multi_user.billing import BillingMode, SessionUsageSummary, UsageEvent, _UsageAggregator, normalize_identity
 from .product_config import gateway_product_id
-from hank_model_transport.providers.agent_sdk import AgentSDKConfig, estimate_cost, _validate_sdk_version
+from hank_model_transport.providers.agent_sdk import (
+  AgentSDKConfig,
+  SDK_KNOWN_BUILTINS,
+  admitted_sdk_builtin_tools,
+  estimate_cost,
+  _validate_sdk_version,
+)
 from hank_model_transport.providers.anthropic import _server_tool_unit_deltas
 from .usage_resilience import CommercialUsageCircuitOpen
-from hank_model_transport.spend_metering import ProviderCallMeter
+from hank_model_transport.spend_metering import ProviderCallMeter, ambient_spend_attrs
+from .session import run_attribution_spend_attrs
 from .transport_runtime import GATEWAY_SEND_PROMPT_RUNTIME
 from .commercial_work_start import commercial_budget_stop_fields
 from .runner import (
   ToolResultContext,
-  _ACTIVE_SKILL_ALLOW_RESULT_KEY,
   _SKILL_RUN_ID_RESULT_KEY,
   _detect_user_id_param,
 )
@@ -49,6 +54,7 @@ from hank_model_transport.runtime_helpers import select_run_max_tokens
 from .run_identity import RunIdentityCarrier
 from .registry_scope import DeclaredRegistryScope, NoRegistryScope, RegistryScope
 from .runner_session_events import ANALYST_CONTENT_UNSET, build_user_message_event
+from .model_bound_wire import serialize_model_bound_result
 from .selected_content import (
   SelectedContentBinding,
   serialize_selected_content_bindings,
@@ -71,8 +77,11 @@ from .workflow_evidence_provenance import (
 from .tool_dispatch_classification import (
   DispatchEntry,
   ToolResultSettlement,
+  classify_semantic_tool_error,
   settle_catalogless_tool_result,
 )
+from .desk_save_wait import confirm_tool_save
+from .tool_dispatch_declarations import canonical_dispatch_tool_name
 from . import sdk_runner_approval as _sdk_runner_approval
 from . import sdk_runner_context as _sdk_runner_context
 from . import sdk_runner_helpers as _sdk_runner_helpers
@@ -140,6 +149,10 @@ def _agent_sdk_credential_env(
     raise RuntimeError(
       "AgentSDKRunner OAuth capability execution requires auth_token"
     )
+  # The credential and its address travel together: in a placed runtime the bound credential is
+  # an edge handle valid only at the edge's egress URL (`api/runtime_egress.py` custody), so the
+  # child must send it there and nowhere else. Absent, the SDK's own default (the provider) applies.
+  base_url = str(auth_config.get("base_url") or auth_config.get("baseURL") or "").strip()
   return {
     "ANTHROPIC_API_KEY": "" if auth_mode == "oauth" else api_key,
     "ANTHROPIC_AUTH_TOKEN": auth_token if auth_mode == "oauth" else "",
@@ -150,7 +163,7 @@ def _agent_sdk_credential_env(
     "CLAUDE_CODE_USE_BEDROCK": "",
     "CLAUDE_CODE_USE_VERTEX": "",
     "CLAUDE_CODE_USE_FOUNDRY": "",
-    "ANTHROPIC_BASE_URL": "",
+    "ANTHROPIC_BASE_URL": base_url,
   }
 
 
@@ -566,6 +579,8 @@ class AgentSDKRunner(_sdk_runner_stream._SDKRunnerStreamMixin):
     on_tool_result: Callable[..., Any] | None = None,
     on_tool_timing: Callable[..., Any] | None = None,
     provider_id_for_tool: Callable[[str], str | None] | None = None,
+    get_tool_definitions: Callable[[], list[dict[str, Any]]] | None = None,
+    get_tool_section_headers: Callable[[], dict[str, dict[str, str]]] | None = None,
     registered_mcp_descriptor_for_sdk_tool: Callable[[str], Any] | None = None,
     prepare_registered_mcp_tool_call_for_sdk_tool: (
       RegisteredMcpSdkToolCallPreparer | None
@@ -687,6 +702,8 @@ class AgentSDKRunner(_sdk_runner_stream._SDKRunnerStreamMixin):
     self._on_tool_result = on_tool_result
     self._on_tool_timing = on_tool_timing
     self._provider_id_for_tool = provider_id_for_tool
+    self._get_tool_definitions = get_tool_definitions
+    self._get_tool_section_headers = get_tool_section_headers
     registered_sdk_mcp_owners = (
       registered_mcp_descriptor_for_sdk_tool,
       prepare_registered_mcp_tool_call_for_sdk_tool,
@@ -747,7 +764,6 @@ class AgentSDKRunner(_sdk_runner_stream._SDKRunnerStreamMixin):
     self._pending_tool_calls: Dict[str, _sdk_runner_stream.ToolCallInfo] = {}
     self._active_tool_use: _sdk_runner_stream._ActiveToolUse | None = None
     self._suppress_text_after_accepted_ui_blocks = False
-    self._active_skill_allow: set[str] = set()
     self._query_iter: Any = None
     self._permission_tasks: set[asyncio.Task[Any]] = set()
     self._query_close_task: asyncio.Task[None] | None = None
@@ -778,6 +794,7 @@ class AgentSDKRunner(_sdk_runner_stream._SDKRunnerStreamMixin):
       sdk_config.billing_mode,
       sdk_config.channel,
     )
+    self._admitted_sdk_builtins: frozenset[str] = admitted_sdk_builtin_tools(self._channel)
     self._parent_aggregator = _parent_aggregator
     self._aggregator = _parent_aggregator or _UsageAggregator(
       user_id=self._usage_user_id,
@@ -984,7 +1001,7 @@ class AgentSDKRunner(_sdk_runner_stream._SDKRunnerStreamMixin):
       extra_blocks=extra_blocks,
     )
 
-  async def _build_hook_additional_context(
+  async def _run_tool_result_hooks(
     self,
     *,
     tool_call_id: str,
@@ -995,8 +1012,8 @@ class AgentSDKRunner(_sdk_runner_stream._SDKRunnerStreamMixin):
     error: Dict[str, Any] | None,
     completion_event: Mapping[str, Any],
     registry_scope: DeclaredRegistryScope,
-  ) -> str | None:
-    return await _sdk_runner_context.build_hook_additional_context(
+  ) -> tuple[str | None, Dict[str, Any]]:
+    return await _sdk_runner_context.run_tool_result_hooks(
       self,
       tool_call_id=tool_call_id,
       tool_name=tool_name,
@@ -1062,7 +1079,7 @@ class AgentSDKRunner(_sdk_runner_stream._SDKRunnerStreamMixin):
     # is given (profile exclusions, the stage ceiling's deferred MCP tool ids,
     # and wildcard patterns, all enforced by the SDK itself). The callback
     # holds no second copy of the membership.
-    return set(self._disallowed_tools) - self._active_skill_allow
+    return set(self._disallowed_tools)
 
   @staticmethod
   def _sdk_tool_entry_names(entries: Any) -> set[str]:
@@ -1257,18 +1274,6 @@ class AgentSDKRunner(_sdk_runner_stream._SDKRunnerStreamMixin):
     self._pending_sdk_load_transcript.clear()
     return True, None
 
-  def _activate_skill_allow(self, tool_names: Any) -> None:
-    if isinstance(tool_names, str):
-      candidates = [tool_names]
-    elif isinstance(tool_names, (list, tuple, set, frozenset)):
-      candidates = list(tool_names)
-    else:
-      return
-    self._active_skill_allow = {
-      normalized
-      for name in candidates
-      if (normalized := str(name or "").strip())
-    }
   def _activate_skill_run_id(self, skill_run_id: Any) -> None:
     if type(skill_run_id) is not str:
       return
@@ -1299,13 +1304,12 @@ class AgentSDKRunner(_sdk_runner_stream._SDKRunnerStreamMixin):
       else:
         result.pop("_load_servers", None)
         result.pop("_load_transaction_id", None)
+      result.pop("_load_local_tools", None)
       # This runtime citation projection is private, so strip it before the
       # result reaches the model or the durable transcript.
       result.pop(_WORKFLOW_EVIDENCE_PROJECTION_RESULT_KEY, None)
-      allowed_tools = result.pop(_ACTIVE_SKILL_ALLOW_RESULT_KEY, None)
       rotated_skill_run_id = result.pop(_SKILL_RUN_ID_RESULT_KEY, None)
       if tool_name == _TRUSTED_SDK_INVOKE_SKILL_ID:
-        self._activate_skill_allow(allowed_tools)
         self._activate_skill_run_id(rotated_skill_run_id)
     return result
 
@@ -1328,6 +1332,13 @@ class AgentSDKRunner(_sdk_runner_stream._SDKRunnerStreamMixin):
       ),
     )
     result = _parse_result_payload(raw_result)
+    response_is_error = (
+      bool(input_data.get("is_error"))
+      or (
+        isinstance(result, dict)
+        and bool(result.get("isError") or result.get("is_error"))
+      )
+    )
     if isinstance(result, dict) and isinstance(result.get("content"), list):
       nested_result = _parse_result_payload(_extract_text(result["content"]))
       if nested_result not in (None, ""):
@@ -1336,20 +1347,15 @@ class AgentSDKRunner(_sdk_runner_stream._SDKRunnerStreamMixin):
       nested_result = _parse_result_payload(_extract_text(result))
       if nested_result not in (None, ""):
         result = nested_result
+    # The model copy the tool itself answered, before this runner or the result
+    # hook rewrites it: any difference is delivered as the tool output below.
+    response_model_copy = serialize_model_bound_result(result)
     had_private_load_signal = (
       tool_name == _TRUSTED_SDK_LOAD_TOOLS_ID
       and isinstance(result, dict)
       and "_load_servers" in result
     )
-    had_private_skill_signal = (
-      isinstance(result, dict)
-      and _ACTIVE_SKILL_ALLOW_RESULT_KEY in result
-    )
-    effective_disallowed_before = set(self._effective_disallowed_tools())
     result = self._consume_private_tool_result_fields(result, tool_name=tool_name)
-    tool_surface_changed = (
-      effective_disallowed_before != set(self._effective_disallowed_tools())
-    )
     rebuild_error: dict[str, Any] | None = None
     if had_private_load_signal and not self._sdk_resume_session_id:
       self._discard_pending_sdk_load()
@@ -1366,6 +1372,19 @@ class AgentSDKRunner(_sdk_runner_stream._SDKRunnerStreamMixin):
       if rebuild_error is not None:
         self._discard_pending_sdk_load()
         result = {"error": rebuild_error}
+    if (
+      not response_is_error
+      and rebuild_error is None
+      and classify_semantic_tool_error(result) is None
+      and not (
+        isinstance(result, dict)
+        and (result.get("ok") is False or result.get("error"))
+      )
+    ):
+      result, _save_unconfirmed = await confirm_tool_save(
+        canonical_dispatch_tool_name(tool_name),
+        result,
+      )
     settled_tool_call_id = str(
       tool_use_id or input_data.get("tool_use_id") or ""
     )
@@ -1376,7 +1395,7 @@ class AgentSDKRunner(_sdk_runner_stream._SDKRunnerStreamMixin):
       result=result,
       error=None,
     )
-    additional_context = await self._build_hook_additional_context(
+    additional_context, model_entry = await self._run_tool_result_hooks(
       tool_call_id=settled_tool_call_id,
       tool_name=tool_name,
       tool_input=tool_input,
@@ -1397,32 +1416,30 @@ class AgentSDKRunner(_sdk_runner_stream._SDKRunnerStreamMixin):
       if additional_context
       else additional_context
     )
-    if tool_surface_changed:
-      self._sdk_rebuild_transcript.append(
-        f"TOOL {tool_name} RESULT: "
-        + json.dumps(result, sort_keys=True, default=str)
-      )
-    if (
-      not additional_context
-      and not had_private_load_signal
-      and not had_private_skill_signal
-      and not tool_surface_changed
-    ):
+    model_copy = model_entry.get("content")
+    rewrites_model_copy = (
+      isinstance(model_copy, str) and model_copy != response_model_copy
+    )
+    if not additional_context and not rewrites_model_copy:
       return {}
     response: dict[str, Any] = {}
     hook_output: dict[str, Any] = {
       "hookEventName": "PostToolUse",
     }
-    # The only rewrite left is the gateway's own: a private load or skill
-    # signal replaces the payload. A tool's result is not reprojected here.
-    if had_private_load_signal or had_private_skill_signal:
-      hook_output["updatedMCPToolOutput"] = result
+    # The model reads the post-hook copy the native runner sends: private load
+    # fields stripped, an unconfirmed save restated, a result hook's rewrite.
+    # The SDK applies this replacement to MCP tools only (every gateway tool).
+    if rewrites_model_copy:
+      hook_output["updatedMCPToolOutput"] = str(
+        sanitize_boundary_value(
+          model_copy,
+          sink="sdk_model_tool_result",
+          boundary=self._secret_boundary,
+        )
+      )
     if additional_context:
       hook_output["additionalContext"] = additional_context
-    if (
-      tool_surface_changed
-      or (had_private_load_signal and rebuild_error is None)
-    ):
+    if had_private_load_signal and rebuild_error is None:
       response["continue_"] = False
       response["stopReason"] = (
         "the available tool set changed; the gateway will resume this SDK "
@@ -1456,7 +1473,9 @@ class AgentSDKRunner(_sdk_runner_stream._SDKRunnerStreamMixin):
       result=None,
       error=error,
     )
-    additional_context = await self._build_hook_additional_context(
+    # PostToolUseFailure carries no output replacement in the SDK contract, so
+    # a hook's rewrite of a failed call's copy reaches the model only as context.
+    additional_context, _model_entry = await self._run_tool_result_hooks(
       tool_call_id=settled_tool_call_id,
       tool_name=tool_name,
       tool_input=tool_input,
@@ -1567,20 +1586,6 @@ class AgentSDKRunner(_sdk_runner_stream._SDKRunnerStreamMixin):
       log=log,
       batch_admission=batch_admission,
       park=park,
-    )
-
-  def _effective_trade_approval_decision(
-    self,
-    tool_name: str,
-    tool_args_redacted: Dict[str, Any],
-    decision: PolicyApprovalDecision,
-  ) -> PolicyApprovalDecision:
-    return _approval_lifecycle_helpers.effective_trade_approval_decision(
-      tool_name,
-      tool_args_redacted,
-      decision,
-      effective_trade_approval_expiry_seconds_fn=effective_trade_approval_expiry_seconds,
-      utc_now_fn=utc_now,
     )
 
   async def _can_use_tool_callback(self, tool_name: str, input_data: dict[str, Any], _context: Any) -> Any:
@@ -1699,8 +1704,11 @@ class AgentSDKRunner(_sdk_runner_stream._SDKRunnerStreamMixin):
     if record is None:
       return None
     for ref in record.executable_refs:
+      if ref.approval_id is None:
+        continue
       located = await store._locate_request_for_decision(
         tenant_storage_id=root.tenant.storage_id,
+        approval_id=ref.approval_id,
         tool_call_id=ref.tool_call_id,
         nonce=ref.nonce,
       )
@@ -2065,6 +2073,7 @@ class AgentSDKRunner(_sdk_runner_stream._SDKRunnerStreamMixin):
     options_kwargs: Dict[str, Any] = {
       "system_prompt": effective_system_prompt or None,
       "mcp_servers": dict(self._mcp_server_configs),
+      "tools": sorted(self._admitted_sdk_builtins),
       "allowed_tools": list(self._allowed_tools),
       "continue_conversation": False,
       # Gateway policy owns execution; never load user/project/local hooks.
@@ -2087,7 +2096,9 @@ class AgentSDKRunner(_sdk_runner_stream._SDKRunnerStreamMixin):
       if self._session is not None and self._session.risk_user_id > 0
       else self._usage_user_id
     )
-    with spend_context(run_owner=run_owner):
+    with spend_context(run_owner=run_owner), ambient_spend_attrs(
+      **run_attribution_spend_attrs(getattr(self._session, "run_attribution", None))
+    ):
       spend_meter = ProviderCallMeter(
         runtime=GATEWAY_SEND_PROMPT_RUNTIME,
         provider=None,
@@ -2102,280 +2113,279 @@ class AgentSDKRunner(_sdk_runner_stream._SDKRunnerStreamMixin):
         skill=current_skill(),
         attrs={"capability_id": bind.capability_id},
       )
-    spend_started = False
-    spend_error: BaseException | None = None
-    spend_started_mono = time.monotonic()
-    query_iter: _SDKSegmentQueryIterator | None = None
-    try:
-      spend_meter.enforce()
-      spend_started = True
-      result_seen = False
-      result_error: RuntimeError | None = None
-      query_iter = _SDKSegmentQueryIterator(
-        runner=self,
-        sdk_module=claude_agent_sdk,
-        initial_prompt=prompt_text,
-        options_kwargs=options_kwargs,
-      )
-      self._query_iter = query_iter
-      async for message in query_iter:
-        if hasattr(message, "event"):
-          self._handle_stream_event(_as_dict(getattr(message, "event")))
-          while self._pending_sdk_usage_deltas:
-            await self._emit_sdk_provider_call_usage(
-              self._pending_sdk_usage_deltas.pop(0)
-            )
-            commercial_guard = getattr(
-              self._commercial_usage_producer, "assert_work_allowed", None
-            )
-            if callable(commercial_guard):
-              # The SDK iterator cannot advance to another provider turn after
-              # a durability incident observed at this response boundary.
-              commercial_guard(self._billing_mode)
-          # After this call's usage is emitted, before the next provider turn.
-          # rulings-index WA-ACCOUNT-BUDGET. Disjoint from the revalidate calls.
-          if commercial_budget_stop_fields(self._commercial_usage_producer) is not None:
-            await self._close_query_iterator()
-            self._emit_stream_complete(
-              terminal_disposition="interrupted",
-              reason="commercial_budget_reached",
-            )
-            return
-          continue
-
-        if hasattr(message, "duration_ms") and hasattr(message, "num_turns"):
-          result_seen = True
-          result_subtype = str(_get_attr(message, "subtype") or "")
-          result_is_error = bool(_get_attr(message, "is_error"))
-          result_succeeded = (
-            result_subtype == "success"
-            and not result_is_error
-          )
-          result_usage = _as_dict(_get_attr(message, "usage"))
-          result_usage_state = (
-            "succeeded" if result_succeeded else "failed_billable"
-          )
-          commercial_usage_previously_emitted = (
-            self._commercial_usage_emitted
-          )
-          pending_provider_usage = self._pending_sdk_provider_usage_at_result(
-            result_usage
-          )
-          if (
-            pending_provider_usage is not None
-            and commercial_usage_previously_emitted
-          ):
-            # Earlier completed provider calls were already emitted at their
-            # message_delta boundaries. Emit only the residual final call so
-            # the cumulative ResultMessage cannot duplicate those calls.
-            await self._emit_sdk_provider_call_usage(
-              pending_provider_usage,
-              usage_state=result_usage_state,
-            )
-            self._sdk_provider_call_usage = None
-          self._update_usage(
-            result_usage,
-            total_cost_usd=_get_attr(message, "total_cost_usd"),
-            num_turns=_get_attr(message, "num_turns"),
-          )
-          await self._emit_usage_hook(
-            usage_state=result_usage_state,
-            emit_commercial=not commercial_usage_previously_emitted,
-          )
-          if (
-            pending_provider_usage is not None
-            and not commercial_usage_previously_emitted
-          ):
-            # With no prior per-call emission, the cumulative ResultMessage is
-            # the single commercial observation for the whole query.
-            self._sdk_provider_call_usage = None
-          if not result_succeeded:
-            result_detail = str(
-              _get_attr(message, "result")
-              or result_subtype
-              or "unknown SDK result failure"
-            )
-            result_error = RuntimeError(
-              f"agent_sdk_result_error: {result_detail}"
-            )
-          break
-
-        if hasattr(message, "subtype") and hasattr(message, "data"):
-          self._handle_system_message(message)
-          continue
-
-        if hasattr(message, "model") and hasattr(message, "content"):
-          self._handle_assistant_message(message)
-          continue
-
-      await self._close_query_iterator()
-      if self._commercial_budget_halted:
-        self._emit_stream_complete(
-          terminal_disposition="interrupted",
-          reason="commercial_budget_reached",
-        )
-        return
-      if result_error is not None:
-        raise result_error
-      park = await self._pending_root_approval_park()
-      if park is not None:
-        raise park
-      if not result_seen:
-        raise RuntimeError(
-          "agent_sdk_stream_ended_without_result: SDK iterator ended before "
-          "a ResultMessage proved completion"
-        )
-      self._flush_pending_tool_calls(outcome="tool_completion_unobserved")
-      self._emit_stream_complete()
-    except _approval_lifecycle_helpers.ApprovalPark as park:
-      await self._close_query_iterator()
-      self._emit_stream_complete(
-        terminal_disposition="awaiting_approval",
-        approval_park=park,
-      )
-      raise
-    except CommercialUsageCircuitOpen as exc:
-      spend_error = exc
-      await self._close_query_iterator()
-      self._flush_pending_tool_calls(outcome="usage_durability_blocked")
-      self._append({"type": "usage_durability_blocked", "error": str(exc)})
-      self._append({
-        "type": "error",
-        "error": f"usage_durability_blocked: {exc}",
-      })
-      self._stream_terminal_emitted = True
-      raise
-    except asyncio.CancelledError as cancelled_exc:
-      spend_error = cancelled_exc
-      usage_cleanup_error: Exception | None = None
+      spend_started = False
+      spend_error: BaseException | None = None
+      spend_started_mono = time.monotonic()
+      query_iter: _SDKSegmentQueryIterator | None = None
       try:
-        if self._commercial_usage_producer is not None and self._sdk_provider_call_usage is not None:
-          await self._emit_sdk_provider_call_usage(
-            self._sdk_provider_call_usage, usage_state="canceled"
+        spend_meter.enforce()
+        spend_started = True
+        result_seen = False
+        result_error: RuntimeError | None = None
+        query_iter = _SDKSegmentQueryIterator(
+          runner=self,
+          sdk_module=claude_agent_sdk,
+          initial_prompt=prompt_text,
+          options_kwargs=options_kwargs,
+        )
+        self._query_iter = query_iter
+        async for message in query_iter:
+          if hasattr(message, "event"):
+            self._handle_stream_event(_as_dict(getattr(message, "event")))
+            while self._pending_sdk_usage_deltas:
+              await self._emit_sdk_provider_call_usage(
+                self._pending_sdk_usage_deltas.pop(0)
+              )
+              commercial_guard = getattr(
+                self._commercial_usage_producer, "assert_work_allowed", None
+              )
+              if callable(commercial_guard):
+                # The SDK iterator cannot advance to another provider turn after
+                # a durability incident observed at this response boundary.
+                commercial_guard(self._billing_mode)
+            # After this call's usage is emitted, before the next provider turn.
+            # rulings-index WA-ACCOUNT-BUDGET. Disjoint from the revalidate calls.
+            if commercial_budget_stop_fields(self._commercial_usage_producer) is not None:
+              await self._close_query_iterator()
+              self._emit_stream_complete(
+                terminal_disposition="interrupted",
+                reason="commercial_budget_reached",
+              )
+              return
+            continue
+
+          if hasattr(message, "duration_ms") and hasattr(message, "num_turns"):
+            result_seen = True
+            result_subtype = str(_get_attr(message, "subtype") or "")
+            result_is_error = bool(_get_attr(message, "is_error"))
+            result_succeeded = (
+              result_subtype == "success"
+              and not result_is_error
+            )
+            result_usage = _as_dict(_get_attr(message, "usage"))
+            result_usage_state = (
+              "succeeded" if result_succeeded else "failed_billable"
+            )
+            commercial_usage_previously_emitted = (
+              self._commercial_usage_emitted
+            )
+            pending_provider_usage = self._pending_sdk_provider_usage_at_result(
+              result_usage
+            )
+            if (
+              pending_provider_usage is not None
+              and commercial_usage_previously_emitted
+            ):
+              # Earlier completed provider calls were already emitted at their
+              # message_delta boundaries. Emit only the residual final call so
+              # the cumulative ResultMessage cannot duplicate those calls.
+              await self._emit_sdk_provider_call_usage(
+                pending_provider_usage,
+                usage_state=result_usage_state,
+              )
+              self._sdk_provider_call_usage = None
+            self._update_usage(
+              result_usage,
+              total_cost_usd=_get_attr(message, "total_cost_usd"),
+              num_turns=_get_attr(message, "num_turns"),
+            )
+            await self._emit_usage_hook(
+              usage_state=result_usage_state,
+              emit_commercial=not commercial_usage_previously_emitted,
+            )
+            if (
+              pending_provider_usage is not None
+              and not commercial_usage_previously_emitted
+            ):
+              # With no prior per-call emission, the cumulative ResultMessage is
+              # the single commercial observation for the whole query.
+              self._sdk_provider_call_usage = None
+            if not result_succeeded:
+              result_detail = str(
+                _get_attr(message, "result")
+                or result_subtype
+                or "unknown SDK result failure"
+              )
+              result_error = RuntimeError(
+                f"agent_sdk_result_error: {result_detail}"
+              )
+            break
+
+          if hasattr(message, "subtype") and hasattr(message, "data"):
+            self._handle_system_message(message)
+            continue
+
+          if hasattr(message, "model") and hasattr(message, "content"):
+            self._handle_assistant_message(message)
+            continue
+
+        await self._close_query_iterator()
+        if self._commercial_budget_halted:
+          self._emit_stream_complete(
+            terminal_disposition="interrupted",
+            reason="commercial_budget_reached",
           )
-          self._sdk_provider_call_usage = None
-        elif self._commercial_usage_producer is not None and not self._commercial_usage_emitted:
-          await self._emit_usage_hook(usage_state="canceled")
-      except Exception as exc:
-        usage_cleanup_error = exc
-      await self._close_query_iterator()
-      if usage_cleanup_error is None:
+          return
+        if result_error is not None:
+          raise result_error
         park = await self._pending_root_approval_park()
         if park is not None:
-          self._emit_stream_complete(
-            terminal_disposition="awaiting_approval",
-            approval_park=park,
+          raise park
+        if not result_seen:
+          raise RuntimeError(
+            "agent_sdk_stream_ended_without_result: SDK iterator ended before "
+            "a ResultMessage proved completion"
           )
-          raise park from cancelled_exc
-        self._flush_pending_tool_calls(outcome="cancelled")
+        self._flush_pending_tool_calls(outcome="tool_completion_unobserved")
+        self._emit_stream_complete()
+      except _approval_lifecycle_helpers.ApprovalPark as park:
+        await self._close_query_iterator()
         self._emit_stream_complete(
-          terminal_disposition="interrupted",
-          reason="cancelled",
+          terminal_disposition="awaiting_approval",
+          approval_park=park,
         )
-      else:
-        interruption_reason = (
-          "usage_durability_blocked"
-          if isinstance(usage_cleanup_error, CommercialUsageCircuitOpen)
-          else "tool_error"
-        )
-        self._flush_pending_tool_calls(outcome=interruption_reason)
-        if isinstance(usage_cleanup_error, CommercialUsageCircuitOpen):
-          self._append({
-            "type": "usage_durability_blocked",
-            "error": str(usage_cleanup_error),
-          })
+        raise
+      except CommercialUsageCircuitOpen as exc:
+        spend_error = exc
+        await self._close_query_iterator()
+        self._flush_pending_tool_calls(outcome="usage_durability_blocked")
+        self._append({"type": "usage_durability_blocked", "error": str(exc)})
         self._append({
           "type": "error",
-          "error": (
-            "cancellation_usage_cleanup_failed: "
-            f"{type(usage_cleanup_error).__name__}: "
-            f"{usage_cleanup_error}"
-          ),
+          "error": f"usage_durability_blocked: {exc}",
         })
         self._stream_terminal_emitted = True
-      raise
-    except Exception as exc:
-      spend_error = exc
-      usage_cleanup_error = None
-      try:
-        if self._commercial_usage_producer is not None and self._sdk_provider_call_usage is not None:
-          await self._emit_sdk_provider_call_usage(
-            self._sdk_provider_call_usage, usage_state="failed_billable"
-          )
-          self._sdk_provider_call_usage = None
-        elif self._commercial_usage_producer is not None and not self._commercial_usage_emitted:
-          await self._emit_usage_hook(usage_state="failed_unbilled")
-      except Exception as cleanup_exc:
-        usage_cleanup_error = cleanup_exc
-      await self._close_query_iterator()
-      if (
-        usage_cleanup_error is None
-        and query_iter is not None
-        and query_iter._transport_error is exc
-      ):
-        park = await self._pending_root_approval_park()
-        if park is not None:
-          self._emit_stream_complete(
-            terminal_disposition="awaiting_approval",
-            approval_park=park,
-          )
-          raise park from exc
-      if not self._stream_terminal_emitted:
-        interruption_reason = (
-          "usage_durability_blocked"
-          if isinstance(usage_cleanup_error, CommercialUsageCircuitOpen)
-          else "tool_error"
-        )
-        self._flush_pending_tool_calls(outcome=interruption_reason)
-        if isinstance(usage_cleanup_error, CommercialUsageCircuitOpen):
-          self._append({
-            "type": "usage_durability_blocked",
-            "error": str(usage_cleanup_error),
-          })
-        error_message = str(exc)
-        if usage_cleanup_error is not None:
-          error_message = (
-            f"{error_message}; usage_cleanup_failed: "
-            f"{type(usage_cleanup_error).__name__}: "
-            f"{usage_cleanup_error}"
-          )
-        self._append({"type": "error", "error": error_message})
-        self._stream_terminal_emitted = True
-      raise
-    finally:
-      if spend_started:
-        self._record_sdk_spend(
-          spend_meter,
-          query_iter.observed_usage if query_iter is not None else None,
-          error=spend_error,
-          started=spend_started_mono,
-        )
-      try:
+        raise
+      except asyncio.CancelledError as cancelled_exc:
+        spend_error = cancelled_exc
+        usage_cleanup_error: Exception | None = None
+        try:
+          if self._commercial_usage_producer is not None and self._sdk_provider_call_usage is not None:
+            await self._emit_sdk_provider_call_usage(
+              self._sdk_provider_call_usage, usage_state="canceled"
+            )
+            self._sdk_provider_call_usage = None
+          elif self._commercial_usage_producer is not None and not self._commercial_usage_emitted:
+            await self._emit_usage_hook(usage_state="canceled")
+        except Exception as exc:
+          usage_cleanup_error = exc
         await self._close_query_iterator()
-      finally:
-        self.release_research_file_activity_lease_if_owned()
-        self.release_selected_content_activity_lease_if_owned()
-        clear_current_skill()
-        self._active_skill_allow.clear()
-        if self._parent_aggregator is None:
-          try:
-            await self._aggregator.close()
-            summary = await self._aggregator.snapshot(
-              ended_at=time.time(),
-              drain_complete=True,
-              in_flight_task_count=0,
-              context_surfaces=self._context_surface_records(),
+        if usage_cleanup_error is None:
+          park = await self._pending_root_approval_park()
+          if park is not None:
+            self._emit_stream_complete(
+              terminal_disposition="awaiting_approval",
+              approval_park=park,
             )
-            self._summary_emitted = True
-            await self._call_on_session_summary(summary)
-          except Exception as exc:
-            log.warning(
-              "[%s] session summary emission failed (non-fatal) | exception_type=%s",
-              self._sid,
-              type(exc).__name__,
-            )
+            raise park from cancelled_exc
+          self._flush_pending_tool_calls(outcome="cancelled")
+          self._emit_stream_complete(
+            terminal_disposition="interrupted",
+            reason="cancelled",
+          )
         else:
-          self._summary_emitted = True
+          interruption_reason = (
+            "usage_durability_blocked"
+            if isinstance(usage_cleanup_error, CommercialUsageCircuitOpen)
+            else "tool_error"
+          )
+          self._flush_pending_tool_calls(outcome=interruption_reason)
+          if isinstance(usage_cleanup_error, CommercialUsageCircuitOpen):
+            self._append({
+              "type": "usage_durability_blocked",
+              "error": str(usage_cleanup_error),
+            })
+          self._append({
+            "type": "error",
+            "error": (
+              "cancellation_usage_cleanup_failed: "
+              f"{type(usage_cleanup_error).__name__}: "
+              f"{usage_cleanup_error}"
+            ),
+          })
+          self._stream_terminal_emitted = True
+        raise
+      except Exception as exc:
+        spend_error = exc
+        usage_cleanup_error = None
+        try:
+          if self._commercial_usage_producer is not None and self._sdk_provider_call_usage is not None:
+            await self._emit_sdk_provider_call_usage(
+              self._sdk_provider_call_usage, usage_state="failed_billable"
+            )
+            self._sdk_provider_call_usage = None
+          elif self._commercial_usage_producer is not None and not self._commercial_usage_emitted:
+            await self._emit_usage_hook(usage_state="failed_unbilled")
+        except Exception as cleanup_exc:
+          usage_cleanup_error = cleanup_exc
+        await self._close_query_iterator()
+        if (
+          usage_cleanup_error is None
+          and query_iter is not None
+          and query_iter._transport_error is exc
+        ):
+          park = await self._pending_root_approval_park()
+          if park is not None:
+            self._emit_stream_complete(
+              terminal_disposition="awaiting_approval",
+              approval_park=park,
+            )
+            raise park from exc
+        if not self._stream_terminal_emitted:
+          interruption_reason = (
+            "usage_durability_blocked"
+            if isinstance(usage_cleanup_error, CommercialUsageCircuitOpen)
+            else "tool_error"
+          )
+          self._flush_pending_tool_calls(outcome=interruption_reason)
+          if isinstance(usage_cleanup_error, CommercialUsageCircuitOpen):
+            self._append({
+              "type": "usage_durability_blocked",
+              "error": str(usage_cleanup_error),
+            })
+          error_message = str(exc)
+          if usage_cleanup_error is not None:
+            error_message = (
+              f"{error_message}; usage_cleanup_failed: "
+              f"{type(usage_cleanup_error).__name__}: "
+              f"{usage_cleanup_error}"
+            )
+          self._append({"type": "error", "error": error_message})
+          self._stream_terminal_emitted = True
+        raise
+      finally:
+        if spend_started:
+          self._record_sdk_spend(
+            spend_meter,
+            query_iter.observed_usage if query_iter is not None else None,
+            error=spend_error,
+            started=spend_started_mono,
+          )
+        try:
+          await self._close_query_iterator()
+        finally:
+          self.release_research_file_activity_lease_if_owned()
+          self.release_selected_content_activity_lease_if_owned()
+          clear_current_skill()
+          if self._parent_aggregator is None:
+            try:
+              await self._aggregator.close()
+              summary = await self._aggregator.snapshot(
+                ended_at=time.time(),
+                drain_complete=True,
+                in_flight_task_count=0,
+                context_surfaces=self._context_surface_records(),
+              )
+              self._summary_emitted = True
+              await self._call_on_session_summary(summary)
+            except Exception as exc:
+              log.warning(
+                "[%s] session summary emission failed (non-fatal) | exception_type=%s",
+                self._sid,
+                type(exc).__name__,
+              )
+          else:
+            self._summary_emitted = True
 
 
 __all__ = ["AgentSDKRunner"]

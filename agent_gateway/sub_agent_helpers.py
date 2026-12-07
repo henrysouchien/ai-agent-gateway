@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from typing import Any, Callable, FrozenSet
 
 from agent_workflow_contracts.ticker_contract import (
@@ -14,11 +14,23 @@ from .skills import SkillLoader
 
 def _render_agent_param_description(
   entries: Sequence[tuple[Any, str]],
+  *,
+  explore_allowed: bool = True,
 ) -> str:
-  base = (
-    "Full immutable AgentOperationRef. Omit to select the registered generic "
-    "explore operation. Bare methodology/skill names are not accepted."
-  )
+  if explore_allowed:
+    base = (
+      "Full immutable AgentOperationRef. A listed operation that matches the "
+      "task runs its declared methodology and returns its declared result "
+      "contract. Omit it to select the registered generic explore operation, "
+      "for ad-hoc data gathering or a focused, bounded task no listed operation "
+      "matches. Bare methodology/skill names are not accepted."
+    )
+  else:
+    base = (
+      "Full immutable AgentOperationRef. Must name one of this run's allowed "
+      "child operations listed below (omitting operation to select explore is "
+      "not permitted for this run). Bare methodology/skill names are not accepted."
+    )
   if not entries:
     return base
   lines = [
@@ -44,7 +56,7 @@ def _catalog_operation_entries(
   return list(operation_source.list_callable_operations_with_descriptions())
 
 
-_ARTIFACT_EMIT_TOOLS = frozenset({"emit_canvas_artifact", "emit_dashboard_artifact"})
+_ARTIFACT_EMIT_TOOLS = frozenset({"emit_canvas_artifact"})
 # The one spawn door's tool name: admission withholds it from a job whose
 # admitted `children` is empty.
 RUN_AGENT_TOOL_NAME = "run_agent"
@@ -66,10 +78,18 @@ _RUN_AGENT_DESCRIPTION = (
   "To spawn from a registered executable operation, pass the "
   "complete operation identity advertised below, or omit it to select the "
   "registered generic explore operation. The server admits model, semantic "
-  "capabilities, and an exact tool grant; operation prose does not grant tools. "
-  "Declared required_context refs are server-set from prior tool results in "
+  "capabilities, and an exact tool grant for the child; the child does not "
+  "inherit the parent's tools or authority, and operation prose does not grant "
+  "tools. Declared required_context refs are server-set from prior tool results in "
   "this turn, not copied into objective. Missing refs return "
-  "required_context_missing without spawning a child; no latest lookup."
+  "required_context_missing without spawning a child; no latest lookup. "
+  "Consecutive run_agent calls in one response run in parallel, so independent "
+  "data gathering goes out as one batch of calls. "
+  "Use run_agent for independent, one-shot sub-tasks that do not need to see "
+  "or challenge each other; when specialists must share findings, align "
+  "cross-issuer assumptions, or iterate across rounds on a shared board "
+  "(e.g., multi-issuer sector pods, maker/checker audits, or bull/bear "
+  "debates), use team_add_member + TeamBoard (if available) instead."
 )
 _RESUME_AGENT_DESCRIPTION = (
   "Resume an interrupted background sub-agent from its durable transcript; "
@@ -140,16 +160,54 @@ _TICKER_STOPWORDS = {
 }
 
 
-# A subject the objective declares as such, in rank order: `ticker "TER"` / `ticker=TER` /
-# `ticker: TER` (named), then `TER (Teradyne)` (introduced with its name) or `$TER`. A bare
-# capitalised word that happens to be an entity ticker (HIGH, STEP, EV) is not a declaration.
-_TICKER_NAMED_RE = re.compile(
-  r"""\btickers?\s*(?:[:=]|is)?\s*["'`]?(?P<ticker>[A-Z0-9][A-Z0-9.-]{0,14})["'`]?(?![A-Za-z0-9.-])"""
-)
-_TICKER_INTRODUCED_RE = re.compile(
-  r"""(?<![A-Za-z0-9.-])(?P<ticker>[A-Z0-9][A-Z0-9.-]{0,14})\s+\((?=[A-Z][A-Za-z0-9&.,' -]{1,60}\))"""
-  r"""|\$(?P<dollar>[A-Z][A-Z0-9.-]{0,14})(?![A-Za-z0-9.-])"""
-)
+# A subject the objective declares as such: `ticker "TER"` / `ticker=TER` / `ticker: TER`, and for the
+# plural `tickers AAPL and MSFT` every listed symbol, on one line. A bare capitalised word that happens
+# to be an entity ticker (HIGH, STEP, EV) is not a declaration, and neither is `X (Name)` or `$X`: an
+# acronym expansion (`EV (Enterprise Value)`) and a metric (`$ARR`) read the same way.
+_TICKER_DECLARATION_RE = re.compile(r"""\b(?P<noun>tickers?)[ \t]*(?:[:=]|is|are)?[ \t]*(?=["'`]?[A-Z0-9])""")
+_DECLARED_SYMBOL_RE = re.compile(r"""["'`]?(?P<symbol>[A-Z0-9][A-Za-z0-9._-]*)["'`]?""")
+_DECLARED_SEPARATOR_RE = re.compile(r"""[ \t]*(?:,[ \t]*(?:(?:and|or)\b[ \t]*)?|/|&|\band\b|\bor\b)[ \t]*""")
+
+
+def _declared_tickers(task: str) -> list[str]:
+  """Every ticker the objective declares, each read as the typed `ticker` field reads it.
+
+  A declaration that is present decides: a symbol `normalize_contract_ticker` rejects, or one
+  that is an ordinary word (a stopword), is a refusal, never a reason to read a weaker rank.
+  """
+  declared: list[str] = []
+  for head in _TICKER_DECLARATION_RE.finditer(task):
+    position = head.end()
+    while True:
+      symbol = _DECLARED_SYMBOL_RE.match(task, position)
+      if symbol is None:
+        break
+      # The whole contiguous token is the declaration (`TER-adjusted`, `TER_US`, `TERa`), read
+      # as written: the typed field upper-cases, but prose that is not already a symbol is not one.
+      raw = symbol.group("symbol")
+      if raw != raw.upper():
+        raise ValueError(
+          f"objective declares ticker {raw!r}, which is not written as a ticker symbol; pass the one `ticker`"
+        )
+      try:
+        normalized = normalize_contract_ticker(raw)
+      except ValueError as exc:
+        raise ValueError(
+          f"objective declares ticker {raw!r}, which is not a valid ticker ({exc}); pass the one `ticker`"
+        ) from exc
+      if normalized in _TICKER_STOPWORDS:
+        raise ValueError(
+          f"objective declares ticker {raw!r}, which is an ordinary word, not an issuer symbol; pass the one `ticker`"
+        )
+      if normalized not in declared:
+        declared.append(normalized)
+      if head.group("noun") != "tickers":
+        break
+      separator = _DECLARED_SEPARATOR_RE.match(task, symbol.end())
+      if separator is None:
+        break
+      position = separator.end()
+  return declared
 
 
 def _entity_ticker(candidate: str) -> str | None:
@@ -169,24 +227,19 @@ def _entity_ticker(candidate: str) -> str | None:
 def _extract_ticker_from_task(task: str) -> str | None:
   """The one issuer the objective is about, read from prose only where prose declares it.
 
-  Declared subjects decide, a named `ticker "TER"` before an introduced `TER (Teradyne)`
-  or `$TER`: one distinct ticker at the strongest rank is the subject; several is ambiguous. With no declaration, the bare
+  A declaration (`ticker "TER"`, `tickers AAPL and MSFT`) decides: one distinct declared ticker
+  is the subject, several is ambiguous, and a declared symbol the typed `ticker` field would
+  refuse is a refusal too. With no declaration, the bare
   entity-ticker words decide as before: one is the subject, several is ambiguous — an
   imperative or metric capital (HIGH, STEP, EV) can only confuse an undeclared objective.
   """
-  for pattern in (_TICKER_NAMED_RE, _TICKER_INTRODUCED_RE):
-    declared: list[str] = []
-    for match in pattern.finditer(task):
-      candidate = match.group("ticker") if "ticker" in match.groupdict() and match.group("ticker") else match.groupdict().get("dollar")
-      normalized = _entity_ticker(candidate) if candidate else None
-      if normalized is not None and normalized not in declared:
-        declared.append(normalized)
-    if len(declared) > 1:
-      raise ValueError(
-        "objective declares several ticker subjects: " + ", ".join(declared) + "; pass the one `ticker`"
-      )
-    if declared:
-      return declared[0]
+  declared = _declared_tickers(task)
+  if len(declared) > 1:
+    raise ValueError(
+      "objective declares several ticker subjects: " + ", ".join(declared) + "; pass the one `ticker`"
+    )
+  if declared:
+    return declared[0]
 
   candidates: list[str] = []
   for match in _TICKER_DISCOVERY_TOKEN_RE.finditer(task):
@@ -249,21 +302,33 @@ def _optional_research_file_id(value: object | None, *, default: int | None = No
 
 def make_run_agent_tool_def(
   operation_source: SkillLoader | AgentOperationCatalog | None = None,
+  *,
+  allowed_children: Collection[str] | None = None,
 ) -> dict[str, Any]:
   """Build the public tool schema for `run_agent`.
 
   When an operation source is provided, each listed operation's identity
   (namespace/name@version) and parent-facing dispatch description appear in
-  the `operation` parameter description; digests stay out of prose.
+  the `operation` parameter description; digests stay out of prose. When
+  ``allowed_children`` is provided, only operations permitted by the parent's
+  admitted child grant are advertised.
   """
   operations = (
     _catalog_operation_entries(operation_source)
     if operation_source is not None
     else []
   )
+  explore_allowed = True
+  if allowed_children is not None:
+    allowed_set = frozenset(allowed_children)
+    operations = [
+      entry for entry in operations if entry[0].name in allowed_set
+    ]
+    explore_allowed = "explore" in allowed_set
 
   return {
     "name": RUN_AGENT_TOOL_NAME,
+    "title": "Delegate to agent",
     "description": _RUN_AGENT_DESCRIPTION,
     "input_schema": {
       "type": "object",
@@ -303,11 +368,14 @@ def make_run_agent_tool_def(
             },
           },
           "required": ["namespace", "name", "version", "digest"],
-          "description": _render_agent_param_description(operations),
+          "description": _render_agent_param_description(
+            operations,
+            explore_allowed=explore_allowed,
+          ),
         },
         "objective": {
           "type": "string",
-          "description": "The objective for the admitted child task.",
+          "description": "The objective for the admitted child task: one specific task.",
         },
         "role": {
           "type": "string",
@@ -387,9 +455,12 @@ def make_get_background_result_tool_def() -> dict[str, Any]:
   """
   return {
     "name": "get_background_result",
+    "title": "Check background result",
     "description": (
       "Return a background task's current status and result by task_id; "
-      "wait=true waits up to timeout seconds for completion. Completed "
+      "wait=true waits up to timeout seconds for completion. A finished "
+      "child's result is its final report with references to its artifacts "
+      "and content, not its transcript. Completed "
       "outcomes also arrive as task notifications. Use task_id='*' to list "
       "tracked task IDs and statuses. For a paged exact result, pass each "
       "returned opaque cursor unchanged."
@@ -430,6 +501,7 @@ def make_get_background_result_tool_def() -> dict[str, Any]:
 def make_resume_tool_def() -> dict[str, Any]:
   return {
     "name": "resume_background_agent",
+    "title": "Resume interrupted agent",
     "description": _RESUME_AGENT_DESCRIPTION,
     "input_schema": {
       "type": "object",
@@ -451,6 +523,7 @@ def make_resume_tool_def() -> dict[str, Any]:
 def make_send_message_tool_def() -> dict[str, Any]:
   return {
     "name": "send_message",
+    "title": "Message background agent",
     "description": (
       "Send a message to a running background agent by task_id or agent name. "
       "Use task_id when multiple agents share a name."

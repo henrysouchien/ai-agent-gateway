@@ -1021,9 +1021,11 @@ def test_oversized_notification_payload_is_retrievable_without_polling() -> None
     )
     assert error is None
     assert result is not None
-    assert result["status"] == "result_page"
+    # Every page states the task's own status, as an unpaged result does.
+    assert result["status"] == "completed"
+    assert result["paged"] is True
     assert result["cursor_offset"] == 0
-    assert result["complete"] is False
+    assert result["last_page"] is False
     assert len(json.dumps(result)) < 60_000
     content_pages = [result["content"]]
     while result["next_cursor"] is not None:
@@ -1036,6 +1038,7 @@ def test_oversized_notification_payload_is_retrievable_without_polling() -> None
       )
       assert error is None
       assert result is not None
+      assert result["status"] == "completed"
       assert len(json.dumps(result)) < 60_000
       content_pages.append(result["content"])
 
@@ -1121,7 +1124,7 @@ def test_result_beyond_the_old_delivery_ceiling_pages_to_completion() -> None:
       assert error is None
       assert response is not None
       pages.append(response["content"])
-    assert response["complete"] is True
+    assert response["last_page"] is True
     assert len(pages) > 2
     assert json.loads("".join(pages))["fms_results"][0]["blob"] == "x" * 120_000
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Dict, Mapping
 
 from .agent_session_log_layout import SESSION_LOG_LAYOUT_ENV
+from .desk_durability import DESK_DURABILITY_SOCKET_ENV
 from .gateway_address import GATEWAY_BASE_URL_ENV
 from .run_settings import SETTINGS_PATH_ENV
 from hank_model_transport.user_runtime_credentials import USER_STORAGE_ID_ENV
@@ -11,6 +12,57 @@ from hank_model_transport.user_runtime_credentials import USER_STORAGE_ID_ENV
 RUN_BASH_ENVIRONMENT = "run_bash"
 CODE_EXECUTE_ENVIRONMENT = "code_execute"
 AUTONOMOUS_CHILD_ENVIRONMENT = "autonomous_child"
+
+# The local placement's per-epoch token, exported into the placed gateway's environment
+# (`LocalProcessRuntimeBackend.start`). A run's sentinel, a `run_bash` command and a local
+# code-execute kernel each start a session of their own, so the placement's process-group
+# proof does not reach them or what they leave behind with `setsid`; the token, which every
+# projection below keeps (it is a hash, never a secret), is what the confirmed stop looks for
+# in every live process. A command that scrubs its environment (`env -i`) carries none.
+PLACEMENT_EPOCH_TOKEN_ENV = "HANK_PLACEMENT_EPOCH_TOKEN"
+# Set to "1" by the placement launcher (`LocalProcessRuntimeBackend._environment`): the process's
+# environment is complete as given, so its start loads no configuration source of its own (no
+# dotenv, no parameter store, no egress file). `bootstrap_env.bootstrap` refuses every source
+# under it; a source it loaded would refill the names the router keeps from a person's runtime.
+ENVIRONMENT_SEALED_ENV = "HANK_ENVIRONMENT_SEALED"
+
+
+class EnvironmentSealInvalid(ValueError):
+  """The seal flag holds a value the launcher never writes. Names the variable, never the value."""
+
+
+def environment_sealed(environ: Mapping[str, str]) -> bool:
+  """The seal flag's one reader: absent is unsealed, exactly "1" (what the launcher writes) is
+  sealed, and any other present value, the empty string included, refuses rather than reading as
+  unsealed, which would load every source the seal withholds."""
+  if ENVIRONMENT_SEALED_ENV not in environ:
+    return False
+  if environ[ENVIRONMENT_SEALED_ENV] == "1":
+    return True
+  raise EnvironmentSealInvalid(
+    f"{ENVIRONMENT_SEALED_ENV} must be absent or exactly \"1\"; it holds another value"
+  )
+
+
+# The names a person's runtime never holds: the router keeps each from it. One list with three
+# uses, so a name added here is stripped everywhere with no second edit: the launcher pops them
+# (`LocalProcessRuntimeBackend._environment`), every dotenv file the runtime is handed is a copy
+# without them (the same function), and a sibling server's dotenv never delivers one
+# (`server_dotenv_payload`).
+ROUTER_KEPT_ENV_NAMES = frozenset(
+  {
+    "AGENT_API_USER_CLAIM_HMAC_KEY",
+    "GATEWAY_USER_KEYS",
+    "GATEWAY_RELAY_KEYS",
+    "GATEWAY_API_KEY_WEB",
+    # The IBKR execute route's service token stops at the router (P17 point 5).
+    "IBKR_RELAY_INTERNAL_TOKENS",
+    "IBKR_RELAY_INTERNAL_TOKEN",
+    # The host's own dotenvs: the router already resolved them into the environment it hands on.
+    "AI_EXCEL_ADDIN_DOTENV",
+    "AI_EXCEL_ADDIN_API_DOTENV",
+  }
+)
 
 _PROCESS_RUNTIME_ENV_NAMES = frozenset(
   {
@@ -26,6 +78,9 @@ _PROCESS_RUNTIME_ENV_NAMES = frozenset(
     "TMP",
     "TMPDIR",
     "TZ",
+    PLACEMENT_EPOCH_TOKEN_ENV,
+    # A sealed placed runtime's children are sealed too: none loads a source of its own.
+    ENVIRONMENT_SEALED_ENV,
   }
 )
 
@@ -63,11 +118,25 @@ _AUTONOMOUS_CHILD_PROCESS_ENV_NAMES = frozenset({
   "SSL_CERT_FILE",
   "SSL_CERT_DIR",
   "REQUESTS_CA_BUNDLE",
+  # The full proxy set the gateway itself inherits (credential-configuration
+  # remediation plan Step 2a, Host/process). A child that must not follow the
+  # parent's proxy opts out at its call site with ``trust_env=False``; the
+  # allowlist is not where that containment lives.
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "ALL_PROXY",
   "NO_PROXY",
+  "http_proxy",
+  "https_proxy",
+  "all_proxy",
+  "no_proxy",
   "PRODUCT_ID",
   "ENVIRONMENT",
   "APP_ENV",
   "AGENT_GATEWAY_ENV",
+  # The commit the deployment states it runs (health metadata). A child that
+  # lacks it asks git, which a built image does not carry.
+  "AGENT_GATEWAY_SOURCE_COMMIT",
   "HANK_MODEL_AUTHORITY_DIR",
   "HANK_LOCAL_FALLBACK_ENABLED",
   # HANK_RUN_ROUTE_FILE is not filtered: a gateway hands it to every child, "" when it has no
@@ -83,6 +152,11 @@ _AUTONOMOUS_CHILD_PROCESS_ENV_NAMES = frozenset({
   "USER_DATA_DIR",
   "HANK_CREDENTIAL_POOL",
   USER_STORAGE_ID_ENV,
+  PLACEMENT_EPOCH_TOKEN_ENV,
+  ENVIRONMENT_SEALED_ENV,
+  # The placed runtime's durability channel: a model build runs in an autonomous child and
+  # must reach the barrier, or it answers success with nothing confirmed.
+  DESK_DURABILITY_SOCKET_ENV,
   "CORPUS_LOG_DIR",
   "CORPUS_STATE_DIR",
   "LOG_DIR",
@@ -119,9 +193,11 @@ _AUTONOMOUS_CHILD_PROCESS_ENV_NAMES = frozenset({
   "RISK_API_URL",
   "RISK_CLIENT_PATH",
   "RISK_MODULE_RESOLVER_URL",
-  "CODE_EXECUTE_DOCKER_IMAGE",
+  "CODE_EXECUTION_DOCKER_IMAGE",
   "CANVAS_BUILD_DIR",
   "CANVAS_NODE_BINARY",
+  # LibreOffice executable override read by model_build.document.soffice_path.
+  "BENCH_SOFFICE",
   "EDGAR_API_URL",
   "EDGAR_UPDATER_ROOT",
   # Launch references the gateway's own MCP topology names for sibling servers
@@ -186,6 +262,7 @@ _AUTONOMOUS_CHILD_TOOL_ENV_NAMES = frozenset({
   "BRAVE_API_KEY",
   "FMP_API_KEY",
   "FMP_CACHE_DIR",
+  "ESTIMATE_API_URL",
   "FRED_API_KEY",
   "ORATS_API_KEY",
   "EDGAR_API_KEY",
@@ -227,6 +304,7 @@ CHILD_ENVIRONMENT_ALLOWLISTS = {
     | frozenset(
       {
         "AGENT_CODE_EXECUTE_WORK_DIR",
+        "HANK_WORKSPACE_DIR",
         "HOME",
         "MPLBACKEND",
         "MPLCONFIGDIR",
@@ -270,6 +348,11 @@ __all__ = [
   "AUTONOMOUS_CHILD_RUNTIME_ENV_NAMES",
   "CHILD_ENVIRONMENT_ALLOWLISTS",
   "CODE_EXECUTE_ENVIRONMENT",
+  "ENVIRONMENT_SEALED_ENV",
+  "EnvironmentSealInvalid",
+  "PLACEMENT_EPOCH_TOKEN_ENV",
+  "ROUTER_KEPT_ENV_NAMES",
   "RUN_BASH_ENVIRONMENT",
+  "environment_sealed",
   "filter_child_environment",
 ]

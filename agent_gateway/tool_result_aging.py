@@ -71,8 +71,9 @@ def build_aging_stub(
       "original_chars": len(content),
       "spill_ref": spill_ref,
       "message": (
-        "This older result left the context; "
-        "tool_result_read(spill_ref) returns it in full."
+        "This older result left the context; tool_result_read(spill_ref) reads it "
+        "back one bounded page per call (pass the returned next_offset as offset to "
+        "continue) or searches it with query."
       ),
       "head": content[:head_chars],
       "identifiers": h1_identifiers(content),

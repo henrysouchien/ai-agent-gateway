@@ -110,10 +110,20 @@ def signed_v2_headers(
   }
 
 
+GATEWAY_ROLE_PATH = "/api/internal/gateway-role"
+_GATEWAY_ROLE_SIGNED_PURPOSE = "gateway-role"
+
+
 def internal_route_url(resolve_url: str, operation: Operation) -> str:
   if not resolve_url.endswith(RESOLVE_CREDENTIAL_PATH):
     raise ValueError("resolve_url must end with RESOLVE_CREDENTIAL_PATH")
   return resolve_url[:-len(RESOLVE_CREDENTIAL_PATH)] + USER_PROVIDER_KEYS_PATH + "/" + operation
+
+
+def gateway_role_url(resolve_url: str) -> str:
+  if not resolve_url.endswith(RESOLVE_CREDENTIAL_PATH):
+    raise ValueError("resolve_url must end with RESOLVE_CREDENTIAL_PATH")
+  return resolve_url[:-len(RESOLVE_CREDENTIAL_PATH)] + GATEWAY_ROLE_PATH
 
 
 def _http_post(url: str, body: bytes, headers: dict[str, str], timeout: float) -> tuple[int, bytes]:
@@ -156,11 +166,11 @@ class RiskUserKeyClient:
 
   def _send(
     self, *, url: str, document: Mapping[str, Any], risk_user_id: int,
-    provider: Provider, consumer_key_hash: str,
+    provider: Provider, consumer_key_hash: str, signed_purpose: str | None = None,
   ) -> tuple[int, bytes]:
     body = encode_body(document)
     headers = signed_v2_headers(
-      hmac_key=self._hmac_key, risk_user_id=risk_user_id, provider=provider,
+      hmac_key=self._hmac_key, risk_user_id=risk_user_id, provider=signed_purpose or provider,
       consumer_key_hash=consumer_key_hash, body=body,
     )
     try:
@@ -181,6 +191,46 @@ class RiskUserKeyClient:
     self, *, risk_user_id: int, provider: Provider, failure: FailureContext, context: ResolveContext,
   ) -> ResolvedUserKeys:
     return self._resolve(risk_user_id=risk_user_id, provider=provider, context=context, failure=failure)
+
+  def resolve_gateway_role(
+    self, *, risk_user_id: int, consumer_key_hash: str,
+  ) -> Literal["owner", "invite"]:
+    """Query Risk's dedicated signed /api/internal/gateway-role authority (no BYOK key required)."""
+    document = {
+      "contract_version": 2,
+      "risk_user_id": risk_user_id,
+      "consumer_key_hash": consumer_key_hash,
+    }
+    status, body = self._send(
+      url=gateway_role_url(self._resolve_url),
+      document=document,
+      risk_user_id=risk_user_id,
+      provider="anthropic",
+      signed_purpose=_GATEWAY_ROLE_SIGNED_PURPOSE,
+      consumer_key_hash=consumer_key_hash,
+    )
+    try:
+      parsed = json.loads(body)
+    except ValueError:
+      log.warning("Gateway role service code=resolver_response_invalid")
+      raise UserKeyResolverUnavailable("anthropic", "resolver_response_invalid") from None
+    if not isinstance(parsed, dict):
+      raise UserKeyResolverUnavailable("anthropic", "resolver_response_invalid")
+    if status == 200:
+      role = parsed.get("role")
+      if (
+        parsed.get("contract_version") == 2
+        and parsed.get("risk_user_id") == risk_user_id
+        and role in ("owner", "invite")
+      ):
+        return role
+      raise UserKeyResolverUnavailable("anthropic", "resolver_response_invalid")
+    if status == 404 and parsed.get("error") == "identity_unresolved":
+      from hank_model_transport.user_provider_keys import IdentityUnresolved
+      raise IdentityUnresolved("anthropic")
+    error_code = str(parsed.get("error") or f"http_{status}")
+    log.warning("Gateway role service code=%s status=%s", error_code, status)
+    raise UserKeyResolverUnavailable("anthropic", error_code)
 
   def _resolve(
     self, *, risk_user_id: int, provider: Provider, context: ResolveContext,

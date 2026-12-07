@@ -70,7 +70,7 @@ def _normalized_effect(raw: object) -> CatalogToolEffect | None:
     return "read"
   if value in {"preview", "artifact_write"}:
     return "propose"
-  if value == "state_write":
+  if value in {"state_write", "portfolio_config"}:
     return "write"
   if value == "external_write":
     return "external_effect"
@@ -111,6 +111,7 @@ def admit_operation_tools(
   identity: ExecutionIdentity | None = None,
   exclusions: Iterable[str] = (),
   exposed_route_ids: Mapping[str, str] = MappingProxyType({}),
+  capability_tool_ids: Iterable[str] | None = None,
 ) -> ResolvedAuthority | OperationUnavailable:
   """Resolve one ordinary-delegation operation's authority (B-6).
 
@@ -123,6 +124,10 @@ def admit_operation_tools(
   The Left is returned, not raised: an operation the platform cannot authorize
   is a visible :class:`OperationUnavailable`, and the ``operation_unavailable``
   wire code at the ``run_agent`` boundary is exactly its projection.
+
+  ``capability_tool_ids`` (in the same id form as ``operation_tool_ids``) are
+  what the operation declares plus its private routes: the required
+  capabilities are compiled against them alone. ``None``: every candidate.
   """
 
   if not isinstance(operation, AgentOperationSnapshot):
@@ -145,6 +150,9 @@ def admit_operation_tools(
     required_capabilities=operation.required_capabilities,
     essential_routes=essential_routes,
     tool_ceiling=exact_ceiling,
+    capability_tool_ids=(
+      frozenset(capability_tool_ids) if capability_tool_ids is not None else None
+    ),
   )
   return resolve_operation_authority(
     declaration,

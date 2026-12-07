@@ -62,7 +62,7 @@ def test_fresh_history_is_empty_private_and_does_not_create_a_log(tmp_path: Path
     assert response.status_code == 200, response.text
     assert response.headers["cache-control"] == "private, no-store"
     assert response.json() == {
-      "schema_version": 1,
+      "schema_version": 2,
       "entries": [],
       "next_before_seq": None,
     }
@@ -187,7 +187,7 @@ def test_injected_context_stays_in_model_replay_but_not_reloaded_history(
     assert _history(client, resumed).json() == first_history.json()
     _turn(client, resumed, "Explain further.")
     assert provider.captured_messages[-1][0] == {
-      "role": "user", "content": model_content,
+      "role": "user", "content": model_content, "origin": "client",
     }
     assert all(
       "analyst_content" not in message
@@ -380,15 +380,58 @@ def test_history_projects_only_root_analyst_and_assistant_text(tmp_path: Path) -
 
     assert response.status_code == 200, response.text
     assert response.json() == {
-      "schema_version": 1,
+      "schema_version": 2,
       "entries": [
-        {"seq": user.seq, "role": "user", "content": "Show earnings", "timestamp": user.timestamp},
-        {"seq": assistant.seq, "role": "assistant", "content": "Revenue grew.", "timestamp": assistant.timestamp},
-        {"seq": next_assistant.seq, "role": "assistant", "content": "More detail.", "timestamp": next_assistant.timestamp},
+        {"seq": user.seq, "role": "user", "content": "Show earnings", "timestamp": user.timestamp, "promotion_ref": None},
+        {"seq": assistant.seq, "role": "assistant", "content": "Revenue grew.", "timestamp": assistant.timestamp, "promotion_ref": None},
+        {"seq": next_assistant.seq, "role": "assistant", "content": "More detail.", "timestamp": next_assistant.timestamp, "promotion_ref": None},
       ],
       "next_before_seq": None,
     }
     assert "PRIVATE_" not in response.text
+
+
+def test_history_shows_a_person_only_what_a_person_sent(tmp_path: Path) -> None:
+  """A row is the runner's only when it says so. A row with no ``origin`` is the
+  person's, whatever its words: a person may have typed the nudge's sentence."""
+  from agent_gateway.runner_run_loop_defaults import CONTINUE_NUDGE, MAX_TOKENS_NUDGE
+  from agent_gateway.runner_session_events import build_user_message_event
+
+  with TestClient(_make_app(tmp_path / "logs", _ReplayProvider([]), None)) as client:
+    init = _post_init(client).json()
+    log = _bind_log(client, init, tmp_path / "logs" / "origin.jsonl")
+
+    def user(content: str, **kw: Any) -> Any:
+      return log.append_sync({
+        **build_user_message_event(
+          content=content, client_kind="excel", received_at=0.0, selected_content=(), **kw,
+        ),
+        "role": "writer",
+      })
+
+    person = user(CONTINUE_NUDGE)
+    user(CONTINUE_NUDGE, origin="runner")
+    user(MAX_TOKENS_NUDGE, origin="runner")
+    unmarked = [
+      log.append_sync({
+        "type": "user_message", "role": "writer", "client_kind": "excel",
+        "content": text, "analyst_content": text,
+      })
+      for text in (CONTINUE_NUDGE, MAX_TOKENS_NUDGE)
+    ]
+    old_person = log.append_sync({
+      "type": "user_message", "role": "writer", "client_kind": "excel",
+      "content": "Continue the DCF", "analyst_content": "Continue the DCF",
+    })
+    response = _history(client, init)
+
+    assert response.status_code == 200, response.text
+    assert [(e["seq"], e["content"]) for e in response.json()["entries"]] == [
+      (person.seq, CONTINUE_NUDGE),
+      (unmarked[0].seq, CONTINUE_NUDGE),
+      (unmarked[1].seq, MAX_TOKENS_NUDGE),
+      (old_person.seq, "Continue the DCF"),
+    ]
 
 
 def test_history_pages_newest_first_and_returns_each_page_ascending(tmp_path: Path) -> None:
@@ -420,7 +463,7 @@ def test_empty_projected_page_still_returns_older_cursor(tmp_path: Path) -> None
     visible = log.append_sync({"type": "user_message", "role": "writer", "client_kind": "excel", "content": "Analyst", "analyst_content": "Analyst"})
     hidden = log.append_sync({"type": "user_message", "role": "writer", "client_kind": "operator", "content": "Internal", "analyst_content": "Internal"})
     page = _history(client, init, limit=1).json()
-    assert page == {"schema_version": 1, "entries": [], "next_before_seq": hidden.seq}
+    assert page == {"schema_version": 2, "entries": [], "next_before_seq": hidden.seq}
     older = _history(client, init, limit=1, before_seq=page["next_before_seq"]).json()
     assert [entry["seq"] for entry in older["entries"]] == [visible.seq]
     assert older["next_before_seq"] is None
@@ -467,3 +510,70 @@ def test_history_requires_bearer_and_cannot_read_another_sessions_log(tmp_path: 
     selected = _history(client, alice, session_id=bob["session_id"])
     assert selected.status_code == 422
     assert "Bob's private message" not in selected.text
+
+
+@pytest.mark.parametrize("bound", [False, True])
+def test_promotion_refs_use_first_attach_across_resume(tmp_path: Path, bound: bool) -> None:
+  from agent_gateway.runner_session_events import build_attach_event, build_user_message_event
+
+  with TestClient(_make_app(tmp_path / "logs", _ReplayProvider([]), None)) as client:
+    app = client.app
+    assert isinstance(app, FastAPI)
+    init = _post_init(client).json()
+    session = _session(client, init)
+    original_id = "sess_" + "a" * 32
+    log = _bind_log(client, init, tmp_path / "conversation.jsonl")
+    for session_id in (original_id, session.session_id):
+      log.append_sync({
+        **build_attach_event(
+          gateway_session_id=session_id, started_at=1, client_kind="test",
+          hostname="test", user_id=session.user_id, channel=session.channel,
+          api_key_hash=session.api_key_hash, caller_kind="human",
+        ),
+        "role": "writer",
+      })
+      log.append_sync({
+        **build_user_message_event(
+          content="Question", client_kind="test", received_at=2, selected_content=(),
+        ),
+        "role": "writer",
+      })
+    if bound:
+      app.state.chat_history_promotion_resolver_for = (
+        lambda reading_session, path: lambda candidate: (
+          reading_session is session and path == log.path and candidate == original_id
+        )
+      )
+    page = _history(client, init).json()
+    assert page["schema_version"] == 2
+    assert len(page["entries"]) == 2
+    assert [entry["promotion_ref"] for entry in page["entries"]] == [
+      {"session_id": original_id, "source_turn_id": str(entry["seq"])} if bound else None
+      for entry in page["entries"]
+    ]
+
+
+def test_bound_history_rejects_invalid_conversation_and_noncallable_binding(tmp_path: Path) -> None:
+  from agent_gateway.runner_session_events import build_attach_event, build_user_message_event
+
+  with TestClient(_make_app(tmp_path / "logs", _ReplayProvider([]), None)) as client:
+    app = client.app
+    assert isinstance(app, FastAPI)
+    init = _post_init(client).json()
+    log = _bind_log(client, init, tmp_path / "legacy.jsonl")
+    log.append_sync({
+      **build_attach_event(
+        gateway_session_id="legacy-id", started_at=1, client_kind="test",
+        hostname="test", user_id="7", channel="excel", api_key_hash="key", caller_kind="human",
+      ),
+      "role": "writer",
+    })
+    log.append_sync({
+      **build_user_message_event(content="Question", client_kind="test", received_at=2, selected_content=()),
+      "role": "writer",
+    })
+    app.state.chat_history_promotion_resolver_for = lambda session, path: lambda candidate: True
+    assert _history(client, init).json()["entries"][0]["promotion_ref"] is None
+    app.state.chat_history_promotion_resolver_for = "misconfigured"
+    with pytest.raises(TypeError):
+      _history(client, init)

@@ -1,5 +1,6 @@
 from __future__ import annotations
 from agent_gateway.registry_scope import RegistryScope
+from gateway_test_support.approval_policy_test_support import launching_under
 from gateway_test_support.run_context_test_support import run_context_for_test
 from gateway_test_support.autonomous_launch_test_support import TEST_CAPABILITY_BIND
 
@@ -21,11 +22,13 @@ from agent_gateway.approval_policy import (
   ApprovalRequestPayload,
   RunContext,
   apply_decision_to_request,
+  approval_reuse_fields,
   approval_reuse_scope_authorized,
   build_approval_request,
+  constrain_approval_decision,
 )
 from agent_gateway.approval_store import SQLiteApprovalStore
-from agent_gateway.approvals import _record_vote_and_unblock_locked
+from agent_gateway.approvals import _record_vote_and_unblock
 from agent_gateway.single_user_policy import SingleUserApprovalPolicy
 from agent_gateway.tool_dispatcher import ToolDispatcher
 from agent_gateway.tool_dispatcher_helpers import InterceptDecision
@@ -200,7 +203,7 @@ def test_client_allow_tool_type_cannot_enable_disabled_reuse(tmp_path: Any) -> N
       api_key_hash="hash",
       user_id="alice",
     )
-    session.approval_queues[request.tool_call_id] = queue
+    session.approval_queues[request.approval_id] = queue
     pending = {
       "approval_id": request.approval_id,
       "nonce": "nonce-1",
@@ -208,13 +211,14 @@ def test_client_allow_tool_type_cannot_enable_disabled_reuse(tmp_path: Any) -> N
       "tool_name": request.tool_name,
     }
 
-    await _record_vote_and_unblock_locked(
+    await _record_vote_and_unblock(
       target_session=session,
       pending_entry=pending,
       tool_call_id=request.tool_call_id,
       nonce="nonce-1",
       decider_id="alice",
       decider_role="owner",
+      caller_kind="human",
       approved=True,
       allow_tool_type=True,
       reason="approved once",
@@ -249,11 +253,12 @@ def test_disabled_reuse_skips_lookup_and_disallows_persistence() -> None:
     {"ticker": "AAPL"},
   )
 
-  decision = _run(policy.decide(
-    payload=payload,
-    request=request,
-    run_context=RunContext(user_id="alice", request_id="request-1", registry_scope=RegistryScope('run', 'test-run', '/tmp/test-store')),
-  ))
+  with launching_under("approve_all"):
+    decision = _run(policy.decide(
+      payload=payload,
+      request=request,
+      run_context=RunContext(user_id="alice", request_id="request-1", registry_scope=RegistryScope('run', 'test-run', '/tmp/test-store')),
+    ))
 
   assert decision.outcome == "auto_approve"
   assert decision.allow_persistent_grant is False
@@ -344,13 +349,136 @@ def test_dynamic_ask_disables_registered_exact_reuse() -> None:
     return {"approved": True, "allow_tool_type": True, "tool_input": kwargs["tool_input"]}
 
   dispatcher._run_approval_lifecycle = lifecycle
-  result = _run(dispatcher.dispatch_prepared(
-    "call-dynamic",
-    "registered_write",
-    PreparedToolCall({"value": 1}),
-  ))
+  with launching_under("approve_all"):
+    result = _run(dispatcher.dispatch_prepared(
+      "call-dynamic",
+      "registered_write",
+      PreparedToolCall({"value": 1}),
+    ))
 
   assert result == ({"value": 1}, None)
   assert captured["approval_reuse_mode"] == "disabled"
   assert captured["approval_reuse_key"] is None
   assert captured["allow_persistent"] is False
+
+
+def _owner_only_request(*, mode: str = "legacy", key: str | None = None, **fields: Any):
+  """A `fresh_human_owner` row as a producer that existed before the owner of reuse wrote it."""
+
+  return replace(
+    _request(mode=mode, key=key),
+    approval_constraint="fresh_human_owner",
+    required_owner_user_id="alice",
+    **fields,
+  )
+
+
+@pytest.mark.parametrize(
+  ("mode", "key"),
+  [("legacy", None), ("exact", "registered:safe-key"), ("disabled", None)],
+)
+def test_built_owner_only_request_carries_no_reuse(mode: str, key: str | None) -> None:
+  request = build_approval_request(
+    tool_call_id="call-owner",
+    tool_name="registered_write",
+    tool_class="state_write",
+    tool_args_redacted={},
+    args_hash="args-hash",
+    run_context=RunContext(user_id="alice", request_id="request-1", registry_scope=RegistryScope('run', 'test-run', '/tmp/test-store')),
+    approval_constraint="fresh_human_owner",
+    required_owner_user_id="alice",
+    approval_reuse_mode=mode,  # type: ignore[arg-type]
+    approval_reuse_key=key,
+  )
+
+  assert (request.approval_reuse_mode, request.approval_reuse_key) == ("disabled", None)
+  assert approval_reuse_fields("standard", "exact", "k") == ("exact", "k")
+  assert approval_reuse_fields("legacy_unknown", "legacy", None) == ("legacy", None)
+
+
+def test_owner_only_decision_takes_no_grant_and_no_policy_settlement() -> None:
+  """Whatever reuse mode a stored owner-only row carries, a policy cannot settle or grant it."""
+
+  offered = ApprovalDecision(
+    outcome="auto_approve",
+    reason="hostile policy",
+    allow_persistent_grant=True,
+    persistent_grant_scope_hint="legacy:scope",
+    grant_reference="wrong-grant",
+    args_predicate={"path": "x"},
+    policy_id="swapped",
+    policy_version="9",
+  )
+  stored = _owner_only_request(mode="legacy")
+
+  constrained = constrain_approval_decision(stored, offered)
+  applied = apply_decision_to_request(stored, offered)
+
+  assert constrained.outcome == "request_user_approval"
+  assert (constrained.policy_id, constrained.policy_version) == ("swapped", "9")
+  assert constrained.allow_persistent_grant is False
+  assert constrained.persistent_grant_scope_hint is None
+  assert constrained.grant_reference is None
+  assert constrained.args_predicate is None
+  assert applied.authorization_mode == "HUMAN"
+  assert applied.grant_reference is None
+  assert applied.persistent_grant_scope is None
+  assert approval_reuse_scope_authorized(
+    replace(stored, persistent_grant_scope="legacy:scope"),
+  ) is False
+  assert constrain_approval_decision(
+    stored, replace(offered, outcome="auto_deny"),
+  ).outcome == "auto_deny"
+
+
+def test_standard_decision_keeps_its_policy_outcome_and_grant() -> None:
+  offered = ApprovalDecision(
+    outcome="auto_approve",
+    reason="ok",
+    allow_persistent_grant=True,
+    persistent_grant_scope_hint="legacy:scope",
+  )
+
+  constrained = constrain_approval_decision(_request(mode="legacy"), offered)
+
+  assert constrained == offered
+
+
+def test_resumed_owner_only_request_passes_the_lifecycle_comparison(tmp_path: Any) -> None:
+  dispatcher = ToolDispatcher(
+    capability_bind=TEST_CAPABILITY_BIND,
+    mcp_client=_NoMcp(),
+    approval_route=DurableLocalApprovalRoute(
+      SQLiteApprovalStore(tmp_path / "approvals.sqlite3"),
+      SingleUserApprovalPolicy(),
+      SessionStore(ttl=3600).create_session(api_key_hash="hash", user_id="alice"),
+    ),
+    run_context=RunContext(user_id="alice", request_id="request-1", registry_scope=RegistryScope('run', 'test-run', '/tmp/test-store')),
+  )
+  resumed = build_approval_request(
+    tool_call_id="call-resume",
+    tool_name="registered_write",
+    tool_class="state_write",
+    tool_args_redacted={"ticker": "AAPL"},
+    args_hash="args-hash",
+    run_context=RunContext(user_id="alice", request_id="request-1", registry_scope=RegistryScope('run', 'test-run', '/tmp/test-store')),
+    approval_constraint="fresh_human_owner",
+    required_owner_user_id="alice",
+  )
+
+  # The comparison passes; the resume then asks for its BusinessModel identity.
+  with pytest.raises(RuntimeError, match="requires its BusinessModel identity"):
+    _run(dispatcher._run_approval_lifecycle(
+      tool_call_id="call-resume",
+      tool_name="registered_write",
+      tool_input={"ticker": "AAPL"},
+      executable_capture=None,
+      qualifier="",
+      reason="",
+      allow_persistent=True,
+      approval_constraint="fresh_human_owner",
+      approval_reuse_mode="legacy",
+      resume_approval_request=resumed,
+      approval_args_redacted={"ticker": "AAPL"},
+      approval_args_hash="args-hash",
+    ))

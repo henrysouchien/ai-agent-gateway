@@ -33,6 +33,7 @@ from hank_contracts.subject_assertion import (
   SUBJECT_ASSERTION_PUBLIC_KEYS_ENV,
   SUBJECT_ASSERTION_MAX_LIFETIME_SECONDS,
   SUBJECT_ASSERTION_CLOCK_SKEW_SECONDS,
+  SUBJECT_ASSERTION_REAUTH_MAX_AGE_SECONDS,
   SUBJECT_ASSERTION_REPLAY_CACHE_SIZE,
   _KEY_ID,
   _SUBJECT,
@@ -60,6 +61,9 @@ class _SubjectAssertionClaims(BaseModel):
   schema_version: Annotated[StrictInt, Field(ge=1, le=1)]
   sub: StrictStr
   channel: Literal["web"]
+  sign_in_method: Literal["google", "development", "unknown"] | None = None
+  reauth_at: StrictInt | None = None
+  reauth_amr: list[StrictStr] | None = None
   iat: StrictInt
   exp: StrictInt
   # Checked by PyJWT (iss, aud), ``_normalize_email`` and ``_canonical_uuid``.
@@ -68,6 +72,13 @@ class _SubjectAssertionClaims(BaseModel):
   email: Any
   request_id: Any
   jti: Any
+
+  @field_validator("sign_in_method", "reauth_at", "reauth_amr", mode="before")
+  @classmethod
+  def _stated_when_present(cls, value: object, info: ValidationInfo) -> object:
+    if value is None:
+      raise ValueError(f"{info.field_name} must be a stated value when present")
+    return value
 
   @field_validator("sub")
   @classmethod
@@ -95,6 +106,27 @@ def _claims_error_code(exc: ValidationError) -> str:
     if any(err["loc"][0] == field for err in errors):
       return _CLAIM_ERROR_CODES[field]
   return "invalid_claims"
+
+
+def _accepted_reauth(
+  claims: _SubjectAssertionClaims, now: int
+) -> tuple[int | None, tuple[str, ...] | None]:
+  """Return the re-authentication an assertion may carry, or none.
+
+  ``reauth_at`` is accepted only within ``-SUBJECT_ASSERTION_CLOCK_SKEW_SECONDS ..
+  SUBJECT_ASSERTION_REAUTH_MAX_AGE_SECONDS`` of ``now`` and no later than
+  ``iat + SUBJECT_ASSERTION_CLOCK_SKEW_SECONDS``; outside either bound the
+  assertion stands and sets no re-authentication.
+  """
+  reauth_at = claims.reauth_at
+  if reauth_at is None:
+    return None, None
+  age = now - reauth_at
+  if not -SUBJECT_ASSERTION_CLOCK_SKEW_SECONDS <= age <= SUBJECT_ASSERTION_REAUTH_MAX_AGE_SECONDS:
+    return None, None
+  if reauth_at > claims.iat + SUBJECT_ASSERTION_CLOCK_SKEW_SECONDS:
+    return None, None
+  return reauth_at, (tuple(claims.reauth_amr) if claims.reauth_amr is not None else None)
 
 
 def _canonical_uuid(value: object, *, code: str) -> str:
@@ -170,6 +202,12 @@ class GatewaySubjectAssertionVerifier:
     self._replay_cache_size = replay_cache_size
     self._consumed: OrderedDict[tuple[str, str], int] = OrderedDict()
     self._lock = threading.Lock()
+
+  @property
+  def key_ids(self) -> frozenset[str]:
+    """The ids of the issuer keys this verifier trusts (public, never the keys)."""
+
+    return frozenset(self._keys)
 
   @classmethod
   def from_environment(
@@ -251,12 +289,16 @@ class GatewaySubjectAssertionVerifier:
       raise SubjectAssertionError("channel_mismatch")
 
     self._consume_once(key_id=key_id, jti=jti, expires_at=expires_at, now=current)
+    reauth_at, reauth_amr = _accepted_reauth(typed, current)
     return VerifiedGatewaySubject(
       user_id=subject,
       risk_user_id=int(subject),
       email=email,
       channel="web",
       request_id=request_id,
+      sign_in_method=typed.sign_in_method,
+      reauth_at=reauth_at,
+      reauth_amr=reauth_amr,
     )
 
   def _consume_once(self, *, key_id: str, jti: str, expires_at: int, now: int) -> None:

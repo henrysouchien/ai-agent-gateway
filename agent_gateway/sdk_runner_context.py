@@ -281,7 +281,7 @@ def format_additional_context(
   return "\n\n".join(part for part in parts if part)
 
 
-async def build_hook_additional_context(
+async def run_tool_result_hooks(
   runner: Any,
   *,
   tool_call_id: str,
@@ -293,7 +293,12 @@ async def build_hook_additional_context(
   completion_event: Mapping[str, Any],
   registry_scope: DeclaredRegistryScope,
   logger: Any,
-) -> str | None:
+) -> tuple[str | None, dict[str, Any]]:
+  """Run the result hook over the model copy, as the native runner does.
+
+  Returns the additional context and the post-hook `tool_result` entry: the
+  entry is the model copy the hook may have rewritten (content, `is_error`).
+  """
   duration_ms = int(completion_event["duration_ms"])
   result_entry = runner._make_result_entry(
     tool_call_id,
@@ -336,11 +341,11 @@ async def build_hook_additional_context(
   )
   if additional_context:
     logger.info("[%s] Injecting additionalContext for %s", runner._sid, tool_name)
-  return additional_context
+  return additional_context, result_entry
 
 
 __all__ = [
-  "build_hook_additional_context",
+  "run_tool_result_hooks",
   "build_prompt",
   "call_on_late_usage_event",
   "call_on_session_summary",

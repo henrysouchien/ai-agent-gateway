@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_HALF_UP
@@ -9,6 +10,7 @@ import inspect
 import json
 import logging
 import re
+import time
 from typing import Any, Awaitable, Callable, Protocol
 from uuid import NAMESPACE_URL, uuid5
 
@@ -28,6 +30,7 @@ from hank_model_transport.multi_user.billing import (
   UsageState,
 )
 from hank_contracts.usage import (
+  CommercialUsageCircuitOpen,
   CommercialUsageLineage as CommercialUsageLineage,
   CommercialUsageReconciliationReport,
   UsageDurability,
@@ -42,6 +45,20 @@ CommercialUsageSink = Callable[
   [list[dict[str, Any]]],
   UsageDurability | Awaitable[UsageDurability],
 ]
+_COST_QUANTUM = Decimal("0.00000001")
+
+
+def _contract_cost(value: str, *, fixed: bool) -> str:
+  """Round a cost half-up to the Usage V3 contract's eight decimal places.
+
+  `fixed` renders all eight places (the observation shape); otherwise a value
+  the contract already admits keeps its text.
+  """
+  rounded = Decimal(value).quantize(_COST_QUANTUM, rounding=ROUND_HALF_UP)
+  if fixed or rounded != Decimal(value):
+    return format(rounded, "f")
+  return value
+
 
 class CommercialUsageReconciler(Protocol):
   async def reconcile(
@@ -94,8 +111,10 @@ class CommercialUsageProducer:
     reconciliation_tracker: Any | None = None,
     on_reconciliation: Callable[[Any], Awaitable[None] | None] | None = None,
     observation: CommercialUsageObservation | None = None,
+    clock: Callable[[], float] = time.time,
   ) -> None:
     self._enabled = enabled
+    self._clock = clock
     if observation is not None:
       if not isinstance(observation, CommercialUsageObservation):
         raise TypeError("observation usage requires an observation context")
@@ -157,6 +176,13 @@ class CommercialUsageProducer:
     guard = getattr(self._sink, "assert_work_allowed", None)
     if callable(guard):
       guard(billing_mode)
+    if (
+      self.enabled and self._work_start is not None
+      and self._work_start.authorization.billing_mode == "metered"
+    ):
+      usable_until = getattr(self._work_start, "usable_until", None)
+      if usable_until is None or self._clock() >= float(usable_until):
+        raise CommercialUsageCircuitOpen("commercial_reservation_window_expired")
 
   async def mark_late(self, root_source_event_id: str) -> Any | None:
     tracker = self._reconciliation_tracker
@@ -347,17 +373,18 @@ class CommercialUsageProducer:
       "workflow_attempt_kind": None,
       "work_authorization_id": None,
     }
-    if "authenticated_subject" in identity:
+    # Risk's Usage V3 contract stores every cost at eight decimal places and
+    # refuses a finer one, whatever identity the event carries.
+    observed = "authenticated_subject" in identity
+    if observed:
       payload["authenticated_subject"] = identity["authenticated_subject"]
-      # Risk stores these observations at eight decimal places. Normalize only
-      # this shape before hashing; existing commercial payload bytes stay exact.
-      for field in ("producer_estimated_cost_usd", "provider_reported_cost_usd"):
-        value = payload[field]
-        if value is not None:
-          payload[field] = format(
-            Decimal(value).quantize(Decimal("0.00000001"), rounding=ROUND_HALF_UP),
-            "f",
-          )
+    payload["separately_billed_tool_cost_usd"] = _contract_cost(
+      payload["separately_billed_tool_cost_usd"], fixed=False,
+    )
+    for field in ("producer_estimated_cost_usd", "provider_reported_cost_usd"):
+      value = payload[field]
+      if value is not None:
+        payload[field] = _contract_cost(value, fixed=observed)
     if self._work_start is not None:
       authorization = self._work_start.authorization
       payload.update({
@@ -408,6 +435,8 @@ class CommercialUsageProducer:
     result = sink(payloads)
     if inspect.isawaitable(result):
       result = await result
+    if ledger is not None:
+      await asyncio.to_thread(ledger.flush_persisted_spend)
     self._ensure_reconciliation_tracker(
       request_id=event.request_id, session_id=event.session_id
     )

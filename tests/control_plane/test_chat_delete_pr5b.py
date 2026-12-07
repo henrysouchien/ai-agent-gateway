@@ -155,8 +155,9 @@ class _ApprovalHoldingRunner(AgentRunner):
     )
     queue: asyncio.Queue = asyncio.Queue(maxsize=1)
     nonce = f"nonce-{approval_id}"
-    self._session.pending_tools[tool_call_id] = {
+    self._session.pending_tools[approval_id] = {
       "approval_id": approval_id,
+      "tool_call_id": tool_call_id,
       "nonce": nonce,
       "requested_at": int(time.time()),
       "status": "approval_pending",
@@ -166,7 +167,7 @@ class _ApprovalHoldingRunner(AgentRunner):
       "reason": "needs approval",
       "allow_persistent_approval": False,
     }
-    self._session.approval_queues[tool_call_id] = queue
+    self._session.approval_queues[approval_id] = queue
     self._event_log.append(
       {
         "type": "tool_approval_request",
@@ -418,7 +419,8 @@ def test_chat_delete_cancels_run_before_raising_approval_error(tmp_path, monkeyp
         _ = args, kwargs
         raise RuntimeError("injected terminalize failure")
 
-      monkeypatch.setattr(store, "terminalize_pending_for_cancellation", _boom)
+      monkeypatch.setattr(store, "cancel_undecided", _boom)
+      monkeypatch.setattr(store, "quarantine_ask", _boom)
       expected_status = 503
       expected_error = "Chat run was cancelled but pending approval settlement failed"
 

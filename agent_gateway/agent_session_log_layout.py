@@ -577,6 +577,25 @@ def validate_v2_stream_path(
   return path
 
 
+def rebase_v2_session_log_path(value: str, *, base_path: str) -> str:
+  """Name a v2 stream recorded under another runtime's base by this base.
+
+  A replacement runtime restores the desk's journals under its own session-log
+  base, so a path a parked run recorded under the replaced runtime's base names
+  the same stream at ``<base>/.session-log-v2/<stream>/<file>`` here. Only that
+  exact shape is rebased; a path already under ``base_path``, or of any other
+  shape, comes back unchanged. The result is always inside ``base_path``.
+  """
+  base = _canonical_absolute_path(base_path, field_name="base_path")
+  try:
+    path = Path(_canonical_absolute_path(value, field_name="session_log_path"))
+  except ValueError:
+    return value
+  if path.is_relative_to(base) or len(path.parts) < 4 or path.parts[-3] != SESSION_LOG_V2_DIRECTORY:
+    return value
+  return str(Path(base) / SESSION_LOG_V2_DIRECTORY / path.parts[-2] / path.parts[-1])
+
+
 def validate_v2_sidecar_payload(
   payload: Mapping[str, Any],
   *,
@@ -988,6 +1007,7 @@ __all__ = [
   "canonical_session_log_storage_identity",
   "derive_v2_agent_session_log_paths",
   "prepare_autonomous_session_log",
+  "rebase_v2_session_log_path",
   "resolve_agent_session_log_layout",
   "resolve_agent_session_log_archive_product_ids",
   "verify_autonomous_session_log",

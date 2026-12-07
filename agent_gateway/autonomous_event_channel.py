@@ -10,12 +10,13 @@ import socket
 import struct
 import threading
 import time
+from collections import deque
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
-from pydantic import ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .autonomous_frame_metrics import (
   FrameCapFinding,
@@ -33,7 +34,7 @@ AUTONOMOUS_EVENT_CHANNEL_VERSION = 1
 # This channel ceiling includes the four-byte length header.
 AUTONOMOUS_EVENT_CHANNEL_MAX_FRAME_BYTES = 2 * 1024 * 1024
 AUTONOMOUS_EVENT_CHANNEL_MAX_LINE_BYTES = 2 * 1024 * 1024
-AUTONOMOUS_EVENT_CHANNEL_MAX_EVENTS = 100_000
+AUTONOMOUS_EVENT_CHANNEL_MAX_EVENTS = 500_000
 AUTONOMOUS_EVENT_CHANNEL_MAX_EVENT_BYTES = 64 * 1024 * 1024
 # Resource containment: these are the only hang bounds on the child-process
 # peer sockets (no tool or request clock reaches either socket); the approval
@@ -69,6 +70,21 @@ _DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
 _MAX_JSON_NESTING = 128
 _MAX_JSON_VALUE_NODES = 100_000
 _TERMINAL_EVENT_TYPES = frozenset({"stream_complete", "error"})
+# The stream positions an EVENT can take. Below the count and aggregate
+# bounds a nonterminal event leaves one frame for the overflow finding and one
+# for the terminal, so a run whose live stream fills still delivers both and
+# the full view never becomes the run's failure (FRAME-CAPS-ARE-CONTAINMENT).
+# A shutdown finding takes the place of the events it counts and, like the
+# overflow finding, leaves the terminal's frame.
+_EventSlot = Literal[
+  "nonterminal", "overflow_finding", "shutdown_finding", "terminal",
+]
+_RESERVED_FRAMES: dict[_EventSlot, int] = {
+  "nonterminal": 2,
+  "overflow_finding": 1,
+  "shutdown_finding": 1,
+  "terminal": 0,
+}
 _FORBIDDEN_EVENT_TYPES = frozenset({"stream_error"})
 _PROTOCOL_KINDS = frozenset({
   "HELLO", "EVENT", "END", "ACK", "PRIVATE_EXECUTABLE_CAPTURE",
@@ -125,6 +141,75 @@ class AutonomousEventChannelFrameCapError(AutonomousEventChannelBoundsError):
       f"size_basis={finding.size_basis}, "
       f"frame_size_bytes={finding.frame_size_bytes}, cap_bytes={finding.cap_bytes}"
     )
+
+
+EVENT_CHANNEL_OVERFLOW_FINDING_TYPE = "event_channel_overflow_finding"
+
+
+class EventChannelOverflowFinding(BaseModel):
+  """The live stream filled: it carries no nonterminal event after this one.
+
+  `limit` is the nonterminal bound that refused the next event; `event_count`
+  and `event_bytes` are what the stream had carried when it filled.
+  """
+
+  model_config = ConfigDict(frozen=True, strict=True, extra="forbid")
+
+  bound: Literal["event_count", "event_bytes"]
+  limit: int
+  event_count: int
+  event_bytes: int
+
+
+class EventChannelOverflowFindingEvent(BaseModel):
+  model_config = ConfigDict(strict=True, extra="forbid")
+
+  type: Literal["event_channel_overflow_finding"]
+  finding: EventChannelOverflowFinding
+
+
+EVENT_CHANNEL_SHUTDOWN_FINDING_TYPE = "event_channel_shutdown_finding"
+
+
+class EventChannelShutdownFinding(BaseModel):
+  """The child ended on a shutdown request ahead of its parent's reading.
+
+  It dropped the events it had accepted and not begun to write, so its
+  terminal follows this finding instead of that backlog: the run owner gives a
+  cancelled child one bounded window for its terminal. The counts are the
+  dropped events and their EVENT-frame bytes.
+  """
+
+  model_config = ConfigDict(frozen=True, strict=True, extra="forbid")
+
+  dropped_event_count: int = Field(ge=1)
+  dropped_event_bytes: int = Field(ge=1)
+
+
+class EventChannelShutdownFindingEvent(BaseModel):
+  model_config = ConfigDict(strict=True, extra="forbid")
+
+  type: Literal["event_channel_shutdown_finding"]
+  finding: EventChannelShutdownFinding
+
+
+class AutonomousEventChannelOverflowError(AutonomousEventChannelBoundsError):
+  """A nonterminal event refused because the live stream is full.
+
+  Nothing of the event was written: the stream stays open for its overflow
+  finding and its terminal, so a full live view never fails the run.
+  """
+
+  def __init__(self, finding: EventChannelOverflowFinding) -> None:
+    self.finding = finding
+    if finding.bound == "event_count":
+      detail = f"event count exceeds {finding.limit:,} nonterminal events"
+    else:
+      detail = (
+        f"aggregate EVENT frames exceed {finding.limit:,} bytes "
+        "for nonterminal events"
+      )
+    super().__init__(f"autonomous event channel {detail}")
 
 
 class AutonomousEventChannelTimeout(AutonomousEventChannelError):
@@ -315,7 +400,7 @@ def _snapshot_json_value(
       "autonomous event channel JSON exceeds the value-node bound"
     )
   if depth > _MAX_JSON_NESTING:
-    raise AutonomousEventChannelProtocolError(
+    raise AutonomousEventChannelBoundsError(
       "autonomous event channel JSON exceeds the nesting bound"
     )
   if value is None:
@@ -1065,8 +1150,29 @@ class _OwnedEventChannelEndpoint:
       self._abort()
 
 
+@dataclass(frozen=True, slots=True)
+class _UnwrittenFrame:
+  frame: _WireFrame
+  timeout_seconds: float
+  # The EVENT position the frame took; None for a frame outside the stream's
+  # count and digest (a private capture).
+  slot: _EventSlot | None
+
+
 class AutonomousEventChannelChild(_OwnedEventChannelEndpoint):
-  """Single-owner child writer. Completion is impossible without a bound ACK."""
+  """Single-owner child writer. Completion is impossible without a bound ACK.
+
+  Accepting a frame never waits for the parent to read. `send_event` decides a
+  frame's place before it returns (shape, sequence, the stream's count and
+  byte bounds) and hands the bytes to one writer thread, which writes frames
+  in the order they were accepted; the digest binds each EVENT frame as it is
+  written. The frames waiting are therefore bounded by the stream's own
+  bounds, and a stream at a bound refuses the event as it always has. A write
+  that fails or times out fails the endpoint: the next operation raises it.
+  `complete()` and a private capture return only after every frame accepted
+  before them is written, except the events `drop_unwritten_for_shutdown()`
+  gave up. Frames accepted and not yet written are lost with the process.
+  """
 
   def __init__(
     self,
@@ -1085,16 +1191,155 @@ class AutonomousEventChannelChild(_OwnedEventChannelEndpoint):
     self._event_count = 0
     self._event_bytes = 0
     self._event_digest = _new_event_digest()
+    self._overflow: EventChannelOverflowFinding | None = None
+    self._write_condition = threading.Condition()
+    self._unwritten: deque[_UnwrittenFrame] = deque()
+    self._shutdown_finding: EventChannelShutdownFinding | None = None
+    self._writer: threading.Thread | None = None
+    self._writer_retired = False
+    self._writing = False
+    self._write_error: BaseException | None = None
 
-  def _send_event(
+  def _detach_socket(self) -> socket.socket | None:
+    sock = super()._detach_socket()
+    with self._write_condition:
+      self._writer_retired = True
+      self._unwritten.clear()
+      self._write_condition.notify_all()
+      if sock is not None and self._writing:
+        # A write is in flight on this socket: end it before the caller closes
+        # the descriptor, so the writer never touches a reused number.
+        try:
+          sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+          pass
+        while self._writing:
+          self._write_condition.wait()
+    return sock
+
+  def _queue_frame(
+    self,
+    frame: _WireFrame,
+    timeout_seconds: float,
+    *,
+    slot: _EventSlot | None,
+  ) -> None:
+    with self._write_condition:
+      if self._writer_retired:
+        # Closed, interrupted or failed: the operation that queued this frame,
+        # or the next one, raises it.
+        return
+      self._unwritten.append(_UnwrittenFrame(frame, timeout_seconds, slot))
+      if self._writer is None:
+        # Started with the first event, never by `start()`: the child checks
+        # that it is a single native task before it contains itself, and that
+        # check runs after HELLO.
+        self._writer = threading.Thread(
+          target=self._write_frames,
+          name="autonomous-event-channel-writer",
+          daemon=True,
+        )
+        self._writer.start()
+      self._write_condition.notify_all()
+
+  def _write_frames(self) -> None:
+    while True:
+      with self._write_condition:
+        while not self._unwritten:
+          if self._writer_retired:
+            return
+          self._write_condition.wait()
+        unwritten = self._unwritten[0]
+        self._writing = True
+      try:
+        # The deadline starts when the frame reaches the socket: it bounds a
+        # parent that has stopped reading, not the frames queued ahead.
+        _send_wire_frame(
+          self._require_socket(),
+          unwritten.frame,
+          deadline=time.monotonic() + unwritten.timeout_seconds,
+        )
+      except BaseException as exc:
+        with self._write_condition:
+          self._writing = False
+          self._write_error = exc
+          self._writer_retired = True
+          self._unwritten.clear()
+          self._write_condition.notify_all()
+        return
+      with self._write_condition:
+        self._writing = False
+        if unwritten.slot is not None:
+          self._event_digest.update(unwritten.frame.frame_bytes)
+        if self._unwritten:
+          self._unwritten.popleft()
+        self._write_condition.notify_all()
+
+  def _raise_write_failure(self) -> None:
+    with self._write_condition:
+      error = self._write_error
+    if error is not None:
+      raise error
+
+  def _flush_unwritten(self) -> None:
+    """Return once every accepted frame is written, or raise its write failure."""
+    with self._write_condition:
+      while self._unwritten and self._write_error is None:
+        self._write_condition.wait()
+      error = self._write_error
+    if error is not None:
+      raise error
+
+  def _fail(self, error: BaseException) -> None:
+    """Abort after a failed operation.
+
+    A frame this endpoint refused does not take back the frames it accepted
+    before: they are written first, as they were when each write was made in
+    its own call.
+    """
+    if (
+      isinstance(error, AutonomousEventChannelError)
+      and error is not self._write_error
+    ):
+      try:
+        self._flush_unwritten()
+      except BaseException:
+        pass
+    self._abort()
+    self._state = "failed"
+
+  def _bound_refusal(
+    self,
+    slot: _EventSlot,
+    *,
+    bound: Literal["event_count", "event_bytes"],
+    limit: int,
+  ) -> AutonomousEventChannelBoundsError:
+    if slot == "nonterminal":
+      return AutonomousEventChannelOverflowError(EventChannelOverflowFinding(
+        bound=bound,
+        limit=limit,
+        event_count=self._event_count,
+        event_bytes=self._event_bytes,
+      ))
+    if bound == "event_count":
+      return AutonomousEventChannelBoundsError(
+        f"autonomous event channel event count exceeds {limit:,}"
+      )
+    return AutonomousEventChannelBoundsError(
+      f"autonomous event channel aggregate EVENT frames exceed {limit:,} bytes"
+    )
+
+  def _measure_event(
     self,
     event: dict[str, Any],
     *,
-    terminal_required: bool,
-    deadline: float,
-  ) -> None:
+    slot: _EventSlot,
+  ) -> tuple[_WireFrame, int]:
+    """Snapshot, type, count, frame and aggregate, without sending or counting."""
     snapshot = _snapshot_event(event)
     is_terminal = snapshot.event_type in _TERMINAL_EVENT_TYPES
+    terminal_required = slot == "terminal"
     if terminal_required != is_terminal:
       if terminal_required:
         raise AutonomousEventChannelProtocolError(
@@ -1103,29 +1348,62 @@ class AutonomousEventChannelChild(_OwnedEventChannelEndpoint):
       raise AutonomousEventChannelProtocolError(
         "autonomous event channel terminal events must be sent through complete()"
       )
-    if self._event_count >= AUTONOMOUS_EVENT_CHANNEL_MAX_EVENTS:
-      raise AutonomousEventChannelBoundsError(
-        "autonomous event channel event count exceeds 100,000"
-      )
+    if slot == "nonterminal" and self._overflow is not None:
+      raise AutonomousEventChannelOverflowError(self._overflow)
+    reserved_frames = _RESERVED_FRAMES[slot]
+    max_events = AUTONOMOUS_EVENT_CHANNEL_MAX_EVENTS - reserved_frames
+    max_event_bytes = (
+      AUTONOMOUS_EVENT_CHANNEL_MAX_EVENT_BYTES
+      - reserved_frames * AUTONOMOUS_EVENT_CHANNEL_MAX_FRAME_BYTES
+    )
+    if self._event_count >= max_events:
+      raise self._bound_refusal(slot, bound="event_count", limit=max_events)
     frame = _encode_event_wire_frame(
       snapshot,
       channel_id=self._channel_id,
       seq=self._next_seq,
     )
     next_event_bytes = self._event_bytes + len(frame.frame_bytes)
-    if next_event_bytes > AUTONOMOUS_EVENT_CHANNEL_MAX_EVENT_BYTES:
-      raise AutonomousEventChannelBoundsError(
-        "autonomous event channel aggregate EVENT frames exceed 64 MiB"
+    if next_event_bytes > max_event_bytes:
+      raise self._bound_refusal(
+        slot,
+        bound="event_bytes",
+        limit=max_event_bytes,
       )
-    _send_wire_frame(
-      self._require_socket(),
-      frame,
-      deadline=deadline,
-    )
-    self._event_digest.update(frame.frame_bytes)
+    return frame, next_event_bytes
+
+  def terminal_fits(self, event: dict[str, Any]) -> bool:
+    """Whether this terminal can go on this stream.
+
+    The event owner already serializes callers under its lock; this reads
+    counters only and does not take the exclusive operation or touch the socket.
+    A bounds refusal is False. Any other protocol error is reported as fitting,
+    so a shape failure still surfaces where the event is sent.
+    """
+    try:
+      self._measure_event(event, slot="terminal")
+    except AutonomousEventChannelBoundsError:
+      return False
+    except AutonomousEventChannelProtocolError:
+      return True
+    return True
+
+  def _admit_event(
+    self,
+    event: dict[str, Any],
+    *,
+    slot: _EventSlot,
+  ) -> _WireFrame:
+    """Give one event its place in the stream; the caller owns its write.
+
+    The digest binds the frame when it is written, so a frame dropped before
+    its write leaves nothing in it.
+    """
+    frame, next_event_bytes = self._measure_event(event, slot=slot)
     self._event_bytes = next_event_bytes
     self._event_count += 1
     self._next_seq += 1
+    return frame
 
   def start(self, *, timeout_seconds: float | None = None) -> None:
     with self._exclusive_operation():
@@ -1157,22 +1435,50 @@ class AutonomousEventChannelChild(_OwnedEventChannelEndpoint):
     *,
     timeout_seconds: float | None = None,
   ) -> None:
+    """Accept one nonterminal event for the stream, in order.
+
+    Returns without waiting for the parent to read. A full live stream refuses
+    the event with `AutonomousEventChannelOverflowError` before accepting any
+    of it, and the endpoint stays open: the first refusal sends the typed
+    overflow finding, and every later nonterminal event is refused, so the
+    stream ends with the finding and then the terminal `complete()` sends.
+    `timeout_seconds` bounds how long the parent may leave this frame unread
+    once its write begins; an earlier frame's write failure is raised here.
+    """
     with self._exclusive_operation():
       try:
         if self._state != "started":
           raise AutonomousEventChannelStateError(
             "autonomous event channel is not accepting events"
           )
-        deadline = time.monotonic() + self._timeout(timeout_seconds)
-        self._send_event(
-          event,
-          terminal_required=False,
-          deadline=deadline,
-        )
-      except BaseException:
-        self._abort()
-        self._state = "failed"
+        self._raise_write_failure()
+        timeout = self._timeout(timeout_seconds)
+        try:
+          self._queue_frame(
+            self._admit_event(event, slot="nonterminal"),
+            timeout,
+            slot="nonterminal",
+          )
+          return
+        except AutonomousEventChannelOverflowError as exc:
+          overflow = exc
+        if self._overflow is None:
+          self._queue_frame(
+            self._admit_event(
+              {
+                "type": EVENT_CHANNEL_OVERFLOW_FINDING_TYPE,
+                "finding": overflow.finding.model_dump(),
+              },
+              slot="overflow_finding",
+            ),
+            timeout,
+            slot="overflow_finding",
+          )
+          self._overflow = overflow.finding
+      except BaseException as exc:
+        self._fail(exc)
         raise
+    raise overflow
 
   def send_private_executable_capture(
     self,
@@ -1180,7 +1486,10 @@ class AutonomousEventChannelChild(_OwnedEventChannelEndpoint):
     *,
     timeout_seconds: float | None = None,
   ) -> None:
-    """Send original operands on the inherited lifeline, outside EVENT custody."""
+    """Send original operands on the inherited lifeline, outside EVENT custody.
+
+    Written after every frame accepted before it; returns once it is written.
+    """
 
     with self._exclusive_operation():
       try:
@@ -1192,6 +1501,8 @@ class AutonomousEventChannelChild(_OwnedEventChannelEndpoint):
           raise AutonomousEventChannelProtocolError(
             "autonomous private executable capture must be a JSON object"
           )
+        self._raise_write_failure()
+        timeout = self._timeout(timeout_seconds)
         try:
           frame = _encode_wire_frame({
             "kind": "PRIVATE_EXECUTABLE_CAPTURE",
@@ -1201,23 +1512,104 @@ class AutonomousEventChannelChild(_OwnedEventChannelEndpoint):
           })
         except AutonomousEventChannelFrameCapError as exc:
           try:
-            self._send_event(
-              {"type": "frame_cap_finding", "finding": exc.finding.model_dump()},
-              terminal_required=False,
-              deadline=time.monotonic() + self._timeout(timeout_seconds),
+            self._queue_frame(
+              self._admit_event(
+                {"type": "frame_cap_finding", "finding": exc.finding.model_dump()},
+                slot="nonterminal",
+              ),
+              timeout,
+              slot="nonterminal",
             )
           except Exception as finding_exc:
             # Diagnostic transport cannot replace the original capture failure.
             raise exc from finding_exc
           raise
-        _send_wire_frame(
-          self._require_socket(),
-          frame,
-          deadline=time.monotonic() + self._timeout(timeout_seconds),
+        self._queue_frame(frame, timeout, slot=None)
+        self._flush_unwritten()
+      except BaseException as exc:
+        self._fail(exc)
+        raise
+
+  def drop_unwritten_for_shutdown(
+    self,
+    *,
+    timeout_seconds: float | None = None,
+  ) -> EventChannelShutdownFinding | None:
+    """Give up the events accepted and not yet begun on the socket.
+
+    For a child whose terminal answers a shutdown request: the run owner gives
+    it one bounded window for that terminal, and the terminal follows every
+    frame on the stream, so a backlog the parent has not read would hold it
+    past the window. The frame being written stays. In place of the dropped
+    events the stream carries the overflow finding if it was waiting, then the
+    typed shutdown finding that counts them. Returns that finding, or None
+    when no event was waiting. Refused after it has once dropped events.
+    """
+    with self._exclusive_operation():
+      try:
+        if self._state != "started":
+          raise AutonomousEventChannelStateError(
+            "autonomous event channel is not accepting events"
+          )
+        if self._shutdown_finding is not None:
+          raise AutonomousEventChannelStateError(
+            "autonomous event channel already dropped its unwritten events"
+          )
+        self._raise_write_failure()
+        timeout = self._timeout(timeout_seconds)
+        with self._write_condition:
+          pending = list(self._unwritten)[1 if self._writing else 0:]
+          overflow_waiting = (
+            bool(pending) and pending[-1].slot == "overflow_finding"
+          )
+          dropped = pending[:-1] if overflow_waiting else pending
+          if not dropped:
+            return None
+          if any(item.slot != "nonterminal" for item in dropped):
+            raise AutonomousEventChannelStateError(
+              "autonomous event channel has a frame waiting that is not an event"
+            )
+          for _ in pending:
+            self._unwritten.pop()
+        # The waiting frames were the last accepted: their places are free.
+        self._next_seq -= len(pending)
+        self._event_count -= len(pending)
+        self._event_bytes -= sum(len(item.frame.frame_bytes) for item in pending)
+        if overflow_waiting:
+          if self._overflow is None:
+            raise AutonomousEventChannelStateError(
+              "autonomous event channel overflow finding has no overflow"
+            )
+          self._queue_frame(
+            self._admit_event(
+              {
+                "type": EVENT_CHANNEL_OVERFLOW_FINDING_TYPE,
+                "finding": self._overflow.model_dump(),
+              },
+              slot="overflow_finding",
+            ),
+            timeout,
+            slot="overflow_finding",
+          )
+        finding = EventChannelShutdownFinding(
+          dropped_event_count=len(dropped),
+          dropped_event_bytes=sum(len(item.frame.frame_bytes) for item in dropped),
         )
-      except BaseException:
-        self._abort()
-        self._state = "failed"
+        self._queue_frame(
+          self._admit_event(
+            {
+              "type": EVENT_CHANNEL_SHUTDOWN_FINDING_TYPE,
+              "finding": finding.model_dump(),
+            },
+            slot="shutdown_finding",
+          ),
+          timeout,
+          slot="shutdown_finding",
+        )
+        self._shutdown_finding = finding
+        return finding
+      except BaseException as exc:
+        self._fail(exc)
         raise
 
   def complete(
@@ -1226,7 +1618,10 @@ class AutonomousEventChannelChild(_OwnedEventChannelEndpoint):
     *,
     timeout_seconds: float | None = None,
   ) -> AutonomousEventAcknowledgement:
-    """Send the sole final terminal event and return only after a matching ACK."""
+    """Send the sole final terminal event and return only after a matching ACK.
+
+    The terminal follows every frame accepted before it.
+    """
 
     with self._exclusive_operation():
       try:
@@ -1234,12 +1629,15 @@ class AutonomousEventChannelChild(_OwnedEventChannelEndpoint):
           raise AutonomousEventChannelStateError(
             "autonomous event channel is not eligible for completion"
           )
+        self._flush_unwritten()
         deadline = time.monotonic() + self._timeout(timeout_seconds)
-        self._send_event(
-          terminal_event,
-          terminal_required=True,
+        terminal_frame = self._admit_event(terminal_event, slot="terminal")
+        _send_wire_frame(
+          self._require_socket(),
+          terminal_frame,
           deadline=deadline,
         )
+        self._event_digest.update(terminal_frame.frame_bytes)
         event_digest = self._event_digest.hexdigest()
         end_frame = _encode_wire_frame({
           "kind": "END",
@@ -1415,6 +1813,20 @@ class AutonomousEventChannelParent(_OwnedEventChannelEndpoint):
       except ValidationError as exc:
         raise AutonomousEventChannelProtocolError(
           "autonomous event channel frame-cap Finding event is invalid"
+        ) from exc
+    elif event_snapshot.event_type == EVENT_CHANNEL_OVERFLOW_FINDING_TYPE:
+      try:
+        EventChannelOverflowFindingEvent.model_validate(value["event"])
+      except ValidationError as exc:
+        raise AutonomousEventChannelProtocolError(
+          "autonomous event channel overflow Finding event is invalid"
+        ) from exc
+    elif event_snapshot.event_type == EVENT_CHANNEL_SHUTDOWN_FINDING_TYPE:
+      try:
+        EventChannelShutdownFindingEvent.model_validate(value["event"])
+      except ValidationError as exc:
+        raise AutonomousEventChannelProtocolError(
+          "autonomous event channel shutdown Finding event is invalid"
         ) from exc
     if len(self._receive_records) >= AUTONOMOUS_EVENT_CHANNEL_MAX_EVENTS:
       raise AutonomousEventChannelBoundsError(
@@ -1868,6 +2280,8 @@ __all__ = [
   "AUTONOMOUS_EVENT_CHANNEL_MAX_IO_TIMEOUT_SECONDS",
   "AUTONOMOUS_EVENT_CHANNEL_MAX_LINE_BYTES",
   "AUTONOMOUS_EVENT_CHANNEL_VERSION",
+  "EVENT_CHANNEL_OVERFLOW_FINDING_TYPE",
+  "EVENT_CHANNEL_SHUTDOWN_FINDING_TYPE",
   "HELLO_HANDSHAKE_TIMEOUT_SECONDS",
   "AutonomousEventAcknowledgement",
   "AutonomousEventChannelAcknowledgementError",
@@ -1875,6 +2289,7 @@ __all__ = [
   "AutonomousEventChannelChild",
   "AutonomousEventChannelError",
   "AutonomousEventChannelFrameCapError",
+  "AutonomousEventChannelOverflowError",
   "AutonomousEventChannelPair",
   "AutonomousEventChannelParent",
   "AutonomousEventChannelProtocolError",
@@ -1884,6 +2299,10 @@ __all__ = [
   "AutonomousEventRecord",
   "AutonomousEventSnapshot",
   "AutonomousPrivateExecutableCapture",
+  "EventChannelOverflowFinding",
+  "EventChannelOverflowFindingEvent",
+  "EventChannelShutdownFinding",
+  "EventChannelShutdownFindingEvent",
   "ReceivedAutonomousEventStream",
   "adopt_inherited_autonomous_event_channel",
   "autonomous_event_fits_frame",

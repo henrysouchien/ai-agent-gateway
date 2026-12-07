@@ -1,5 +1,6 @@
 from __future__ import annotations
 from agent_gateway.registry_scope import RegistryScope
+from gateway_test_support.approval_policy_test_support import tenant_approval_store
 from gateway_test_support.run_context_test_support import run_context_for_test
 
 import asyncio
@@ -474,6 +475,8 @@ def _session() -> GatewaySession:
     created_at=1,
     expires_at=4_000_000_000,
     user_id="alice",
+    owner_user_id="alice",
+    approval_store=tenant_approval_store(),
     channel="web",
     tenant_id=_SERVICE_HANDLE.tenant_id,
     allow_service_for_interactive=True,
@@ -625,9 +628,7 @@ def test_unpinned_dispatch_has_none_capability_and_turn_keys_are_per_dispatch(tm
         build_chat_runtime=build_chat_runtime,
         transcript_dir=tmp_path,
       )
-      # Completed turns remain attachable for a grace window; simulate the
-      # normal later cleanup before starting the next turn in this unit test.
-      session.active_turn = None
+      assert session.active_turn is None
 
     assert [run.capability for run in captured_runs] == [None, None]
     assert captured_runs[0].session_id == captured_runs[1].session_id == session.session_id

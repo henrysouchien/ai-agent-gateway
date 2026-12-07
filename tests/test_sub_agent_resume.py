@@ -1,4 +1,7 @@
 from types import SimpleNamespace
+from functools import partial
+from agent.autonomous.launch_admission import answer_tool_question
+from api.product_tool_registration import product_tool_registration_composition
 
 from agent_gateway.registry_scope import RegistryScope
 from gateway_test_support.run_context_test_support import run_context_for_test
@@ -154,6 +157,7 @@ from gateway_test_support.capability_execution_test_support import (
   stub_capability_execution_resolver,
 )
 from gateway_test_support.host_policy import owner_session_host_policy
+from gateway_test_support.mcp_meta_transport import AnsweredMcpReporting
 from hank_model_transport.multi_user.billing import _UsageAggregator
 
 _UNRESOLVED_BLOCK_RE = re.compile(r"\{\{[A-Z][A-Z0-9_]*\}\}")
@@ -642,7 +646,7 @@ def test_prior_rejected_evidence_survives_lineage_warning_rebuild() -> None:
   )
 
 
-class _NullMcpClient(McpClientManager):
+class _NullMcpClient(AnsweredMcpReporting, McpClientManager):
   def __init__(self) -> None:
     super().__init__()
 
@@ -801,7 +805,7 @@ class _ResumeTestProvider(ModelProvider):
 
 
 def _dispatcher(*, capability_bind = TEST_CAPABILITY_BIND) -> ToolDispatcher:
-  return ToolDispatcher(capability_bind=capability_bind, mcp_client=_NullMcpClient(), local_tool_handlers={}, event_log=EventLog(), session_id="sess", run_context=run_context_for_test(registry_scope=RegistryScope('run', 'test-run', '/tmp/test-store')))
+  return ToolDispatcher(capability_bind=capability_bind, mcp_client=_NullMcpClient(), local_tool_handlers={}, event_log=EventLog(), session_id="sess", run_context=run_context_for_test(profile_name="analyst", registry_scope=RegistryScope('run', 'test-run', '/tmp/test-store')))
 
 
 def _runner(
@@ -978,6 +982,7 @@ async def _append_interrupted_skill_task(
   workflow_node: bool = False,
   parked_state: TaskState = TaskState.INTERRUPTED,
   first_message_logged: bool = True,
+  registration_metadata: Mapping[str, Any] | None = None,
 ) -> None:
   if tuple(route.tool_id for route in allowed_tool_routes) != tuple(
     sorted(set(allowed_tools))
@@ -1159,6 +1164,7 @@ async def _append_interrupted_skill_task(
       "task_type": "background",
       "cost_observation_threshold_usd": 5.0,
       ADMITTED_TASK_METADATA_KEY: admitted_task.model_dump(mode="json"),
+      **(registration_metadata or {}),
     },
   }
   if original_task_id is not None:
@@ -1382,6 +1388,7 @@ semantic_metadata:
     initial_runner.spawn_sub_agent = _initial_spawn_sub_agent  # type: ignore[method-assign]
     initial_handler = make_run_agent_handler(
       [initial_runner],
+      tool_answerer=partial(answer_tool_question, catalog=product_tool_registration_composition().catalog, claim_signing_authority=None, storage_root=None, commercial_work_start=None),
       parent_session=parent_session,
       skill_loader=loader,
       mcp_client=_NullMcpClient(),
@@ -1396,7 +1403,7 @@ semantic_metadata:
       interceptors=interceptors,
       session_id="parent",
       role="owner",
-      run_context=run_context_for_test(registry_scope=RegistryScope('run', 'test-run', '/tmp/test-store')),
+      run_context=run_context_for_test(profile_name="analyst", registry_scope=RegistryScope('run', 'test-run', '/tmp/test-store')),
     )
     initial_result, initial_error = await parent_dispatcher.dispatch(
       "parent-run-agent",
@@ -1651,6 +1658,7 @@ semantic_metadata:
     runner.spawn_sub_agent = _recording_spawn_sub_agent
     handler = make_run_agent_handler(
       [runner],
+      tool_answerer=partial(answer_tool_question, catalog=product_tool_registration_composition().catalog, claim_signing_authority=None, storage_root=None, commercial_work_start=None),
       parent_session=GatewaySession(
         session_id="parent",
         api_key_hash="hash",
@@ -1671,7 +1679,7 @@ semantic_metadata:
       local_tool_handlers={"run_agent": handler},
       session_id="parent",
       role="owner",
-      run_context=run_context_for_test(registry_scope=RegistryScope('run', 'test-run', '/tmp/test-store')),
+      run_context=run_context_for_test(profile_name="analyst", registry_scope=RegistryScope('run', 'test-run', '/tmp/test-store')),
     )
     parent_admission = ActiveSkillAdmission(
       skill_name="parent-skill-a",
@@ -3581,7 +3589,7 @@ def test_task_registry_cold_replay_does_not_settle_invalid_skill_marker(
     })
 
   registry = TaskRegistry()
-  registry.load_from_events(events)
+  registry.load_from_events(events, complete=False)
 
   entry = registry.get(task_id)
   assert entry is not None
@@ -3639,7 +3647,7 @@ def test_task_registry_cold_replay_ignores_unrelated_skill_marker() -> None:
       "portfolio_id": None,
       "_durable_seq": 31,
     },
-  ])
+  ], complete=False)
 
   entry = registry.get(task_id)
   assert entry is not None
@@ -6168,7 +6176,7 @@ def test_production_restore_sites_materialize_persisted_selection_lane(
     "KIMI_CODE_AUTH_STORE_PATH", "KIMI_AUTH_STORE_PATH", "KIMI_CODE_API_KEY_STORE_PATH",
   ):
     monkeypatch.delenv(name, raising=False)
-  store = tmp_path / "users" / "alice" / "kimi_code"
+  store = tmp_path / "users" / "7" / "kimi_code"
   save_kimi_code_token_record(store / "oauth.json", {
     "email": "restore-seat@example.com",
     "access_token": "restore-plan-token",
@@ -6192,7 +6200,7 @@ def test_production_restore_sites_materialize_persisted_selection_lane(
           "api_key": "restore-metered-key", "auth_token": "",
           "auth_store_path": str(store / "oauth.json"),
           "api_key_store_path": str(store / "credentials.json"),
-          "auth_user_scope": "alice",
+          "auth_user_scope": "7",
         },
       ),
     )
@@ -8450,7 +8458,7 @@ def test_resume_retries_unstarted_registration_reservation(
     async def start():
       return await sub_agent_module.continue_approved_child(
         runner, parked_task_id=source.task_id,
-        approved_call=ApprovedCallRef(source.task_id, "approved-call", "nonce"),
+        approved_call=ApprovedCallRef("approved-ask", source.task_id, "approved-call", "nonce"),
         on_complete=lambda entry: None, on_park=None,
       )
 
@@ -8518,7 +8526,7 @@ def test_approved_retry_owns_completion_callback_after_unstarted_reservation(
       return await append(event, **kwargs)
 
     runner._append_durable_event = fail_first_append
-    approved_call = ApprovedCallRef(source.task_id, "approved-call", "nonce")
+    approved_call = ApprovedCallRef("approved-ask", source.task_id, "approved-call", "nonce")
     with pytest.raises(OSError, match="registration append unavailable"):
       await sub_agent_module.continue_approved_child(
         runner, parked_task_id=source.task_id, approved_call=approved_call,
@@ -8737,7 +8745,7 @@ def test_continue_approved_child_preserves_grant_and_replays_real_result(
     completed: list[TaskEntry] = []
     entry, error = await sub_agent_module.continue_approved_child(
       runner, parked_task_id=source.task_id,
-      approved_call=ApprovedCallRef(source.task_id, "approved-call", "approved-nonce"),
+      approved_call=ApprovedCallRef("approved-ask", source.task_id, "approved-call", "approved-nonce"),
       on_complete=completed.append, on_park=None,
     )
     assert error is None and entry is not None and entry.asyncio_task is not None
@@ -8802,7 +8810,7 @@ def test_continue_approved_child_projects_hook_extras_like_ordinary_tools(
     runner._on_tool_result = _mixed_extra_blocks
     entry, error = await sub_agent_module.continue_approved_child(
       runner, parked_task_id=source.task_id,
-      approved_call=ApprovedCallRef(source.task_id, "approved-call", "approved-nonce"),
+      approved_call=ApprovedCallRef("approved-ask", source.task_id, "approved-call", "approved-nonce"),
       on_complete=lambda entry: None, on_park=None,
     )
     assert error is None and entry is not None and entry.asyncio_task is not None
@@ -8916,6 +8924,7 @@ def test_continue_approved_child_executes_real_durable_binding(
         vote_id="original-vote", approval_id=request.approval_id,
         decider_id="alice", decider_role="owner", decision="approved",
         decision_reason=None, decided_at=request.requested_at,
+        decider_signed_in=True,
       ),
     )
 
@@ -8948,7 +8957,7 @@ def test_continue_approved_child_executes_real_durable_binding(
         }],
       })
     completed: list[TaskEntry] = []
-    approved_call = ApprovedCallRef(source.task_id, request.tool_call_id, "native-nonce")
+    approved_call = ApprovedCallRef(request.approval_id, source.task_id, request.tool_call_id, "native-nonce")
     if continuation == "ordinary":
       entry, error = await sub_agent_module.continue_approved_child(
         runner, parked_task_id=source.task_id, approved_call=approved_call,
@@ -8991,10 +9000,7 @@ def test_continue_approved_child_executes_real_durable_binding(
       assert entry.admitted_task.tool_grant is successor.tool_grant
     if continuation == "workflow_synthetic":
       return
-    binding, _ = await store._read_executable_binding_for_executor(
-      job_id=source.task_id, tool_call_id=request.tool_call_id,
-      nonce="native-nonce", tenant_storage_id="alice",
-    )
+    binding, _ = await store._read_executable_binding_for_executor(approval_id=request.approval_id, job_id=source.task_id, tool_call_id=request.tool_call_id, nonce="native-nonce", tenant_storage_id="alice",)
     assert await store._read_completed_executable_result_for_executor(binding=binding) == (
       {"original_result": original_input}, None,
     )
@@ -9036,3 +9042,120 @@ def test_continue_approved_child_publishes_real_result_for_durable_replay(
     tmp_path, monkeypatch, owner_session_host_policy, "ordinary",
     job_scoped=False, prior_cancelled=prior_cancelled,
   )
+
+
+@pytest.mark.parametrize("with_sealed_loads", [False, True])
+def test_resume_code_binder_receives_its_own_rebuilt_tool_source(
+  tmp_path: Path, with_sealed_loads: bool, owner_session_host_policy: Any,
+) -> None:
+  from agent.interactive.runtime_tooling import bind_session_code_execution
+  from agent_gateway.code_execution import build_code_execution
+  from agent_gateway.code_execution._bridge_client import HankBridge, HankBridgeError
+  from agent_gateway.sealed_tool_loads import SealedToolSet
+  from excel_mcp.relay import ChannelRegistry
+
+  async def case() -> None:
+    runner = _runner(tmp_path)
+    parent = GatewaySession(
+      session_id="resume-cell-parent", api_key_hash="hash", created_at=1,
+      expires_at=2, user_id="alice", owner_user_id="alice", role="owner",
+      tenant_id="tenant-test",
+    )
+    admitted_parent = root_context(
+      parent, withheld_tools=frozenset(), research_file_id=None,
+      selection_provenance=None,
+    )
+    tools = ("code_execute", "load_tools", "query_model_version") if with_sealed_loads else ("code_execute",)
+    context = AdmittedContextWire(
+      tenant=admitted_parent.tenant,
+      research_binding=AdmittedResearchBinding(),
+      capability_bind=CapabilityBind.from_json(_bind_receipt(protocol_profile="messages.adaptive")),
+      children=(), tool_grant=tools, withheld_tools=(), budget_share=None,
+      env_projection=(), approval_route="parent_delegated", handle_grants=(),
+      placement="in_process",
+      lineage=AdmittedLineage(parent_job_id="resume-cell-parent", depth=1),
+      on_demand_tool_ids=("query_model_version",) if with_sealed_loads else (),
+    )
+    await _append_interrupted_skill_task(
+      runner, task_id="bg_cell_hint", agent_name="cell-hint",
+      user_message="Continue the cell.", required_context=(), ticker=None,
+      allowed_tools=tools,
+      allowed_tool_routes=tuple(AdmittedToolRoute(
+        tool_id=name, origin="local", server_id=None,
+      ) for name in sorted(tools)),
+      admitted_context=context,
+    )
+    bound: list[Any] = []
+    bundles: list[Any] = []
+    checked: list[bool] = []
+    channels = ChannelRegistry()
+    mcp = _NullMcpClient()
+
+    def bind(bundle: Any, dispatcher: ToolDispatcher, tool_source: Any) -> None:
+      bound.append(tool_source)
+      bundles.append(bundle)
+      bind_session_code_execution(
+        bundle, dispatcher, tool_source=tool_source, mcp_client_manager=mcp,
+        channel_registry=channels, tool_definitions=dispatcher.get_tool_definitions,
+      )
+
+    async def resumed(**kwargs: Any):
+      source = bound[-1]
+      if with_sealed_loads:
+        assert isinstance(source, SealedToolSet)
+        assert source.load_arguments("query_model_version") == {"pack": "query_model_version"}
+      else:
+        assert source is None
+      assert source is None or source.load_arguments("get_valuation_policy_context") is None
+      cell = bundles[-1].frame_reader.open_cell("resume-cell", abort_event=None, active=True)
+      loop = asyncio.get_running_loop()
+
+      class Transport:
+        def exchange(self, payload: dict[str, Any]) -> dict[str, Any]:
+          return asyncio.run_coroutine_threadsafe(cell._tool_call(payload), loop).result()
+
+      def exercise() -> None:
+        hank = HankBridge(Transport(), cell.token)
+        with pytest.raises(HankBridgeError) as refusal:
+          hank.call("query_model_version")
+        assert refusal.value.code == ("not_granted" if with_sealed_loads else "unknown_operation")
+        assert refusal.value.next_call == (
+          {"tool_name": "load_tools", "arguments": {"pack": "query_model_version"}}
+          if with_sealed_loads else None
+        )
+        if with_sealed_loads:
+          hank.call(refusal.value.next_call)
+          assert hank.call(
+            "query_model_version", selection={"model_id": "test-model", "version": 1},
+          ) == {"read": True}
+        with pytest.raises(HankBridgeError) as outside:
+          hank.call("get_valuation_policy_context")
+        assert outside.value.code == "unknown_operation"
+        assert outside.value.next_call is None
+
+      try:
+        await asyncio.to_thread(exercise)
+        checked.append(True)
+      finally:
+        cell.close()
+      return await _successful_resume_task_result(kwargs, "continued", workspace_dir=tmp_path), None
+
+    runner.resume_sub_agent = resumed
+    async def read(tool_input: Any, **_kwargs: Any) -> Any:
+      return {"read": True}, None
+
+    handler = make_resume_handler(
+      [runner], parent_session=parent, mcp_client=mcp, operation_resume_bindings=None,
+      local_tool_handlers={name: read for name in tools},
+      code_execution_factory=lambda session, **_kw: build_code_execution(session),
+      code_execution_binder=bind, excluded_tools_resolver=frozenset,
+    )
+    result, error = await handler({"task_id": "bg_cell_hint"})
+    assert error is None and result is not None
+    successor = runner._task_registry.get(result["task_id"])
+    assert successor is not None and successor.asyncio_task is not None
+    await successor.asyncio_task
+    assert len(bound) == 1
+    assert checked == [True], successor.error
+
+  _run(case())

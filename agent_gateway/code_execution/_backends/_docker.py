@@ -7,7 +7,7 @@ import shutil
 import subprocess
 import uuid
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Dict, Literal, Optional
 
 from ...agent_telemetry import AGENT_TELEMETRY_ENV_TO_HEADER
 from .._config import CodeExecutionConfig
@@ -15,6 +15,26 @@ from .._frame_codec import MAX_CELL_BYTES, MAX_FRAME_BYTES
 from .._helpers import _STREAM_READER_LIMIT
 from .._provenance import AGENT_CODE_EXECUTE_WORK_DIR_ENV
 from ._kernel import KernelBackend, KernelState, _KernelProcess, _runner_source
+
+# Container IDs/names whose removal failed during teardown and still require
+# confirmed `docker rm -f` disposal by the cleanup owner.
+_PENDING_CONTAINER_REMOVALS: set[str] = set()
+
+
+def pending_docker_removals() -> frozenset[str]:
+  """Read-only snapshot of Docker containers with unresolved removal obligations."""
+  return frozenset(_PENDING_CONTAINER_REMOVALS)
+
+
+async def drain_pending_docker_removals() -> tuple[str, ...]:
+  """Retry `docker rm -f` for previously unremoved containers; drop only confirmed removals."""
+  removed: list[str] = []
+  for target in list(_PENDING_CONTAINER_REMOVALS):
+    code, _stdout, stderr = await _docker_exec("rm", "-f", target, check=False)
+    if code == 0 or "No such container" in stderr:
+      _PENDING_CONTAINER_REMOVALS.discard(target)
+      removed.append(target)
+  return tuple(removed)
 
 
 def _project_env(env: Dict[str, str]) -> Dict[str, str]:
@@ -73,7 +93,23 @@ class _DockerProcess(_KernelProcess):
     self.readonly_mounts = readonly_mounts
     self.container_id: str | None = None
     self.container_name = f"code-execute-{uuid.uuid4().hex}"
+    self._create_attempted = False
     self._removed = False
+    self._remove_failed = False
+
+  @property
+  def disposal_state(self) -> Literal["not_created", "active", "remove_required", "removed"]:
+    if self._removed:
+      return "removed"
+    if not self._create_attempted:
+      return "not_created"
+    if self._remove_failed:
+      return "remove_required"
+    return "active"
+
+  @property
+  def needs_disposal(self) -> bool:
+    return bool(self._create_attempted and not self._removed)
 
   async def start(self, env: Dict[str, str]) -> asyncio.subprocess.Process:
     try:
@@ -90,22 +126,43 @@ class _DockerProcess(_KernelProcess):
     return [path for path in paths if path.is_dir()]
 
   async def _launch(self, env: Dict[str, str]) -> asyncio.subprocess.Process:
+    if not isinstance(self.image, str) or not self.image.strip():
+      raise ValueError("Docker code execution requires a non-empty image reference")
+    if not isinstance(self.work_dir, str) or not self.work_dir.strip():
+      raise ValueError("Docker code execution requires a non-empty work_dir")
+    raw_work_dir = Path(self.work_dir).expanduser()
+    if raw_work_dir.is_symlink():
+      raise ValueError(f"Docker code execution work_dir must not be a symlink: {self.work_dir}")
+    resolved_work_dir = raw_work_dir.resolve()
+    if not resolved_work_dir.is_dir() or resolved_work_dir == Path(resolved_work_dir.anchor):
+      raise ValueError(f"Docker code execution work_dir must be an existing non-root directory: {self.work_dir}")
     self.spawn_env = dict(env)
-    work_dir = Path(self.work_dir)
-    cache_root = work_dir / ".code_execute_cache"
+    cache_root = resolved_work_dir / ".code_execute_cache"
     (cache_root / "mplconfig").mkdir(parents=True, exist_ok=True)
     (cache_root / "xdg").mkdir(parents=True, exist_ok=True)
+    uid = os.getuid() if hasattr(os, "getuid") else 65532
+    gid = os.getgid() if hasattr(os, "getgid") else 65532
+    container_user = f"{uid}:{gid}" if uid != 0 else "65532:65532"
     command = [
       "create", "-i", "--init", "--name", self.container_name,
       "--network", "none", "--memory", "512m", "--cpus", "1.0", "--pids-limit", "128",
-      "-v", f"{work_dir.resolve()}:/workspace:rw", "-w", "/workspace",
+      "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
+      "--user", container_user,
+      "--read-only",
+      "--tmpfs", "/tmp:rw,noexec,nosuid,size=64m,mode=1777",
+      "-v", f"{resolved_work_dir}:/workspace:rw", "-w", "/workspace",
       *(arg for mount in self._readonly_mount_paths() for arg in ("-v", f"{mount}:{mount}:ro")),
       "-e", "PYTHONUNBUFFERED=1",
+      "-e", "HOME=/workspace",
       "-e", "MPLCONFIGDIR=/workspace/.code_execute_cache/mplconfig",
       "-e", "XDG_CACHE_HOME=/workspace/.code_execute_cache/xdg",
       *(arg for key, value in env.items() for arg in ("-e", f"{key}={value}")),
-      self.image, "python3", "-u", "-c", _runner_source(), str(MAX_FRAME_BYTES), str(MAX_CELL_BYTES),
+      self.image.strip(), "python3", "-u", "-c", _runner_source(), str(MAX_FRAME_BYTES), str(MAX_CELL_BYTES),
     ]
+    self._create_attempted = True
+    # Register removal custody keyed by unique container_name before create/await
+    # so cancellation or FileNotFoundError during disposal never loses custody (w-82a8dc).
+    _PENDING_CONTAINER_REMOVALS.add(self.container_name)
     create = asyncio.create_task(_docker_exec(*command))
     try:
       _, created_stdout, _ = await asyncio.shield(create)
@@ -146,13 +203,28 @@ class _DockerProcess(_KernelProcess):
   async def aclose(self) -> None:
     async with self._close_lock:
       try:
-        if not self._removed:
-          code, _stdout, stderr = await _docker_exec(
-            "rm", "-f", self.container_id or self.container_name, check=False,
-          )
+        if self._create_attempted and not self._removed:
+          target = self.container_id or self.container_name
+          if self.container_id:
+            _PENDING_CONTAINER_REMOVALS.discard(self.container_name)
+          _PENDING_CONTAINER_REMOVALS.add(target)
+          try:
+            code, _stdout, stderr = await _docker_exec(
+              "rm", "-f", target, check=False,
+            )
+          except BaseException:
+            self._remove_failed = True
+            _PENDING_CONTAINER_REMOVALS.add(target)
+            raise
           if code != 0 and "No such container" not in stderr:
+            self._remove_failed = True
+            _PENDING_CONTAINER_REMOVALS.add(target)
             raise RuntimeError(stderr.strip() or "Docker container disposal failed")
           self._removed = True
+          self._remove_failed = False
+          _PENDING_CONTAINER_REMOVALS.discard(self.container_name)
+          if self.container_id is not None:
+            _PENDING_CONTAINER_REMOVALS.discard(self.container_id)
       finally:
         if self.process is not None:
           await _close_cli(self.process)
@@ -167,7 +239,7 @@ class DockerBackend(KernelBackend):
     *, state: KernelState | None = None, readonly_mounts: tuple[str, ...] = (),
   ) -> None:
     super().__init__(config=config, state=state)
-    self._image = image or os.getenv("CODE_EXECUTE_DOCKER_IMAGE", "ai-excel-addin-code-exec:latest")
+    self._image = image or os.getenv("CODE_EXECUTION_DOCKER_IMAGE", "ai-excel-addin-code-exec:latest")
     self._readonly_mounts = readonly_mounts
 
   @property

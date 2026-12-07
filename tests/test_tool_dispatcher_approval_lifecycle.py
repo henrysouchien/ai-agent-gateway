@@ -1,8 +1,12 @@
 # ruff: noqa: E402
 
 from __future__ import annotations
+from functools import partial
+from agent.autonomous.launch_admission import answer_tool_question
+from api.product_tool_registration import product_tool_registration_composition
 from agent_gateway.registry_scope import RegistryScope
 from gateway_test_support.run_context_test_support import run_context_for_test
+from gateway_test_support.mcp_meta_transport import AnsweredMcpReporting
 
 import asyncio
 import base64
@@ -15,7 +19,7 @@ from dataclasses import fields as dataclass_fields, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Awaitable, Callable, Literal, Mapping
+from typing import Any, Awaitable, Callable, Coroutine, Literal, Mapping
 
 import pytest
 
@@ -28,13 +32,16 @@ from agent_gateway import AgentRunner, EventLog, ToolDispatcher
 from hank_model_transport import policy_imports
 from agent_gateway import tool_dispatcher as dispatcher_module
 from agent_gateway import tool_dispatcher_approval_lifecycle as lifecycle_helpers
+from agent_gateway.call_row_lane import CallRowReporter
+from agent_gateway.mcp_activation import LoadRecord
 from agent_gateway.admission import (
   default_root_provenance,
   AdmittedContext, ContinuationOwners, ContinueRequest, admit, admit_root_turn,
   capture_job_context, capture_root_turn, context_for_child, current_parent_context,
   current_root_turn, record_root_turn_admission, root_context,
 )
-from agent_gateway.approval_store import SQLiteApprovalStore
+from agent_gateway.approval_policy import ApprovalVote
+from agent_gateway.approval_store import ApprovalExecutableBindingError, SQLiteApprovalStore
 from agent_gateway.approvals import _approval_request_to_dict
 from agent_gateway.agent_session_log import AgentSessionLog
 from hank_model_transport.capability_execution import CapabilityExecutionResolver
@@ -44,7 +51,7 @@ from agent_gateway.skills import SkillLoader
 from agent_gateway.sub_agent import make_run_agent_handler
 from gateway_test_support.capability_execution_test_support import stub_capability_execution_resolver
 from gateway_test_support.host_policy import owner_session_host_policy
-from gateway_test_support.approval_policy_test_support import FixedOutcomeApprovalPolicy
+from gateway_test_support.approval_policy_test_support import FixedOutcomeApprovalPolicy, launching_under
 from agent_gateway.approval_policy import (
   ApprovalDecision as PolicyApprovalDecision,
   ApprovalRequest as PolicyApprovalRequest,
@@ -89,7 +96,7 @@ from agent_gateway.tool_policy_registry import PlanDecision, PreparedToolCall
 from agent_workflow_contracts.tool_registration import RegisteredToolIdentity
 
 
-class _NullMcp(McpClientManager):
+class _NullMcp(AnsweredMcpReporting, McpClientManager):
   def __init__(self) -> None:
     super().__init__(config_path=None)
 
@@ -246,9 +253,9 @@ def test_resolve_run_context_uses_canonical_session_owner_for_approval_identity(
 
 
 
-async def _wait_for_queue(session: GatewaySession, tool_call_id: str) -> asyncio.Queue:
+async def _wait_for_queue(session: GatewaySession) -> asyncio.Queue:
   for _ in range(100):
-    queue = session.approval_queues.get(tool_call_id)
+    queue = next(iter(session.approval_queues.values()), None)
     if queue is not None:
       return queue
     await asyncio.sleep(0)
@@ -274,11 +281,12 @@ def test_durable_interactive_approval_event_carries_stable_id_and_cleans_up() ->
       )
     )
 
-    queue = await _wait_for_queue(session, request.tool_call_id)
-    assert session.pending_tools[request.tool_call_id] == {
+    queue = await _wait_for_queue(session)
+    assert session.pending_tools[request.approval_id] == {
       "approval_id": "approval-1",
+      "tool_call_id": request.tool_call_id,
       "nonce": "nonce-1",
-      "requested_at": session.pending_tools[request.tool_call_id]["requested_at"],
+      "requested_at": session.pending_tools[request.approval_id]["requested_at"],
       "status": "approval_pending",
       "tool_name": "place_order",
       "resolved_qualifier": "qual-1",
@@ -317,6 +325,7 @@ def test_pending_tool_exposes_only_trusted_planned_change_projection() -> None:
       tool_args_redacted={
         "judgment": {"ticker": "MSFT", "large": "x" * 10_000},
         "planned_change": planned_change,
+        "planned_change_trusted": True,
       },
       blast_radius_summary="state_write:fms_persist_business_model",
     )
@@ -333,13 +342,46 @@ def test_pending_tool_exposes_only_trusted_planned_change_projection() -> None:
       )
     )
 
-    queue = await _wait_for_queue(session, request.tool_call_id)
-    pending = session.pending_tools[request.tool_call_id]
+    queue = await _wait_for_queue(session)
+    pending = session.pending_tools[request.approval_id]
     assert pending["planned_change"] == planned_change
     assert "tool_input" not in pending
     assert "judgment" not in pending
     planned_change["target"]["ticker"] = "DRIFT"
     assert pending["planned_change"]["target"]["ticker"] == "MSFT"
+
+    await queue.put({"approved": False, "allow_tool_type": False})
+    assert await task == {"approved": False, "allow_tool_type": False}
+
+  asyncio.run(scenario())
+
+
+def test_pending_tool_omits_an_unflagged_planned_change() -> None:
+  async def scenario() -> None:
+    session = _gateway_session(pending_tools={}, approval_queues={}, agent_session_log=None)
+    event_log = EventLog()
+    request = replace(
+      _request(),
+      tool_name="fms_persist_business_model",
+      tool_args_redacted={
+        "planned_change": {"change_set_id": "forged", "change_hash": "a" * 64},
+      },
+    )
+    task = asyncio.create_task(
+      lifecycle_helpers.await_user_approval_via_pending_tools(
+        session=session,
+        append_event_fn=event_log.append,
+        request=request,
+        decision=_decision(),
+        nonce="nonce-1",
+        resolved_qualifier="qual-1",
+        allow_persistent=False,
+        log=logging.getLogger("test"),
+      )
+    )
+
+    queue = await _wait_for_queue(session)
+    assert "planned_change" not in session.pending_tools[request.approval_id]
 
     await queue.put({"approved": False, "allow_tool_type": False})
     assert await task == {"approved": False, "allow_tool_type": False}
@@ -361,7 +403,7 @@ def test_projected_pending_tool_binds_stage_identity_to_projection_and_event() -
 
     class Admission:
       def publish_pending(self) -> None:
-        session.approval_queues[request.tool_call_id].put_nowait({"approved": False})
+        session.approval_queues[request.approval_id].put_nowait({"approved": False})
 
     result = await lifecycle_helpers.await_user_approval_via_pending_tools(
       session=session,
@@ -430,6 +472,12 @@ class _AdvancingClockLoop(asyncio.SelectorEventLoop):
     return super().time() + self.offset
 
 
+def _run_launching(coro: Coroutine[Any, Any, Any]) -> Any:
+  """Run a decision a launch site makes, under the setting that entry would have bound."""
+  with launching_under("approve_all"):
+    return asyncio.run(coro)
+
+
 def _run_on_advancing_clock(
   scenario: Callable[[_AdvancingClockLoop], Awaitable[None]],
 ) -> None:
@@ -456,14 +504,14 @@ def test_late_vote_reaches_the_live_wait_after_hours_elapse() -> None:
         log=logging.getLogger("test"),
       )
     )
-    queue = await _wait_for_queue(session, request.tool_call_id)
+    queue = await _wait_for_queue(session)
 
     loop.offset += 6 * 60 * 60
     for _ in range(3):
       await asyncio.sleep(0)
 
     assert not task.done()
-    assert session.approval_queues[request.tool_call_id] is queue
+    assert session.approval_queues[request.approval_id] is queue
     queue.put_nowait({"approved": True, "allow_tool_type": False, "approval_id": request.approval_id})
     assert await task == {"approved": True, "allow_tool_type": False, "approval_id": request.approval_id}
     assert session.pending_tools == {}
@@ -488,7 +536,7 @@ def test_cancelled_wait_releases_the_live_entry_and_leaves_no_decision() -> None
         log=logging.getLogger("test"),
       )
     )
-    await _wait_for_queue(session, request.tool_call_id)
+    await _wait_for_queue(session)
 
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -527,7 +575,7 @@ def test_wait_cancelled_during_publication_releases_the_live_entry() -> None:
       )
     )
     await published.wait()
-    assert request.tool_call_id in session.pending_tools
+    assert request.approval_id in session.pending_tools
 
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -586,13 +634,10 @@ def test_delegated_money_wait_is_not_bounded_by_elapsed_time() -> None:
         current_skill_admission_fn=lambda: None,
         redact_for_approval_request_fn=lambda *_args: ({}, "args-hash"),
         resolve_tool_class_fn=lambda _tool_name: "irreversible",
-        effective_trade_approval_decision_fn=(
-          lambda _name, _args, decision: decision
-        ),
         await_user_approval_via_pending_tools_fn=wait,
       )
     )
-    queue = await _wait_for_queue(session, tool_call_id)
+    queue = await _wait_for_queue(session)
     assert projected[0]["expires_at"] is None
 
     loop.offset += 2 * 60 * 60
@@ -609,7 +654,8 @@ def test_delegated_money_wait_is_not_bounded_by_elapsed_time() -> None:
     assert session.pending_tools == {}
     assert session.approval_queues == {}
 
-  _run_on_advancing_clock(scenario)
+  with launching_under("approve_all"):
+    _run_on_advancing_clock(scenario)
 
 
 
@@ -773,7 +819,7 @@ def test_delegated_run_settles_everything_but_the_money_boundary(
     prompts.append("prompted")
     return {"approval_id": request.approval_id, "approved": False}
 
-  result = asyncio.run(
+  result = _run_launching(
     lifecycle_helpers.run_approval_lifecycle(
       route=ParentDelegatedApprovalRoute(
         object.__new__(AutonomousApprovalChannelChild),
@@ -799,9 +845,6 @@ def test_delegated_run_settles_everything_but_the_money_boundary(
       current_skill_admission_fn=lambda: None,
       redact_for_approval_request_fn=lambda *_args: ({}, "args-hash"),
       resolve_tool_class_fn=lambda _tool_name: tool_class,
-      effective_trade_approval_decision_fn=(
-        lambda _name, _args, decision: decision
-      ),
       await_user_approval_via_pending_tools_fn=record_prompt,
     )
   )
@@ -877,11 +920,11 @@ async def _wait_for_native_queue(
   tool_call_id: str,
 ) -> asyncio.Queue:
   async def wait_for_publication() -> asyncio.Queue:
-    while tool_call_id not in session.approval_queues:
+    while not session.approval_queues:
       if task.done():
         raise AssertionError(f"Native call exited before parking: {task.result()}")
       await asyncio.sleep(0.01)
-    return session.approval_queues[tool_call_id]
+    return next(iter(session.approval_queues.values()))
 
   return await asyncio.wait_for(wait_for_publication(), timeout=10)
 
@@ -908,13 +951,15 @@ def test_native_park_captures_exact_call_and_dispatch_operands(
       exact_backend="original-backend",
     )
     recorded_calls: list[PreparedToolCall] = []
-    park_binding = store.park_executable_binding
+    admit_orig = store.admit_ask
 
-    async def observe_binding(**kwargs: Any) -> str:
-      recorded_calls.append(kwargs["prepared_call"])
-      return await park_binding(**kwargs)
+    async def observe_admit(*args: Any, **kwargs: Any) -> Any:
+      binding_kw = kwargs.get("binding")
+      if isinstance(binding_kw, dict) and "prepared_call" in binding_kw:
+        recorded_calls.append(binding_kw["prepared_call"])
+      return await admit_orig(*args, **kwargs)
 
-    monkeypatch.setattr(store, "park_executable_binding", observe_binding)
+    monkeypatch.setattr(store, "admit_ask", observe_admit)
     with pytest.raises(lifecycle_helpers.ApprovalPark) as raised:
       await dispatcher.dispatch_prepared(
         "call-capture",
@@ -938,12 +983,7 @@ def test_native_park_captures_exact_call_and_dispatch_operands(
     )
     assert len(recorded_calls) == 1 and recorded_calls[0] is original
     assert parent.pending_tools == {} and parent.approval_queues == {}
-    binding, request = await store._read_executable_binding_for_executor(
-      job_id=job_id,
-      tool_call_id="call-capture",
-      nonce=park.nonce,
-      tenant_storage_id="alice",
-    )
+    binding, request = await store._read_executable_binding_for_executor(approval_id=park.approval_id, job_id=job_id, tool_call_id="call-capture", nonce=park.nonce, tenant_storage_id="alice",)
     assert request.state == "pending_user"
     assert binding.approval_id == park.approval_id
     assert binding.prepared_input == original.prepared_input
@@ -1060,7 +1100,7 @@ def test_detached_park_sends_private_capture_before_public_approval(
       assert session.approval_queues == {}
     else:
       queue = await _wait_for_native_queue(session, task, "call-detached")
-      pending = session.pending_tools["call-detached"]
+      pending = next(iter(session.pending_tools.values()))
     assert order == (["private", "public"] if with_writer else ["public"])
     if with_writer:
       assert captures == [{
@@ -1086,6 +1126,7 @@ def test_detached_park_sends_private_capture_before_public_approval(
           "allow_uncertain_mcp_replay": False,
         },
         "job_id": "job-detached",
+        "owner_job_id": "job-detached",
         "tenant_storage_id": "alice",
         "credential_generation_ref": generation_ref,
         "session_log_path": str(session_log.path),
@@ -1116,6 +1157,63 @@ def test_detached_park_sends_private_capture_before_public_approval(
       result, error = await task
       assert result is None
       assert error is not None and error["code"] == "user_denied"
+
+  _run_launching(scenario())
+
+
+def test_detached_park_with_an_unrecorded_load_sends_no_capture_and_shows_no_approval(
+  tmp_path: Path,
+  owner_session_host_policy: Any,
+  monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  """The run owner's capture is its first sight of the approval: a barrier that refuses stops it there."""
+
+  async def scenario() -> None:
+    dispatcher, store, session = _native_capture_dispatcher(tmp_path)
+    capture_job_context(
+      session, replace(current_parent_context(session), job_id="job-detached"),
+    )
+    captures: list[dict[str, Any]] = []
+    event_log = EventLog()
+    session.agent_session_log = AgentSessionLog(path=tmp_path / "child-events.jsonl")
+    dispatcher._event_log = event_log
+
+    async def write_private_capture(payload: dict[str, Any]) -> None:
+      captures.append(payload)
+
+    # A reporter whose one load reached no owner: it has no channel to be acknowledged on.
+    reporter = CallRowReporter(has_approval_channel=False, send_frame=lambda frame: None)
+    reporter.report_load(LoadRecord(
+      action="load",
+      group="pack",
+      group_kind="local_pack",
+      tools=frozenset({"native_write"}),
+      whole_server=False,
+      source="load_tools",
+      definitions={},
+    ), party="root")
+    session.autonomous_call_row_reporter = reporter
+    route = ParentDelegatedApprovalRoute(
+      object.__new__(AutonomousApprovalChannelChild),
+      session,
+      private_capture_writer=write_private_capture,
+    )
+    session.approval_route = route
+    dispatcher._approval_route = route
+    monkeypatch.setattr(dispatcher, "_resolve_tool_class", lambda _name: "irreversible")
+
+    # Refused like a failed park write: the dispatch raises and nothing past the barrier runs.
+    with pytest.raises(RuntimeError):
+      await dispatcher.dispatch_prepared(
+        "call-detached",
+        "native_write",
+        PreparedToolCall({"ticker": "MSFT"}),
+      )
+    assert captures == []
+    assert [entry.event["type"] for entry in event_log.entries if entry.event["type"] == "tool_approval_request"] == []
+    assert session.pending_tools == {}
+    with store._connection() as conn:
+      assert conn.execute("SELECT COUNT(*) FROM approval_executable_bindings").fetchone()[0] == 0
 
   asyncio.run(scenario())
 
@@ -1161,7 +1259,7 @@ def test_native_park_without_admitted_job_observes_and_continues(
       PreparedToolCall({"ticker": "MSFT"}),
     ))
     queue = await _wait_for_native_queue(parent, task, "call-no-job")
-    assert parent.pending_tools["call-no-job"]["status"] == "approval_pending"
+    assert next(iter(parent.pending_tools.values()))["status"] == "approval_pending"
     with store._connection() as conn:
       assert conn.execute("SELECT COUNT(*) FROM approval_executable_bindings").fetchone()[0] == 0
     await queue.put({"approved": False, "allow_tool_type": False})
@@ -1290,7 +1388,7 @@ def test_real_in_process_child_capture_uses_child_job_not_parent_session(
       session_id=parent.session_id,
       event_log=EventLog(),
       get_tool_definitions=lambda: [definition],
-      run_context=run_context_for_test(registry_scope=RegistryScope('run', 'test-run', '/tmp/test-store')),
+      run_context=run_context_for_test(profile_name="analyst", registry_scope=RegistryScope('run', 'test-run', '/tmp/test-store')),
     )
     observed: dict[str, Any] = {}
 
@@ -1333,6 +1431,7 @@ def test_real_in_process_child_capture_uses_child_job_not_parent_session(
     )
     spawn = make_run_agent_handler(
       [runner],
+      tool_answerer=partial(answer_tool_question, catalog=product_tool_registration_composition().catalog, claim_signing_authority=None, storage_root=None, commercial_work_start=None),
       parent_session=parent,
       skill_loader=loader,
       mcp_client=mcp,
@@ -1366,6 +1465,7 @@ def test_real_in_process_child_capture_uses_child_job_not_parent_session(
         ("call-real-child",),
       ).fetchone()
     binding, request = await store._read_executable_binding_for_executor(
+      approval_id=approval_id,
       job_id=child_job_id,
       tool_call_id="call-real-child",
       nonce=nonce,
@@ -1416,12 +1516,7 @@ def test_real_in_process_child_capture_uses_child_job_not_parent_session(
       )
     resumed_park = raised.value
     assert (resumed_park.job_id, resumed_park.root_turn_id) == (child_job_id, None)
-    resumed_binding, resumed_request = await store._read_executable_binding_for_executor(
-      job_id=child_job_id,
-      tool_call_id="call-resumed-child",
-      nonce=resumed_park.nonce,
-      tenant_storage_id=child_context.tenant.storage_id,
-    )
+    resumed_binding, resumed_request = await store._read_executable_binding_for_executor(approval_id=resumed_park.approval_id, job_id=child_job_id, tool_call_id="call-resumed-child", nonce=resumed_park.nonce, tenant_storage_id=child_context.tenant.storage_id,)
     assert resumed_binding.credential_generation_ref == frozen_bind.credential_ref
     assert resumed_binding.job_id == child_job_id
     assert resumed_request.state == "pending_user"
@@ -1483,16 +1578,51 @@ def _binding_rows(store: SQLiteApprovalStore) -> list[tuple[str, str, str]]:
     ]
 
 
-@pytest.mark.parametrize("pending_call_id", ["call-resumed", "call-retry"])
-def test_native_repark_of_resumed_approval_binds_the_pending_call(
+async def _redeliver_pending_ask(
+  dispatcher: Any,
+  store: SQLiteApprovalStore,
+  first: Any,
+  *,
+  prepared: PreparedToolCall,
+  call_index: int,
+  event_log: EventLog,
+) -> Any:
+  """Re-dispatch a producer-died ask through the lifecycle's resume entry."""
+  resumed = await store.get(first.approval_id)
+  assert resumed is not None and resumed.state == "pending_user"
+  first_binding, _ = await store._read_executable_binding_for_executor(
+    approval_id=first.approval_id, job_id="job-native", tool_call_id="call-resumed",
+    nonce=first.nonce, tenant_storage_id="alice",
+  )
+  dispatcher._event_log = event_log
+  await dispatcher._run_approval_lifecycle(
+    executable_capture=lifecycle_helpers.ExecutableCapture(
+      prepared_call=prepared,
+      dispatch_context={**first_binding.dispatch_context, "call_index": call_index},
+      job_id="job-native",
+      tenant_storage_id="alice",
+      credential_generation_ref="anthropic-generation-original",
+      root_turn=None,
+    ),
+    tool_call_id="call-resumed",
+    tool_name="native_write",
+    tool_input=prepared.materialize_input(),
+    qualifier="",
+    reason="",
+    allow_persistent=False,
+    prepared_business_model_change={},
+    resume_approval_request=resumed,
+  )
+
+
+def test_native_repark_of_resumed_approval_keeps_the_stored_nonce(
   tmp_path: Path,
   owner_session_host_policy: Any,
-  pending_call_id: str,
 ) -> None:
   """A producer that died while parked leaves a pending, bound approval.
 
-  Re-dispatching the resumed request parks again on that approval: one binding,
-  re-presented to the call now pending, and the Continue executes that call.
+  Re-dispatching the resumed request presents that ask again under its one
+  binding and its stored nonce, and the Continue executes the bound call.
   """
 
   async def scenario() -> None:
@@ -1503,72 +1633,82 @@ def test_native_repark_of_resumed_approval_binds_the_pending_call(
         "call-resumed", "native_write", original, call_index=3,
       )
     first = raised.value
-    resumed = await store.get(first.approval_id)
-    assert resumed is not None and resumed.state == "pending_user"
-    first_binding, _ = await store._read_executable_binding_for_executor(
-      job_id="job-native", tool_call_id="call-resumed", nonce=first.nonce,
-      tenant_storage_id="alice",
-    )
-    resumed_context = {**first_binding.dispatch_context, "call_index": 4}
     event_log = EventLog()
-    dispatcher._event_log = event_log
     with pytest.raises(lifecycle_helpers.ApprovalPark) as raised:
-      await dispatcher._run_approval_lifecycle(
-        executable_capture=lifecycle_helpers.ExecutableCapture(
-          prepared_call=original,
-          dispatch_context=resumed_context,
-          job_id="job-native",
-          tenant_storage_id="alice",
-          credential_generation_ref="anthropic-generation-original",
-          root_turn=None,
-        ),
-        tool_call_id=pending_call_id,
-        tool_name="native_write",
-        tool_input=original.materialize_input(),
-        qualifier="",
-        reason="",
-        allow_persistent=False,
-        prepared_business_model_change={},
-        resume_approval_request=resumed,
+      await _redeliver_pending_ask(
+        dispatcher, store, first, prepared=original, call_index=4, event_log=event_log,
       )
     park = raised.value
-    assert (park.job_id, park.approval_id, park.original_tool_call_id) == (
-      "job-native", first.approval_id, pending_call_id,
+    assert (park.job_id, park.approval_id, park.original_tool_call_id, park.nonce) == (
+      "job-native", first.approval_id, "call-resumed", first.nonce,
     )
-    if pending_call_id == "call-resumed":
-      assert park.nonce == first.nonce
     [asked] = [
       entry.event for entry in event_log.entries
       if entry.event["type"] == "tool_approval_request"
     ]
     assert (asked["approval_id"], asked["tool_call_id"], asked["nonce"]) == (
-      first.approval_id, pending_call_id, park.nonce,
+      first.approval_id, "call-resumed", first.nonce,
     )
-    assert _binding_rows(store) == [(first.approval_id, pending_call_id, park.nonce)]
+    assert _binding_rows(store) == [(first.approval_id, "call-resumed", first.nonce)]
     pending = await store.get(first.approval_id)
-    assert pending is not None
-    assert (pending.state, pending.tool_call_id) == ("pending_user", pending_call_id)
+    assert pending is not None and pending.state == "pending_user"
     binding, _ = await store._read_executable_binding_for_executor(
-      job_id="job-native", tool_call_id=pending_call_id, nonce=park.nonce,
-      tenant_storage_id="alice",
+      approval_id=first.approval_id, job_id="job-native", tool_call_id="call-resumed",
+      nonce=park.nonce, tenant_storage_id="alice",
     )
-    assert binding.dispatch_context == resumed_context
-    await store.transition_state(
-      first.approval_id, "approved", expected_state_version=pending.state_version,
-      decider_id="alice", decider_role="owner",
+    assert binding.dispatch_context["call_index"] == 4
+    await store.record_vote(
+      first.approval_id,
+      ApprovalVote(
+        vote_id=f"vote-{first.approval_id}",
+        approval_id=first.approval_id,
+        decider_id="alice",
+        decider_role="owner",
+        decision="approved",
+        decision_reason=None,
+        decided_at=pending.requested_at,
+        caller_kind="human",
+        decider_signed_in=True,
+      ),
     )
     result, error = await dispatcher.execute_approved_binding(
-      job_id="job-native", tool_call_id=pending_call_id, nonce=park.nonce,
-      abort_event=None, on_executed_prepared_call=None,
+      approval_id=first.approval_id, job_id="job-native", tool_call_id="call-resumed",
+      nonce=park.nonce, abort_event=None, on_executed_prepared_call=None,
     )
     assert error is None and result == {"ok": True}
-    if pending_call_id != "call-resumed":
-      _stale, stale_error = await dispatcher.execute_approved_binding(
-        job_id="job-native", tool_call_id="call-resumed", nonce=first.nonce,
-        abort_event=None, on_executed_prepared_call=None,
+
+  asyncio.run(scenario())
+
+
+def test_native_repark_of_resumed_approval_naming_other_bytes_is_refused(
+  tmp_path: Path,
+  owner_session_host_policy: Any,
+) -> None:
+  async def scenario() -> None:
+    dispatcher, store, _session = _native_capture_dispatcher(tmp_path)
+    original = PreparedToolCall({"ticker": "MSFT"}, exact_backend="original-backend")
+    with pytest.raises(lifecycle_helpers.ApprovalPark) as raised:
+      await dispatcher.dispatch_prepared(
+        "call-resumed", "native_write", original, call_index=3,
       )
-      assert stale_error is not None
-      assert stale_error["code"] == "approval_binding_missing_binding"
+    first = raised.value
+    before = await store._read_executable_binding_for_executor(
+      approval_id=first.approval_id, job_id="job-native", tool_call_id="call-resumed",
+      nonce=first.nonce, tenant_storage_id="alice",
+    )
+    with pytest.raises(ApprovalExecutableBindingError) as refused:
+      await _redeliver_pending_ask(
+        dispatcher, store, first,
+        prepared=PreparedToolCall({"ticker": "TSLA"}, exact_backend="original-backend"),
+        call_index=4, event_log=EventLog(),
+      )
+    assert refused.value.code == "operand_mismatch"
+    assert _binding_rows(store) == [(first.approval_id, "call-resumed", first.nonce)]
+    after = await store._read_executable_binding_for_executor(
+      approval_id=first.approval_id, job_id="job-native", tool_call_id="call-resumed",
+      nonce=first.nonce, tenant_storage_id="alice",
+    )
+    assert after[0].prepared_input == before[0].prepared_input == {"ticker": "MSFT"}
 
   asyncio.run(scenario())
 
@@ -1594,19 +1734,32 @@ def test_native_call_parks_again_after_its_denied_approval(
       await dispatcher.dispatch_prepared("call-twice", "native_write", original)
     second = raised.value
     assert second.approval_id != first.approval_id
-    assert (second.job_id, second.original_tool_call_id, second.nonce) == (
-      "job-native", "call-twice", first.nonce,
-    )
-    assert _binding_rows(store) == [(second.approval_id, "call-twice", second.nonce)]
+    assert (second.job_id, second.original_tool_call_id) == ("job-native", "call-twice")
+    assert second.nonce != first.nonce
+    assert set(_binding_rows(store)) == {
+      (first.approval_id, "call-twice", first.nonce),
+      (second.approval_id, "call-twice", second.nonce),
+    }
     first_request = await store.get(first.approval_id)
     pending = await store.get(second.approval_id)
     assert first_request is not None and first_request.state == "denied"
     assert pending is not None and pending.state == "pending_user"
-    await store.transition_state(
-      second.approval_id, "approved", expected_state_version=pending.state_version,
-      decider_id="alice", decider_role="owner",
+    await store.record_vote(
+      second.approval_id,
+      ApprovalVote(
+        vote_id=f"vote-{second.approval_id}",
+        approval_id=second.approval_id,
+        decider_id="alice",
+        decider_role="owner",
+        decision="approved",
+        decision_reason=None,
+        decided_at=pending.requested_at,
+        caller_kind="human",
+        decider_signed_in=True,
+      ),
     )
     result, error = await dispatcher.execute_approved_binding(
+      approval_id=second.approval_id,
       job_id="job-native", tool_call_id="call-twice", nonce=second.nonce,
       abort_event=None, on_executed_prepared_call=None,
     )
@@ -1783,10 +1936,7 @@ def test_fork_parks_against_its_spawning_turn_after_a_later_turn_begins(
     if child_identity:
       assert park.root_turn_id is None
       assert await store.get(park.approval_id) is None
-      binding, _ = await child_store._read_executable_binding_for_executor(
-        job_id="job-child", tool_call_id="call-fork-park",
-        nonce=park.nonce, tenant_storage_id="alice",
-      )
+      binding, _ = await child_store._read_executable_binding_for_executor(approval_id=park.approval_id, job_id="job-child", tool_call_id="call-fork-park", nonce=park.nonce, tenant_storage_id="alice",)
       assert binding.job_id == "job-child"
       assert root_link is None
     else:
@@ -1884,10 +2034,7 @@ def test_native_parks_before_and_after_rotation_capture_their_original_generatio
     ):
       park = parked[call_id]
       assert park.root_turn_id == root_turn.turn_id
-      binding, request = await store._read_executable_binding_for_executor(
-        job_id="job-native", tool_call_id=call_id, nonce=park.nonce,
-        tenant_storage_id="alice",
-      )
+      binding, request = await store._read_executable_binding_for_executor(approval_id=park.approval_id, job_id="job-native", tool_call_id=call_id, nonce=park.nonce, tenant_storage_id="alice",)
       assert binding.credential_generation_ref == generation
       assert request.state == "pending_user"
       assert await store._locate_root_turn_for_approval(

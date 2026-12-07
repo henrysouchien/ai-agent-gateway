@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime
 import logging
 import time
 import inspect
@@ -73,6 +74,24 @@ async def emit_execution_audit(
     del raw_args
 
 
+def _decided_at_epoch_seconds(value: Any) -> float | None:
+  if value is None or isinstance(value, bool):
+    return None
+  if isinstance(value, datetime):
+    return float(value.timestamp())
+  if isinstance(value, (int, float)):
+    return float(value)
+  if isinstance(value, str) and value.strip():
+    normalized = value.strip()
+    if normalized.endswith("Z"):
+      normalized = normalized[:-1] + "+00:00"
+    try:
+      return float(datetime.fromisoformat(normalized).timestamp())
+    except ValueError:
+      return None
+  return None
+
+
 def emit_approval_decided(
   event_log: Any | None,
   tool_call_id: str,
@@ -83,11 +102,16 @@ def emit_approval_decided(
   allow_tool_type_applied: bool,
   approval_id: str | None = None,
   decision_reason: str | None = None,
+  vote_decided_at: Any | None = None,
   time_fn: Callable[[], float] = time.time,
 ) -> dict[str, Any] | None:
   """Append the decision to ``event_log``; returns the appended event."""
   if event_log is None:
     return None
+  observed_ts = float(time_fn())
+  vote_epoch = _decided_at_epoch_seconds(vote_decided_at)
+  if vote_epoch is not None and observed_ts < vote_epoch:
+    observed_ts = vote_epoch
   event = {
     "type": "tool_approval_decided",
     "tool_call_id": tool_call_id,
@@ -95,7 +119,7 @@ def emit_approval_decided(
     "outcome": outcome,
     "decision_source": decision_source,
     "allow_tool_type_applied": allow_tool_type_applied,
-    "ts": time_fn(),
+    "ts": observed_ts,
   }
   if approval_id is not None:
     event["approval_id"] = approval_id

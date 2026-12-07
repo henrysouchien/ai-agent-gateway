@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Dict, List, Literal, Mapping, Sequence, Set, Tuple
 
@@ -77,8 +76,15 @@ def assistant_turn_message(
   }
 
 
-def user_turn_message(content: Any) -> Dict[str, Any]:
-  return {"role": "user", "content": content}
+UserMessageOrigin = Literal["client", "runner"]
+
+
+def user_turn_message(
+  content: Any,
+  *,
+  origin: UserMessageOrigin = "runner",
+) -> Dict[str, Any]:
+  return {"role": "user", "content": content, "origin": origin}
 
 
 def request_messages_aged(
@@ -112,9 +118,9 @@ def request_messages_with_reminders(
 ) -> List[Dict[str, Any]]:
   """The messages one provider request sends, ending with its reminders.
 
-  Every per-request reminder (context pressure, background tasks, wrap-up, the
-  run record) changes from one request to the next, so they go after the
-  history, in the given order, and never into the
+  Every per-request reminder (context pressure, background tasks, wrap-up)
+  changes from one request to the next, so they go after the history, in the
+  given order, and never into the
   system prompt or the durable ``messages``: the system prompt, tools and
   history stay byte-stable for the provider prefix cache. The non-empty
   reminders are joined into one text block. A trailing user message (the
@@ -139,7 +145,7 @@ def request_messages_with_reminders(
 
 def background_tasks_completed_user_message() -> Dict[str, Any]:
   return user_turn_message(
-    "[System: New background-task notifications are included above. Use those "
+    "[System: New background-task notifications are included below. Use those "
     "outcomes directly. Each notification includes its complete payload or "
     "explicitly marks an omission. Do not call get_background_result for tasks "
     "from this run unless a notification explicitly says its payload was omitted.]"
@@ -162,45 +168,34 @@ class TurnReminderState:
   # The notification objects this request's reminder renders — the
   # delivered set acked at that request's response boundary (A-M7).
   delivered: Tuple[Any, ...] = ()
-  # The child-result trust policy and queued notifications. Unlike ``text`` it
-  # is a standing instruction, so it rides the system prompt (system-authored)
-  # and is not part of ``text``; "" where child results are not possible.
-  notification_reminder: str = ""
-  # The run-record part alone (what this run stored and did). It is NOT part
-  # of ``text``: the record is the last of the request-tail reminders
-  # (``request_messages_with_reminders``), after ``text``, so it is
-  # carried separately. Hashed into the context
-  # manifest as ``record_reminder_hash`` so a run shows what the turn was
-  # told; "" when the record is empty.
-  record_reminder: str = ""
-
-
-def record_reminder_hash(record_reminder: str) -> str | None:
-  """Content hash of the record reminder in the ``system_prompt_hash`` form; None when empty."""
-  if not record_reminder:
-    return None
-  return f"sha256:{hashlib.sha256(record_reminder.encode('utf-8')).hexdigest()}"
+  # The child-result trust policy: a standing instruction, so it rides the
+  # system prompt (system-authored), the same bytes on every request; ""
+  # where child results are not possible.
+  trust_policy: str = ""
+  # The queued notifications this request renders. They change from request
+  # to request, so they ride the request tail with ``text``; "" when none.
+  notifications: str = ""
 
 
 def turn_reminder_state(
   background_reminder: str,
-  notification_reminder: str,
   *,
+  trust_policy: str,
+  notifications: str,
   pending_notification_count: int,
   max_notifications_per_turn: int,
   delivered: Sequence[Any] = (),
-  record_reminder: str = "",
 ) -> TurnReminderState:
   return TurnReminderState(
     text=background_reminder,
     peeked_notification_count=(
       min(pending_notification_count, max_notifications_per_turn)
-      if notification_reminder
+      if notifications
       else 0
     ),
     delivered=tuple(delivered),
-    notification_reminder=notification_reminder,
-    record_reminder=record_reminder,
+    trust_policy=trust_policy,
+    notifications=notifications,
   )
 
 
@@ -812,6 +807,7 @@ class ToolResultContext:
   result_entry: Dict[str, Any] | None
   provider_id: str | None = None
   skill_run_id: str | None = None
+  job_id: str | None = None
   workspace_dir: str | None = None
   registry_scope: DeclaredRegistryScope = field(kw_only=True)
   batch_id: int | str | None = None

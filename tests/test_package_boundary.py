@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import ast
+
 import asyncio
 import builtins
 import importlib.util
@@ -13,6 +15,7 @@ from pathlib import Path
 from typing import Any
 from packaging.requirements import Requirement
 from packaging.utils import canonicalize_name
+import pytest
 
 from agent_gateway.approval_audit import ApprovalAuditEmitter, build_audit_entry
 from agent_gateway.approval_policy import ApprovalRequest, utc_now
@@ -212,6 +215,62 @@ def test_create_gateway_app_does_not_import_monorepo_agent_modules(monkeypatch) 
   assert app.state.gateway_approval_store is not None
 
 
+def test_package_source_does_not_import_monorepo_modules() -> None:
+  package = Path(__file__).resolve().parents[1] / "agent_gateway"
+  offenders: list[str] = []
+  for path in sorted(package.rglob("*.py")):
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    for node in ast.walk(tree):
+      modules: list[str] = []
+      line = 0
+      if isinstance(node, ast.Import):
+        modules.extend(alias.name for alias in node.names)
+        line = node.lineno
+      elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+        modules.append(node.module)
+        line = node.lineno
+      for module in modules:
+        if module == "agent" or module.startswith("agent.") or module == "api" or module.startswith("api."):
+          offenders.append(f"{path.relative_to(package)}:{line} imports {module}")
+  assert offenders == []
+
+
+def test_essential_refs_stay_launch_routes_unless_the_caller_projects() -> None:
+  from agent_gateway.skills import SkillProfile, compile_agent_operation
+
+  profile = SkillProfile(
+    name="read-marked",
+    system_prompt="Read, then write.",
+    agent_callable=True,
+    execution_class="node.implement",
+    metadata={
+      "semantic_metadata": {
+        "tool_refs": [
+          {"kind": "local", "tool_id": "file_read", "essential": True},
+          {
+            "kind": "mcp",
+            "server_id": "records",
+            "tool_id": "write_record",
+            "essential": True,
+          },
+        ],
+      },
+    },
+  )
+  kept = compile_agent_operation(profile)
+  assert kept.essential_routes == ("file_read", "mcp__records__write_record")
+
+  def drop_reads(refs: tuple[dict[str, Any], ...]) -> tuple[str, ...]:
+    return tuple(sorted(
+      f"mcp__{raw['server_id']}__{raw['tool_id']}" if raw["kind"] == "mcp" else raw["tool_id"]
+      for raw in refs
+      if raw.get("essential") and raw["tool_id"] != "file_read"
+    ))
+
+  projected = compile_agent_operation(profile, essential_route_ids=drop_reads)
+  assert projected.essential_routes == ("mcp__records__write_record",)
+
+
 def test_build_audit_entry_uses_injected_tool_redactor() -> None:
   calls: list[tuple[str, dict[str, Any]]] = []
 
@@ -336,3 +395,38 @@ def test_approval_audit_emitter_sanitizes_written_entry_after_raw_redactor_input
     "credential": "<redacted-secret>",
   }
   assert written[0].error_summary == "failed <redacted-secret>"
+
+
+# Modules a caller imports before it has handed its run route: the CLI's entry imports the
+# session (through its transport), and the session imports the approval store, its remote and
+# the money policy. None may load the model authority, or the money decider that reaches it
+# through its redaction chain; a strict operator route refuses every local run otherwise
+# (`run_route_invalid: model_authority.current loaded before this entry handed its run route`).
+_IMPORTED_BEFORE_THE_RUN_ROUTE = (
+  "agent_gateway.session",
+  "agent_gateway_cli",
+  "agent_gateway.approval_store",
+  "agent_gateway.approval_remote",
+  "agent_gateway.single_user_policy",
+  "agent_gateway.witness_instance",
+)
+
+
+@pytest.mark.parametrize("module", _IMPORTED_BEFORE_THE_RUN_ROUTE)
+def test_importing_a_session_or_the_cli_does_not_load_the_model_authority(module: str) -> None:
+  script = textwrap.dedent(
+    f"""
+    import importlib, sys
+    importlib.import_module({module!r})
+    loaded = sorted(
+      name for name in ("model_authority.current", "agent_gateway.money_confirmation")
+      if name in sys.modules
+    )
+    print(",".join(loaded))
+    """
+  )
+  result = subprocess.run(
+    [sys.executable, "-c", script], capture_output=True, text=True, check=False,
+  )
+  assert result.returncode == 0, result.stdout + result.stderr
+  assert result.stdout.strip() == "", f"importing {module} loaded {result.stdout.strip()}"

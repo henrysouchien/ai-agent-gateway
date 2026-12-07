@@ -161,7 +161,7 @@ def test_attachment_count_item_and_turn_limits_fail_closed() -> None:
     })
 
   oversized_item = _wire()
-  oversized_item["content_bytes"] = 1024 * 1024 + 1
+  oversized_item["content_bytes"] = server_models.CHAT_ATTACHMENT_MAX_BYTES + 1
   with pytest.raises(ValidationError):
     ChatRequest.model_validate({
       "messages": [{"role": "user", "content": "Use it."}],
@@ -169,8 +169,9 @@ def test_attachment_count_item_and_turn_limits_fail_closed() -> None:
     })
 
   aggregate = []
-  for index in range(1, 6):
-    payload = bytes([64 + index]) * (900 * 1024)
+  chunk_size = (server_models.CHAT_ATTACHMENT_MAX_TOTAL_BYTES // 3) + 1024
+  for index in range(1, 4):
+    payload = bytes([64 + index]) * chunk_size
     aggregate.append({
       "schema_version": "chat-attachment/1",
       "input_name": (
@@ -189,6 +190,100 @@ def test_attachment_count_item_and_turn_limits_fail_closed() -> None:
       "attachments": aggregate,
     })
 
+
+def test_binary_base64_attachments_and_expanded_suffixes_are_accepted() -> None:
+  assert server_models.CHAT_ATTACHMENT_MAX_BYTES == 20 * 1024 * 1024
+  assert server_models.CHAT_ATTACHMENT_MAX_TOTAL_BYTES == 50 * 1024 * 1024
+  assert (
+    server_models.CHAT_ATTACHMENT_MAX_BASE64_BYTES
+    == ((server_models.CHAT_ATTACHMENT_MAX_BYTES + 2) // 3) * 4
+  )
+  assert (
+    server_models.CHAT_ATTACHMENT_MAX_TOTAL_BASE64_BYTES
+    == ((server_models.CHAT_ATTACHMENT_MAX_TOTAL_BYTES + 2) // 3) * 4
+  )
+
+  samples = [
+    ("10k-filing.pdf", "application/pdf", "base64", b"%PDF-1.7\n\xff\x00binary-payload"),
+    (
+      "model.xlsx",
+      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      "base64",
+      b"PK\x03\x04\xff\xfe",
+    ),
+    (
+      "memo.docx",
+      "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      "base64",
+      b"PK\x03\x04\x80\x81",
+    ),
+    ("notes.yaml", "application/yaml", "utf-8", b"ticker: AAPL\n"),
+  ]
+  wire_items = [
+    {
+      "schema_version": "chat-attachment/1",
+      "input_name": "source_document" if index == 1 else f"source_document_{index}",
+      "display_name": name,
+      "media_type": media_type,
+      "encoding": encoding,
+      "content_bytes": len(raw),
+      "content_sha256": hashlib.sha256(raw).hexdigest(),
+      "content_b64": base64.b64encode(raw).decode("ascii"),
+    }
+    for index, (name, media_type, encoding, raw) in enumerate(samples, start=1)
+  ]
+  request = ChatRequest.model_validate({
+    "messages": [{"role": "user", "content": "Analyze these files."}],
+    "attachments": wire_items,
+  })
+  assert len(request.attachments) == len(samples)
+  for item, (_name, _media_type, encoding, raw) in zip(
+    request.attachments, samples, strict=True
+  ):
+    assert item.encoding == encoding
+    assert item.decoded_bytes() == raw
+
+  # F-06: binary types with no consumer/extractor (.xls, images) are rejected at admission.
+  for bad_name, bad_media, bad_raw in (
+    ("legacy.xls", "application/vnd.ms-excel", b"\xd0\xcf\x11\xe0\xff"),
+    ("chart.png", "image/png", b"\x89PNG\r\n\x1a\n\xff\x00"),
+    ("photo.jpg", "image/jpeg", b"\xff\xd8\xff\xe0\x00"),
+    ("slide.webp", "image/webp", b"RIFF\x00\x00\x00\x00WEBP\xff"),
+  ):
+    with pytest.raises(ValidationError):
+      ChatRequest.model_validate({
+        "messages": [{"role": "user", "content": "Analyze this file."}],
+        "attachments": [{
+          "schema_version": "chat-attachment/1",
+          "input_name": "source_document",
+          "display_name": bad_name,
+          "media_type": bad_media,
+          "encoding": "base64",
+          "content_bytes": len(bad_raw),
+          "content_sha256": hashlib.sha256(bad_raw).hexdigest(),
+          "content_b64": base64.b64encode(bad_raw).decode("ascii"),
+        }],
+      })
+
+  # Default encoding remains utf-8 when omitted.
+  wire_without_encoding = _wire("hello")
+  wire_without_encoding.pop("encoding")
+  defaulted = ChatRequest.model_validate({
+    "messages": [{"role": "user", "content": "Default encoding."}],
+    "attachments": [wire_without_encoding],
+  })
+  assert defaulted.attachments[0].encoding == "utf-8"
+
+
+def test_parse_positive_int_env_reads_hank_chat_attachment_max_bytes(
+  monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  monkeypatch.setenv("HANK_CHAT_ATTACHMENT_MAX_BYTES", "31457280")
+  assert server_models._parse_positive_int_env("HANK_CHAT_ATTACHMENT_MAX_BYTES", 1024) == 31457280
+  monkeypatch.setenv("HANK_CHAT_ATTACHMENT_MAX_BYTES", "-5")
+  assert server_models._parse_positive_int_env("HANK_CHAT_ATTACHMENT_MAX_BYTES", 1024) == 1024
+  monkeypatch.setenv("HANK_CHAT_ATTACHMENT_MAX_BYTES", "not-a-number")
+  assert server_models._parse_positive_int_env("HANK_CHAT_ATTACHMENT_MAX_BYTES", 1024) == 1024
 
 def test_gateway_validation_error_does_not_reflect_attachment_bytes() -> None:
   async def _unused_runtime(*_args, storage_root: Path | None = None, **_kwargs):

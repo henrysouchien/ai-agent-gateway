@@ -28,6 +28,8 @@ Key parameters:
 - `provider_config`: credential/endpoint configuration only; model-selection
   fields are rejected
 - `skills_dir`: directory of markdown skill files used by the built-in `run_agent` tool
+- `tool_answerer`: application-owned tool-availability callable, required with `skills_dir`; omitted authority raises `ToolAnswererRequired`
+- `agent_type`: explicit agent type, required with `skills_dir`; omission raises `AgentTypeRequired`
 - `skill_state_file`: optional JSON file for callable skills with `persist_state: true`; prior state is injected into the skill prompt, and final `## STATE_UPDATE_JSON` updates are merged back into the file
 - `outputs_dir`: directory for named-skill output files; stale same-day outputs are cleaned before background `run_agent` launch
 
@@ -36,6 +38,15 @@ from agent_gateway import create_agent
 
 app = create_agent("You are a concise assistant.")
 ```
+
+### YAML projects
+
+`create_agent_from_yaml()` and `create_app_from_env()` load the same project
+configuration as `agent run`. A skill-enabled project declares `skills_dir`,
+`agent_type`, and `tool_answerer: module:callable`. The latter names a
+zero-argument factory returning the application's tool answerer, imported
+from the project directory. An explicit Python `tool_answerer=` argument
+takes precedence. The gateway imports no product authority.
 
 ### `run_autonomous()`
 
@@ -64,6 +75,7 @@ Key parameters:
 - `billing_mode`: required usage billing mode, either `byok` or `metered`
 - `rate_table_version`: required usage rate-table/version label
 - `skills_dir`: directory of markdown skill files used by `run_agent`
+- `tool_answerer` and `agent_type`: application-owned availability authority and explicit agent type when skills are enabled
 - `outputs_dir`: directory for named-skill output files; stale same-day outputs are cleaned before background `run_agent` launch
 - `state_dir`: optional directory for persisted run state (JSON load/save between runs)
 - `delivery`: optional `DeliveryConfig` for webhook, Telegram, briefing file, or callback output

@@ -9,7 +9,6 @@ from typing import Any, Protocol, cast
 
 from .event_log import LogEntry, log_has_terminal
 from .events import (
-  Confidence,
   RecapApproval,
   RecapArtifact,
   RecapFailure,
@@ -20,6 +19,7 @@ from .events import (
   ToolApprovalDecidedEvent,
   ToolApprovalRequestEvent,
   event_from_dict,
+  read_confidence_label,
 )
 from hank_model_transport.multi_user.billing import SessionUsageSummary
 
@@ -242,7 +242,7 @@ def _compute_recap_entries(
           skill=str(event.get("skill") or ""),
           ticker=str(event.get("ticker") or ""),
           verdict_token=verdict["verdict_token"],
-          confidence=_confidence(verdict.get("confidence")),
+          confidence=verdict["confidence"],
           materiality_cushion=_optional_float(verdict.get("materiality_cushion")),
           one_line_summary=str(verdict.get("one_line_summary") or ""),
           emitted_at_seq=entry.seq,
@@ -595,7 +595,7 @@ def _verdict_summary_from_skill_result(event: dict[str, Any]) -> dict[str, Any] 
     return None
   return {
     "verdict_token": str(token),
-    "confidence": verdict_echo.get("confidence"),
+    "confidence": read_confidence_label(verdict_echo.get("confidence")),
     "materiality_cushion": verdict_echo.get("materiality_cushion"),
     "one_line_summary": (
       verdict_echo.get("one_line_summary")
@@ -604,16 +604,6 @@ def _verdict_summary_from_skill_result(event: dict[str, Any]) -> dict[str, Any] 
       or str(token)
     ),
   }
-
-
-def _confidence(value: Any) -> Confidence | None:
-  if value == "HIGH":
-    return "HIGH"
-  if value == "MEDIUM":
-    return "MEDIUM"
-  if value == "LOW":
-    return "LOW"
-  return None
 
 
 def _failure_detail(event: dict[str, Any]) -> str:

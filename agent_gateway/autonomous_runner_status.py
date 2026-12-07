@@ -42,7 +42,6 @@ def status_payload(
   if record.terminal_reason is not None:
     payload["terminal_reason"] = record.terminal_reason
   record_paths = {
-    "task_manifest": str(record.log_path.with_name(f"{record.task_id}.task.json")),
     "log": str(record.log_path),
     "events": str(record.events_path) if record.events_path else None,
     "tool_result_spill": (

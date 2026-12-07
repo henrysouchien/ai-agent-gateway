@@ -34,7 +34,7 @@ def door(
   monkeypatch.setenv("USER_DATA_DIR", str(tmp_path))
   monkeypatch.delenv("HANK_USER_RUNTIME_CREDENTIALS_FILE", raising=False)
   monkeypatch.setenv("GATEWAY_USER_KEYS", json.dumps([
-    {"slug": "analyst", "email": "analyst@example.com", "risk_user_id": 731},
+    {"slug": "analyst", "email": "analyst@example.com", "risk_user_id": 731,},
   ]))
   monkeypatch.setenv("RISK_MODULE_RESOLVER_URL", "https://risk.invalid/api/internal/resolve-credential")
   monkeypatch.setenv("GATEWAY_RESOLVER_HMAC_KEY", "test-hmac-not-a-real-secret")
@@ -109,7 +109,7 @@ def test_roster_without_valid_risk_id_is_unresolved(
   door: tuple[MagicMock, MagicMock], monkeypatch: pytest.MonkeyPatch, risk_id: object,
 ) -> None:
   _, factory = door
-  row: dict[str, object] = {"slug": "analyst"}
+  row: dict[str, object] = {"slug": "analyst",}
   if risk_id is not None:
     row["risk_user_id"] = risk_id
   monkeypatch.setenv("GATEWAY_USER_KEYS", json.dumps([row]))

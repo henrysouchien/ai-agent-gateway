@@ -3,6 +3,7 @@ from gateway_test_support.run_context_test_support import run_context_for_test
 from gateway_test_support.autonomous_launch_test_support import TEST_CAPABILITY_BIND
 import asyncio
 import dataclasses
+import json
 import sys
 import time
 from pathlib import Path
@@ -19,6 +20,7 @@ if str(PKG_DIR) not in sys.path:
 
 from agent_gateway import AgentRunner, ToolDispatcher  # noqa: E402
 from agent_gateway.agent_session_log import AgentSessionLog  # noqa: E402
+from agent_gateway.context_builder import SessionContextBuilder  # noqa: E402
 from hank_model_transport.auth import ProviderCredentialFailure  # noqa: E402
 from hank_model_transport.capability_execution import (  # noqa: E402
   CapabilityExecutionResolver,
@@ -33,6 +35,7 @@ from model_authority.thinking import ThinkingLevel
 from hank_model_transport.providers.base import StreamEvent  # noqa: E402
 import agent_gateway.runner as gateway_runner  # noqa: E402
 import agent_gateway.runner_stream_turn as runner_stream_turn  # noqa: E402
+from agent_gateway.runner_state import FinalAnswerVerdict  # noqa: E402
 from agent_gateway.session import GatewaySession  # noqa: E402
 from model_authority.thinking import EffortResolution
 from model_authority.key_pool import KeyPool
@@ -989,6 +992,216 @@ def test_ollama_read_error_mid_thinking_rotates_to_sibling_credential(monkeypatc
   [rotated] = [event for event in events if event["type"] == "credential_refreshed"]
   assert rotated["kind"] == "transport"
 
+
+def _chat_sse(*events: object) -> bytes:
+  return "".join(
+    f"data: {event if isinstance(event, str) else json.dumps(event)}\n\n" for event in events
+  ).encode()
+
+
+# A server-side failure as Ollama's OpenAI-compatible layer writes one inside an
+# HTTP 200 stream (``openai.NewError``): the class is in ``type``, ``code`` is null.
+_IN_BAND_500 = _chat_sse({
+  "error": {"message": "Internal Server Error", "type": "api_error", "param": None, "code": None},
+})
+_IN_BAND_UNCLASSED = _chat_sse({"error": {"message": "Internal Server Error"}})
+_CHAT_ANSWER = _chat_sse(
+  {"id": "c1", "choices": [{"index": 0, "delta": {"content": "answer"}, "finish_reason": None}]},
+  {"id": "c1", "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]},
+  "[DONE]",
+)
+
+
+def _scripted_ollama_cloud(bodies: list[bytes]):
+  """The real Ollama Cloud adapter reading scripted HTTP 200 stream bodies."""
+  from hank_model_transport.providers.ollama_cloud import OllamaCloudProvider
+
+  class Provider(OllamaCloudProvider):
+    def __init__(self) -> None:
+      super().__init__()
+      self.bodies = list(bodies)
+      self.requests = 0
+
+    def get_model_info(self, model):
+      return ModelInfo(max_output_tokens=16_384, id=model, provider=self.name)
+
+    def resolve_effort(self, **kwargs):
+      requested = kwargs["requested"]
+      return EffortResolution(
+        requested=requested, effective=requested,
+        thinking_enabled_effective=requested != ThinkingLevel.NONE,
+        payload_fragments={},
+      )
+
+    def normalize_messages(self, messages, model_info):
+      return messages
+
+    def build_request_params(self, **kwargs):
+      return {}
+
+    def create_client(self, config, *, timeout=None):
+      return str(config["api_key"])
+
+    async def close_client(self, client, timeout=2.0):
+      return None
+
+    def next_credential(self, config, failure):
+      raise AssertionError(f"a provider 5xx rotated its credential ({failure.kind})")
+
+    async def stream(self, client, params):
+      self.requests += 1
+      response = httpx.Response(
+        200, headers={"content-type": "text/event-stream"}, content=self.bodies.pop(0),
+      )
+      async for event in self._map_sse(response):
+        yield event
+
+  return Provider()
+
+
+def _bound_model_label(runner: AgentRunner) -> str:
+  execution = runner._capability_execution
+  entry = execution.registry.models.get(execution.bind.model_key)
+  return entry.label if entry is not None else execution.bind.model_key
+
+
+def test_in_band_provider_500_is_retried_under_the_transport_policy_and_recovers(monkeypatch) -> None:
+  _set_retry_policy(monkeypatch, max_retries=2)
+  provider = _scripted_ollama_cloud([_IN_BAND_500, _IN_BAND_500, _CHAT_ANSWER])
+  runner = _refusal_runner(provider, [])
+
+  result = asyncio.run(asyncio.wait_for(
+    runner._stream_turn(**_thinking_stream_kwargs()), timeout=5.0,
+  ))
+
+  events = _logged(runner)
+  assert isinstance(result, tuple), events
+  assert result[1].full_text == "answer"
+  assert provider.requests == 3
+  assert [event["attempt"] for event in events if event["type"] == "stream_retry"] == [0, 1]
+  assert _types(events, "credential_refreshed", "model_fallback", "error") == []
+
+
+def test_in_band_provider_500_that_persists_ends_the_turn_on_one_typed_sentence(
+  monkeypatch, caplog,
+) -> None:
+  from agent_gateway.event_adapter import adapt_event
+  from agent_gateway.events import DEFAULT_SCHEMA_VERSION
+
+  _set_retry_policy(monkeypatch, max_retries=2)
+  provider = _scripted_ollama_cloud([_IN_BAND_500] * 3)
+  runner = _refusal_runner(provider, [])
+
+  with caplog.at_level("ERROR", logger="agent_gateway.runner"):
+    result = asyncio.run(asyncio.wait_for(
+      runner._stream_turn(**_thinking_stream_kwargs()), timeout=5.0,
+    ))
+
+  assert result is None
+  # The first attempt plus the policy's retries: the bound a connect failure gets.
+  assert provider.requests == 3
+  events = _logged(runner)
+  assert len(_types(events, "stream_retry")) == 2
+  assert _types(events, "credential_refreshed", "model_fallback") == []
+  [terminal] = [event for event in events if event["type"] == "error"]
+  wire = adapt_event(terminal, DEFAULT_SCHEMA_VERSION)
+  assert wire is not None
+  assert {key: wire[key] for key in wire if key != "product_id"} == {
+    "type": "error",
+    "error": (
+      f"The model provider for {_bound_model_label(runner)} failed with a temporary error "
+      "(HTTP 500), and this turn stopped after 3 attempts."
+    ),
+    "code": "provider_failure",
+    "transient": True,
+    "attempts": 3,
+    "status_code": 500,
+    "work_retained": False,
+  }
+  for raw in ("RuntimeError(", "ProviderStreamError", "ollama stream error", "Internal Server Error"):
+    assert raw not in json.dumps(terminal)
+  # The provider's own text is in the log line beside the event.
+  assert "ollama stream error: Internal Server Error" in caplog.text
+
+
+def test_in_band_provider_error_naming_no_class_ends_the_turn_without_a_retry() -> None:
+  provider = _scripted_ollama_cloud([_IN_BAND_UNCLASSED])
+  runner = _refusal_runner(provider, [])
+
+  result = asyncio.run(asyncio.wait_for(
+    runner._stream_turn(**_thinking_stream_kwargs()), timeout=5.0,
+  ))
+
+  assert result is None
+  assert provider.requests == 1
+  events = _logged(runner)
+  assert _types(events, "stream_retry", "credential_refreshed", "model_fallback") == []
+  [terminal] = [event for event in events if event["type"] == "error"]
+  assert terminal["error"] == (
+    f"The model provider for {_bound_model_label(runner)} returned an error it does not "
+    "report as temporary, and this turn stopped after 1 attempt."
+  )
+  assert (terminal["code"], terminal["transient"], terminal["attempts"]) == ("provider_failure", False, 1)
+  assert "status_code" not in terminal
+  assert "RuntimeError(" not in json.dumps(terminal)
+
+
+def test_a_provider_failure_keeps_the_completed_steps_and_the_next_message_continues_from_them(
+  tmp_path: Path, monkeypatch,
+) -> None:
+  _set_retry_policy(monkeypatch, max_retries=1)
+  lookups: list[dict] = []
+  sent: list[str] = []
+
+  async def lookup(tool_input, *, call_index=0, tool_ctx=None):
+    _ = call_index, tool_ctx
+    lookups.append(dict(tool_input))
+    return {"status": "success"}, None
+
+  class Provider(_AccountProvider):
+    def build_request_params(self, **kwargs):
+      sent.append(json.dumps(kwargs["messages"], default=str))
+      return super().build_request_params(**kwargs)
+
+  provider = Provider(("A",), [
+    _tool_turn("tool_1", "lookup"),
+    httpx.ReadError("peer closed stream"),
+    httpx.ReadError("peer closed stream"),
+  ])
+  log = AgentSessionLog(tmp_path / "conversation.jsonl")
+
+  def runner_on_the_session() -> AgentRunner:
+    return _account_runner(
+      _account_execution(provider, "A"), agent_session_log=log,
+      context_builder=SessionContextBuilder(agent_session_log=log),
+      handlers={"lookup": lookup}, tool_names=("lookup",),
+    )
+
+  failed = runner_on_the_session()
+  asyncio.run(failed.run(messages=[{"role": "user", "content": "build the model"}]))
+
+  assert lookups == [{}]
+  [terminal] = [event for event in _logged(failed) if event["type"] == "error"]
+  assert terminal["error"] == (
+    f"The model provider for {_bound_model_label(failed)} failed with a temporary error, "
+    "and this turn stopped after 2 attempts. The steps completed before it are saved in "
+    "this session: send a message to continue from them."
+  )
+  assert (terminal["code"], terminal["transient"], terminal["attempts"], terminal["work_retained"]) == (
+    "provider_failure", True, 2, True,
+  )
+  assert "ReadError" not in json.dumps(terminal)
+
+  provider.script.append(_answer("carried on"))
+  asyncio.run(runner_on_the_session().run(messages=[{"role": "user", "content": "continue"}]))
+
+  # The step that finished before the failure reaches the next request with its
+  # result, and is not run a second time.
+  assert sent[-1].count("tool_1") == 2, sent[-1]
+  assert "build the model" in sent[-1]
+  assert lookups == [{}]
+
+
 @pytest.mark.parametrize("silent_after_queue", [False, True])
 def test_queued_child_heartbeats_preserve_parent_liveness_and_peer_stall(
   monkeypatch, silent_after_queue,
@@ -1129,12 +1342,14 @@ def test_markerless_provider_records_the_request_prefix_boundary(
   assert runner._last_request_message_marker_position == expected
 
 
-def test_markerless_request_prefix_boundary_excludes_the_request_tail_reminder() -> None:
+def test_markerless_request_prefix_boundary_excludes_the_request_tail_reminder(
+  monkeypatch: pytest.MonkeyPatch,
+) -> None:
   """The reminder rides this request only, so the fork's boundary is the history's."""
 
   provider = _RefusingProvider(("end_turn",))
   runner = _refusal_runner(provider, [])
-  runner._record_reminder = lambda: "[Run record — calls: 1 ok]"
+  monkeypatch.setattr(runner, "_background_task_reminder_text", lambda: "[Background tasks: 1 running]")
 
   asyncio.run(runner.run(messages=[
     {"role": "user", "content": [{"type": "text", "text": "first"}]},
@@ -1413,9 +1628,11 @@ def _account_runner(
   session_id: str = "sess-pool",
   gateway_session: GatewaySession | None = None,
   agent_session_log: AgentSessionLog | None = None,
+  context_builder: SessionContextBuilder | None = None,
   handlers: dict | None = None,
   tool_names: tuple[str, ...] = (),
   identity=None,
+  final_answer_check=None,
 ) -> AgentRunner:
   event_log = EventLog()
   return AgentRunner(
@@ -1433,6 +1650,7 @@ def _account_runner(
     session_id=session_id,
     gateway_session=gateway_session,
     agent_session_log=agent_session_log,
+    context_builder=context_builder,
     capability_execution=execution,
     get_tool_definitions=lambda: [
       {"name": name, "description": "", "input_schema": {"type": "object", "properties": {}}}
@@ -1441,6 +1659,7 @@ def _account_runner(
     user_id="alice",
     billing_mode="byok",
     rate_table_version="unknown",
+    final_answer_check=final_answer_check,
   )
 
 
@@ -1534,7 +1753,7 @@ def test_compaction_and_prepare_share_the_resumed_conversation_identity(
   async def compact_messages(messages, *_args, session_id=None, **_kwargs):
     compacted_sessions.append(session_id)
     return SimpleNamespace(
-      applied=False, messages=messages, reason="below_trigger", summarize_usage=None,
+      applied=False, messages=messages, reason="below_trigger", summarize_usages=(),
     )
 
   monkeypatch.setattr(
@@ -1571,6 +1790,28 @@ def test_a_disconnected_runner_prepares_nothing() -> None:
 
   assert provider.prepared == []
   assert config == dict(runner._auth_config)
+
+
+def test_disconnected_stream_still_parks_a_rate_limited_key(monkeypatch) -> None:
+  _set_retry_policy(monkeypatch, max_retries=1, base_delay_seconds=0.0)
+
+  class Provider(_AccountProvider):
+    async def stream(self, client, params):
+      runner._disconnected = True
+      async for event in super().stream(client, params):
+        yield event
+
+  provider = Provider(("A",), [_Quota429("usage limit")])
+  runner = _account_runner(_account_execution(provider, "A"))
+  kwargs = _thinking_stream_kwargs()
+  kwargs["client"] = "A"
+  kwargs["config"]["api_key"] = "A"
+
+  with pytest.raises(_Quota429):
+    asyncio.run(runner._stream_turn(**kwargs))
+
+  assert provider.parked.keys() == {"A"}
+  assert provider.streamed == ["A"]
 
 
 def test_model_fallback_rebuild_prepares_once_on_the_fallback_provider(monkeypatch) -> None:
@@ -2252,9 +2493,8 @@ def test_reasoning_only_stream_failure_retries_and_reports_discarded_reasoning_c
 
 
 @pytest.mark.parametrize("completed_chars", [0, 15, 29])
-@pytest.mark.parametrize("suppress_tool_turn_text", [False, True])
 def test_partial_text_finalization_preserves_missing_suffix_without_duplicate_blocks(
-  monkeypatch, completed_chars, suppress_tool_turn_text,
+  monkeypatch, completed_chars,
 ) -> None:
   from agent_gateway.autonomous_output import collect_run_output
 
@@ -2287,8 +2527,7 @@ def test_partial_text_finalization_preserves_missing_suffix_without_duplicate_bl
     return returned
 
   monkeypatch.setattr(runner, "_stream_turn", capture_turn)
-  prompt = "Tool-call messages are tool-only." if suppress_tool_turn_text else "go"
-  asyncio.run(runner.run(messages=[{"role": "user", "content": prompt}]))
+  asyncio.run(runner.run(messages=[{"role": "user", "content": "go"}]))
 
   assert provider.requests == 1
   assert provider.streamed == ["A"]
@@ -2388,7 +2627,7 @@ def test_text_transform_is_not_applied_to_a_reply_cut_at_max_tokens(monkeypatch)
 
 
 
-def test_partial_completed_tool_turn_keeps_tool_only_text_suppression(monkeypatch) -> None:
+def test_partial_completed_tool_turn_keeps_text_transform_suppression(monkeypatch) -> None:
   from agent_gateway.autonomous_output import collect_run_output
 
   lookups: list[dict] = []
@@ -2413,14 +2652,13 @@ def test_partial_completed_tool_turn_keeps_tool_only_text_suppression(monkeypatc
   results = []
 
   async def capture_turn(**kwargs):
-    returned = await stream_turn(**kwargs)
+    transform = (lambda reply: reply) if not results else None
+    returned = await stream_turn(**{**kwargs, "text_transform": transform})
     results.append(returned)
     return returned
 
   monkeypatch.setattr(runner, "_stream_turn", capture_turn)
-  asyncio.run(runner.run(messages=[{
-    "role": "user", "content": "Tool-call messages are tool-only.",
-  }]))
+  asyncio.run(runner.run(messages=[{"role": "user", "content": "go"}]))
 
   assert provider.streamed == ["A", "A"]
   assert provider.requests == 2
@@ -2672,3 +2910,401 @@ def test_openai_user_429_rotates_or_raises_typed_cooldown(key_count, tmp_path, m
       assert len(resolves) == 2 and resolves[-1] != event_loop_thread
   finally:
     install_user_key_pools(None)
+
+
+class _MarkerMovingProvider(_AccountProvider):
+  """Places its cache marker the way the Anthropic adapter does: on the last
+  block of the last message, turning a bare-string content into a text block
+  to hold it. When given an index, rewrites that history message from the
+  third request on."""
+
+  def __init__(self, script: list[object], *, rewritten_index: int | None) -> None:
+    super().__init__(("A",), script)
+    self._rewritten_index = rewritten_index
+
+  def build_request_params(self, **kwargs):
+    self.requests += 1
+    messages = [dict(message) for message in kwargs["messages"]]
+    if self._rewritten_index is not None and self.requests > 2:
+      messages[self._rewritten_index] = {
+        **messages[self._rewritten_index], "content": "[aged]",
+      }
+    content = messages[-1]["content"]
+    blocks = [{"type": "text", "text": content}] if isinstance(content, str) else list(content)
+    blocks[-1] = {**blocks[-1], "cache_control": {"type": "ephemeral"}}
+    messages[-1] = {**messages[-1], "content": blocks}
+    return {
+      "system": [{"type": "text", "text": "base", "cache_control": {"type": "ephemeral"}}],
+      "tools": kwargs["tools"],
+      "messages": messages,
+    }
+
+
+def _request_messages_records(runner: AgentRunner) -> list[dict[str, Any]]:
+  durable: list[dict[str, Any]] = []
+
+  async def _append_durable_event(event):
+    durable.append(dict(event))
+    return SimpleNamespace(seq=len(durable))
+
+  runner._append_durable_event = _append_durable_event
+  asyncio.run(runner.run(messages=[{"role": "user", "content": "go"}]))
+  return [event for event in durable if event.get("type") == "request_messages"]
+
+
+def _differing_indexes(before: dict[str, Any], after: dict[str, Any]) -> list[int]:
+  pairs = zip(before["request_hashes"]["messages"], after["request_hashes"]["messages"])
+  return [index for index, (old, new) in enumerate(pairs) if old != new]
+
+
+@pytest.mark.parametrize("rewritten_index", [None, 1])
+def test_request_messages_records_show_the_index_of_a_rewritten_earlier_message(
+  rewritten_index: int | None,
+) -> None:
+  # Three consecutive requests of 1, 3 and 5 messages; the provider's cache
+  # marker moves to the new last message each time. An unchanged history keeps
+  # every earlier hash, bare-string first message included; a history rewritten
+  # in place differs at the rewritten index and at no index before or after it.
+  async def lookup(tool_input, *, call_index=0, tool_ctx=None):
+    _ = tool_input, call_index, tool_ctx
+    return {"status": "success"}, None
+
+  provider = _MarkerMovingProvider(
+    [_tool_turn("tool_1", "lookup"), _tool_turn("tool_2", "lookup"), _answer()],
+    rewritten_index=rewritten_index,
+  )
+  runner = _account_runner(
+    _account_execution(provider, "A"), handlers={"lookup": lookup}, tool_names=("lookup",),
+  )
+
+  first, second, third = _request_messages_records(runner)
+
+  assert [len(record["request_hashes"]["messages"]) for record in (first, second, third)] == [1, 3, 5]
+  assert _differing_indexes(first, second) == []
+  assert _differing_indexes(second, third) == ([] if rewritten_index is None else [rewritten_index])
+  assert len({(record["request_hashes"]["system"], record["request_hashes"]["tools"]) for record in (first, second, third)}) == 1
+  assert first["tail_reminder_index"] is None
+  assert "go" not in json.dumps([first, second, third])
+
+
+def test_request_hashes_keep_a_cache_control_that_is_tool_payload() -> None:
+  # Only the provider's markers are left out. A field of that name inside a
+  # tool call's input or a tool's schema is content the provider is sent.
+  from agent_gateway.context_capture import request_hashes
+
+  def hashes(call_input: dict[str, Any], schema: dict[str, Any], marker: bool) -> dict[str, Any]:
+    block = {"type": "tool_use", "id": "t1", "name": "lookup", "input": call_input}
+    if marker:
+      block["cache_control"] = {"type": "ephemeral"}
+    return request_hashes(
+      {},
+      system="base",
+      tools=[{"name": "lookup", "input_schema": schema}],
+      messages=[{"role": "assistant", "content": [block]}],
+    )
+
+  plain = hashes({"q": "x"}, {"type": "object"}, marker=False)
+
+  assert hashes({"q": "x"}, {"type": "object"}, marker=True) == plain
+  payload = hashes({"q": "x", "cache_control": "no-store"}, {"type": "object"}, marker=False)
+  assert payload["messages"] != plain["messages"]
+  schema = hashes({"q": "x"}, {"type": "object", "properties": {"cache_control": {}}}, marker=False)
+  assert schema["tools"] != plain["tools"]
+
+
+def test_request_hashes_change_when_only_the_tool_order_changes() -> None:
+  from agent_gateway.context_capture import request_hashes
+
+  tools = [{"name": "lookup"}, {"name": "memory_store"}]
+  messages = [{"role": "user", "content": "go"}]
+
+  in_order = request_hashes({}, system="base", tools=tools, messages=messages)
+  reordered = request_hashes({}, system="base", tools=tools[::-1], messages=messages)
+
+  assert in_order["tools"] != reordered["tools"]
+  assert (in_order["system"], in_order["messages"]) == (reordered["system"], reordered["messages"])
+
+
+def test_request_messages_tail_base_hash_is_the_next_requests_hash_at_that_index(
+  monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  # The first request's reminder rides its last message, so that index hashes
+  # differently in the second request, which sends the message without it;
+  # tail_base_hash is the comparison that holds across the two.
+  async def lookup(tool_input, *, call_index=0, tool_ctx=None):
+    _ = tool_input, call_index, tool_ctx
+    return {"status": "success"}, None
+
+  reminders = iter(["[Background tasks: 1 running]", ""])
+  provider = _MarkerMovingProvider(
+    [_tool_turn("tool_1", "lookup"), _answer()], rewritten_index=None,
+  )
+  runner = _account_runner(
+    _account_execution(provider, "A"), handlers={"lookup": lookup}, tool_names=("lookup",),
+  )
+  monkeypatch.setattr(runner, "_background_task_reminder_text", lambda: next(reminders))
+
+  first, second = _request_messages_records(runner)
+
+  assert first["tail_reminder_index"] == 0
+  assert first["request_hashes"]["messages"][0] != second["request_hashes"]["messages"][0]
+  assert first["tail_base_hash"] == second["request_hashes"]["messages"][0]
+  assert (second["tail_reminder_index"], second["tail_base_hash"]) == (None, None)
+
+
+def test_a_failed_request_messages_write_leaves_the_turn_unchanged() -> None:
+  provider = _AccountProvider(("A",), [_answer("fine")])
+  runner = _account_runner(_account_execution(provider, "A"))
+
+  async def _append_durable_event(event):
+    if event.get("type") == "request_messages":
+      raise OSError("log volume full")
+    return SimpleNamespace(seq=1)
+
+  runner._append_durable_event = _append_durable_event
+  asyncio.run(runner.run(messages=[{"role": "user", "content": "go"}]))
+
+  assert provider.streamed == ["A"]
+  events = _logged(runner)
+  assert [event["text"] for event in events if event["type"] == "text_delta"] == ["fine"]
+  [stream_complete] = [event for event in events if event["type"] == "stream_complete"]
+  assert stream_complete["terminal_disposition"] == "completed"
+  assert _types(events, "error", "run_error") == []
+
+
+def test_a_stopped_runner_sends_no_first_model_request() -> None:
+  # The pane Stop on 2026-11-17 (R10-02): a stop marked between two loop passes
+  # must refuse the request the loop was about to send, the first attempt included.
+  provider = _AccountProvider(("A",), [_answer()])
+  runner = _account_runner(_account_execution(provider, "A"))
+  asyncio.run(runner.on_disconnect())
+  kwargs = _thinking_stream_kwargs()
+  kwargs["client"] = "A"
+  kwargs["config"]["api_key"] = "A"
+
+  with pytest.raises(asyncio.CancelledError):
+    asyncio.run(runner._stream_turn(**kwargs))
+
+  assert provider.streamed == []
+  assert _types(_logged(runner), "request_messages") == []
+
+
+def test_a_stop_taken_inside_the_final_answer_check_sends_no_repair_request() -> None:
+  # R10-05, 2026-11-17: the answer check took the run's own cancel as "check
+  # unavailable" and returned; the loop went on and finished the turn as
+  # completed. Whatever a hook does with the cancel, the loop sends nothing after it.
+  provider = _AccountProvider(("A",), [_answer("draft"), _answer("repaired")])
+
+  async def check(text: str) -> FinalAnswerVerdict:
+    _ = text
+    task = asyncio.current_task()
+    assert task is not None
+    task.cancel()
+    try:
+      await asyncio.sleep(0)
+    except asyncio.CancelledError:
+      pass
+    return FinalAnswerVerdict(mode="hold", violation_count=1, revise_message="restate clause 1")
+
+  runner = _account_runner(_account_execution(provider, "A"), final_answer_check=check)
+
+  with pytest.raises(asyncio.CancelledError):
+    asyncio.run(runner.run(messages=[{"role": "user", "content": "go"}]))
+
+  assert provider.streamed == ["A"]
+  events = _logged(runner)
+  assert [event["text"] for event in events if event["type"] == "text_delta"] == ["draft"]
+  assert [event for event in events if event["type"] == "stream_complete"] == []
+
+
+def test_a_stop_taken_inside_a_final_answer_check_that_records_and_returns_ends_the_run() -> None:
+  # The check keeps a cancelled validation's findings and returns no verdict. When
+  # the cancel it took was this run's own, the run is stopped: it neither announces
+  # a revision nor goes on to complete.
+  provider = _AccountProvider(("A",), [_answer("draft")])
+
+  async def check(text: str) -> FinalAnswerVerdict | None:
+    _ = text
+    task = asyncio.current_task()
+    assert task is not None
+    task.cancel()
+    try:
+      await asyncio.sleep(0)
+    except asyncio.CancelledError:
+      pass
+    return None
+
+  runner = _account_runner(_account_execution(provider, "A"), final_answer_check=check)
+
+  with pytest.raises(asyncio.CancelledError):
+    asyncio.run(runner.run(messages=[{"role": "user", "content": "go"}]))
+
+  assert provider.streamed == ["A"]
+  events = _logged(runner)
+  assert _types(events, "answer_revision_started") == []
+  assert [event for event in events if event["type"] == "stream_complete"] == []
+
+
+def test_a_final_answer_check_whose_own_work_was_cancelled_leaves_the_run_to_complete() -> None:
+  # The other cancel: the check's work is cancelled, this run's task is not. The
+  # check returns no verdict and the run finishes on the answer it has.
+  provider = _AccountProvider(("A",), [_answer("draft")])
+
+  async def check(text: str) -> FinalAnswerVerdict | None:
+    _ = text
+    work = asyncio.create_task(asyncio.Event().wait())
+    await asyncio.sleep(0)
+    work.cancel()
+    try:
+      await work
+    except asyncio.CancelledError:
+      pass
+    return None
+
+  runner = _account_runner(_account_execution(provider, "A"), final_answer_check=check)
+
+  asyncio.run(runner.run(messages=[{"role": "user", "content": "go"}]))
+
+  events = _logged(runner)
+  assert [event["text"] for event in events if event["type"] == "text_delta"] == ["draft"]
+  assert [
+    event["terminal_disposition"] for event in events if event["type"] == "stream_complete"
+  ] == ["completed"]
+
+
+def test_malformed_tool_input_json_retries_stream_and_logs_raw_arguments(
+  caplog: pytest.LogCaptureFixture,
+) -> None:
+  import logging
+  from hank_model_transport.providers.tool_input import ToolInputParseError
+
+  malformed = ToolInputParseError(
+    reason="Unterminated string",
+    offset=19,
+    arguments='{"ticker": "AAPL", "period": "annu',
+  )
+  provider = _AccountProvider(("A",), [malformed, _answer("recovered")])
+  runner = _account_runner(_account_execution(provider, "A"))
+
+  with caplog.at_level(logging.WARNING, logger="agent_gateway.runner_stream_turn"):
+    asyncio.run(runner.run(messages=[{"role": "user", "content": "go"}]))
+
+  assert provider.streamed == ["A", "A"]
+  events = _logged(runner)
+  assert [event["type"] for event in events if event["type"] == "stream_retry"] == ["stream_retry"]
+  assert [event["text"] for event in events if event["type"] == "text_delta"] == ["recovered"]
+  assert [
+    event["terminal_disposition"] for event in events if event["type"] == "stream_complete"
+  ] == ["completed"]
+  retry_logs = [r.getMessage() for r in caplog.records if "raw_arguments=" in r.getMessage()]
+  assert len(retry_logs) == 1
+  assert '{"ticker": "AAPL"' in retry_logs[0]
+
+
+def test_text_removed_from_a_tool_turn_is_journaled_with_its_rule(monkeypatch, tmp_path) -> None:
+  # The prose a tool-use reply lost survives only in the journal: with the rule
+  # that removed it, under the journal's redaction, never on the client stream
+  # and never in the history a later run sends.
+  secret = "CUSTOM-ACTIVE-CREDENTIAL-REMOVED-TEXT-7c1e"
+  removed = f"Let me check that first with {secret}."
+  sent: list[str] = []
+
+  async def lookup(tool_input, *, call_index=0, tool_ctx=None):
+    return {"status": "success"}, None
+
+  class Provider(_AccountProvider):
+    def build_request_params(self, **kwargs):
+      sent.append(json.dumps(kwargs["messages"], default=str))
+      return super().build_request_params(**kwargs)
+
+  message_start, *tool_events = _tool_turn("tool_1", "lookup")
+  provider = Provider((secret,), [
+    [
+      message_start,
+      StreamEvent(type="text_delta", text=removed),
+      StreamEvent(type="text_end", raw_block={"type": "text", "text": removed}),
+      *tool_events,
+    ],
+    _answer("Final answer."),
+    _answer("carried on"),
+  ])
+  log = AgentSessionLog(tmp_path / "conversation.jsonl")
+
+  def runner_on_the_session() -> AgentRunner:
+    return _account_runner(
+      _account_execution(provider, secret), agent_session_log=log,
+      context_builder=SessionContextBuilder(agent_session_log=log),
+      handlers={"lookup": lookup}, tool_names=("lookup",),
+    )
+
+  runner = runner_on_the_session()
+  stream_turn = runner._stream_turn
+  turns = 0
+
+  async def transform_first_turn(**kwargs):
+    nonlocal turns
+    turns += 1
+    transform = (lambda reply: reply) if turns == 1 else None
+    return await stream_turn(**{**kwargs, "text_transform": transform})
+
+  monkeypatch.setattr(runner, "_stream_turn", transform_first_turn)
+  asyncio.run(runner.run(messages=[{"role": "user", "content": "go"}]))
+
+  entries, _ = asyncio.run(log.query(order="asc"))
+  journal = [entry.event for entry in entries]
+  [record] = [event for event in journal if event.get("guard") == "tool_turn_text_removed"]
+  assert record["type"] == "runtime_guard"
+  assert record["rule"] == "text_transform"
+  assert record["turn"] == 1
+  assert record["message"].startswith("Let me check that first with ")
+  assert secret not in record["message"]
+  tool_turn_message = next(
+    event for event in journal
+    if event["type"] == "assistant_message" and event["stop_reason"] == "tool_use"
+  )
+  assert [block["type"] for block in tool_turn_message["content_blocks"]] == ["tool_use"]
+  live = _logged(runner)
+  assert _types(live, "runtime_guard") == []
+  assert "Let me check" not in json.dumps(live, default=str)
+
+  asyncio.run(runner_on_the_session().run(messages=[{"role": "user", "content": "continue"}]))
+  assert "tool_1" in sent[-1]
+  assert "Let me check" not in sent[-1]
+
+
+def test_tool_only_wording_in_a_message_does_not_remove_tool_turn_text(tmp_path) -> None:
+  # Wording in the conversation is not a switch: an analyst who quotes
+  # "tool-only" keeps the agent's text on its tool-calling turns.
+  text = "Let me check that first."
+
+  async def lookup(tool_input, *, call_index=0, tool_ctx=None):
+    return {"status": "success"}, None
+
+  message_start, *tool_events = _tool_turn("tool_1", "lookup")
+  provider = _AccountProvider(("A",), [
+    [
+      message_start,
+      StreamEvent(type="text_delta", text=text),
+      StreamEvent(type="text_end", raw_block={"type": "text", "text": text}),
+      *tool_events,
+    ],
+    _answer("Final answer."),
+  ])
+  log = AgentSessionLog(tmp_path / "conversation.jsonl")
+  runner = _account_runner(
+    _account_execution(provider, "A"), agent_session_log=log,
+    context_builder=SessionContextBuilder(agent_session_log=log),
+    handlers={"lookup": lookup}, tool_names=("lookup",),
+  )
+  asyncio.run(runner.run(messages=[{"role": "user", "content": "Tool-call messages are tool-only."}]))
+
+  entries, _ = asyncio.run(log.query(order="asc"))
+  journal = [entry.event for entry in entries]
+  assert [event for event in journal if event.get("guard") == "tool_turn_text_removed"] == []
+  tool_turn_message = next(
+    event for event in journal
+    if event["type"] == "assistant_message" and event["stop_reason"] == "tool_use"
+  )
+  assert [block["type"] for block in tool_turn_message["content_blocks"]] == ["text", "tool_use"]
+  assert tool_turn_message["content_blocks"][0]["text"] == text
+  assert text in [event["text"] for event in _logged(runner) if event["type"] == "text_delta"]

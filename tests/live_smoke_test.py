@@ -226,6 +226,7 @@ def test_gateway_strict_mode() -> None:
     return ResolverResult(
       user_id=init_request.user_id or "",
       channel="excel",
+      signed_in_person=True,
       credential_principal="service",
       allow_service_for_interactive=True,
       risk_user_id=101,
@@ -434,6 +435,7 @@ def test_on_usage_fires_with_ledger() -> None:
       return ResolverResult(
         user_id=init_request.user_id or "",
         channel="web",
+        signed_in_person=True,
         credential_principal="user",
         risk_user_id=101,
         role="owner",

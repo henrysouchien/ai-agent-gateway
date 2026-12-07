@@ -1,11 +1,18 @@
 import copy
 import json
 from types import SimpleNamespace
+import pytest
 
 from hank_model_transport.policy_imports import configure_server_policy, load_server_policy_module
 from agent_gateway.secret_boundary import SecretBoundary, sanitize_boundary_value
+from agent_gateway.autonomous_event_channel import (
+  AUTONOMOUS_EVENT_CHANNEL_MAX_FRAME_BYTES,
+  autonomous_event_fits_frame,
+)
 from agent_gateway.tool_result_compaction import (
+  RENDERED_MODEL_COPY_MARK,
   compact_model_tool_result_entry,
+  project_tool_call_complete_for_stream,
   truncate_model_tool_result_content,
 )
 from agent_gateway.tool_result_spill import SpillCapabilities, SpillSink
@@ -457,6 +464,9 @@ def test_spill_set_is_written_from_the_projected_content_and_live_keeps_the_raw_
   prior_payload = json.loads(prior_live["content"])
   assert live_payload.pop("spill_ref").startswith("spill:v1:")
   assert live_payload.pop("spill_summary")["payload_kind"]
+  # The notice names the reader only when a spill_ref rides with it.
+  assert "tool_result_read" in live_payload.pop("message")
+  assert "tool_result_read" not in prior_payload.pop("message")
   assert live_payload == prior_payload
   assert _CUT_PREFIX in live_entry["content"]
   (publication,) = publications
@@ -640,10 +650,10 @@ def test_report_door_receipt_omits_source_map_instruction_and_artifact_path(tmp_
       # refs; the receipt keeps the typed facts (code, field, refs), never the prose
       # message with its "source-map ref" instruction or the next_call.
       "findings": [
-        {"field": "sources", "code": "quote_not_found",
+        {"field": "sources", "code": "quote_not_found", "source_refs": ["S1515"],
          "message": "source-map ref S1515 quote was not found in the verified handle text",
          "next_call": {"tool_name": "thesis_read", "arguments": {}}},
-        {"field": "sources", "code": "quote_not_found",
+        {"field": "sources", "code": "quote_not_found", "source_refs": ["S1514"],
          "message": "source-map ref S1514 quote was not found in the verified handle text",
          "next_call": {"tool_name": "thesis_read", "arguments": {}}},
         {"field": "thesis_projection.thesis", "code": "field_withheld",
@@ -711,3 +721,239 @@ def test_report_door_receipt_omits_source_map_instruction_and_artifact_path(tmp_
   assert receipt["artifact_id"] == payload["artifact_id"]
   assert "/" not in receipt["artifact_id"]
   assert "citation_degradation_warnings" not in receipt
+
+
+def _compact_report_receipt(findings: list, tmp_path) -> dict:
+  payload = {"status": "applied", "verdict": {"verdict": "HIGH_QUALITY", "findings": findings}}
+  entry = {"type": "tool_result", "tool_use_id": "tool-bq", "content": json.dumps(payload)}
+  live_entry, _ = compact_model_tool_result_entry(
+    entry,
+    tool_name="fms_report_business_quality_assessment",
+    spill_dir_provider=lambda: str(tmp_path),
+    log_session_id="sess-report",
+    logger=_NullLogger(),
+  )
+  return json.loads(live_entry["content"])
+
+
+def test_report_receipt_never_reads_source_refs_out_of_finding_prose(tmp_path) -> None:
+  receipt = _compact_report_receipt(
+    [
+      {"field": "sources", "code": "source_ref_not_registered",
+       "message": "[S15] the model quoted [S33] in its reasoning names no sources[] entry"},
+    ],
+    tmp_path,
+  )
+  assert receipt["findings"] == [{"code": "source_ref_not_registered", "field": "sources"}]
+
+
+def test_report_receipt_cut_keeps_errors_severity_and_reports_the_total(tmp_path) -> None:
+  infos = [{"field": "x", "code": "note", "severity": "info"} for _ in range(50)]
+  errors = [{"field": "y", "code": "bad", "severity": "error"} for _ in range(10)]
+  receipt = _compact_report_receipt(infos + errors, tmp_path)
+  assert len(receipt["findings"]) == 50
+  assert [row["code"] for row in receipt["findings"][:10]] == ["bad"] * 10
+  assert all(row["severity"] in {"error", "info"} for row in receipt["findings"])
+  assert receipt["findings_total"] == 60
+
+
+def test_report_receipt_uncut_findings_carry_no_total(tmp_path) -> None:
+  receipt = _compact_report_receipt([{"field": "x", "code": "note"}], tmp_path)
+  assert "findings_total" not in receipt
+
+
+def _compact_report_payload(payload: dict, tmp_path) -> dict:
+  entry = {"type": "tool_result", "tool_use_id": "tool-report", "content": json.dumps(payload)}
+  live_entry, durable_entry = compact_model_tool_result_entry(
+    entry,
+    tool_name="fms_report_allocation_review",
+    spill_dir_provider=lambda: str(tmp_path),
+    log_session_id="sess-report",
+    logger=_NullLogger(),
+  )
+  assert live_entry == durable_entry
+  return json.loads(live_entry["content"])
+
+
+def test_report_receipt_of_an_unadmitted_noop_keeps_the_retry_contract(tmp_path) -> None:
+  sent = {"ticker": "NVDA", "note": "incomplete"}
+  repair = {"tool_name": "get_forecast_assumptions_context", "arguments": {"research_file_id": 11}}
+  retry = {"tool_name": "fms_report_allocation_review", "arguments": {"judgment": sent}}
+  receipt = _compact_report_payload(
+    {
+      "status": "noop",
+      "error": None,
+      "ticker": "NVDA",
+      "next_call": retry,
+      "argument_skeleton": {"judgment": sent},
+      "data": {
+        "example_available": False,
+        "fix": "Retry fms_report_allocation_review with a complete judgment object.",
+      },
+      "next_actions": [repair, "Name the missing fields before retrying."],
+      "verdict": None,
+      "verdict_echo": None,
+    },
+    tmp_path,
+  )
+  assert receipt["status"] == "noop"
+  assert receipt["next_call"] == retry
+  assert receipt["argument_skeleton"] == {"judgment": sent}
+  assert receipt["fix"] == "Retry fms_report_allocation_review with a complete judgment object."
+  assert receipt["next_actions"] == [repair, "Name the missing fields before retrying."]
+
+
+def test_report_receipt_of_a_verdictless_blocked_disposition_keeps_it(tmp_path) -> None:
+  echo = {
+    "verdict": None,
+    "confidence": "LOW",
+    "composite": None,
+    "disposition": {
+      "status": "blocked",
+      "reason": "no admitted source covers the segment",
+      "data_gaps": ["segment revenue"],
+      "recommendation": "Collect the segment filing first.",
+      "internal_note": "not part of the receipt",
+    },
+  }
+  receipt = _compact_report_payload(
+    {
+      "status": "noop",
+      "error": None,
+      "artifact_ref": "artifacts/NVDA/allocation-review/2026-11-05T01.json",
+      "verdict": copy.deepcopy(echo),
+      "verdict_echo": echo,
+    },
+    tmp_path,
+  )
+  assert receipt["status"] == "noop"
+  assert receipt["confidence"] == "LOW"
+  assert receipt["disposition"] == {
+    "status": "blocked",
+    "reason": "no admitted source covers the segment",
+    "data_gaps": ["segment revenue"],
+    "recommendation": "Collect the segment filing first.",
+  }
+  assert "artifacts/" not in json.dumps(receipt)
+
+
+@pytest.mark.parametrize("retained_has_mark", [False, True])
+def test_rendered_copy_mark_is_consumed_without_mutation_or_durable_leak(retained_has_mark):
+  content = "row 123 [S67]\n" * 6000 + "next_call: page 2"
+  live_input = {
+    "type": "tool_result", "content": content + " live only",
+    RENDERED_MODEL_COPY_MARK: True,
+  }
+  retained_input = {
+    "type": "tool_result", "content": content + " boundary projected",
+    RENDERED_MODEL_COPY_MARK: True,
+  }
+  if not retained_has_mark:
+    del retained_input[RENDERED_MODEL_COPY_MARK]
+  before = copy.deepcopy((live_input, retained_input))
+  logger = SimpleNamespace(info=lambda *args, **kwargs: None)
+  live, durable = compact_model_tool_result_entry(
+    live_input, tool_name="anything", log_session_id="test", logger=logger,
+    retained_entry=retained_input, max_chars=1000,
+  )
+  assert live is not live_input and durable is not retained_input
+  assert live["content"] == live_input["content"]
+  assert durable["content"] == retained_input["content"]
+  assert RENDERED_MODEL_COPY_MARK not in live
+  assert RENDERED_MODEL_COPY_MARK not in durable
+  assert (live_input, retained_input) == before
+
+
+@pytest.mark.parametrize("mark", [None, False, 1, "true", {}, []])
+def test_only_exact_rendered_mark_preserves_whole_content(mark):
+  entry = {"type": "tool_result", "content": "row 123 [S67]\n" * 6000}
+  if mark is not None:
+    entry[RENDERED_MODEL_COPY_MARK] = mark
+  before = copy.deepcopy(entry)
+  logger = SimpleNamespace(info=lambda *args, **kwargs: None)
+  live, _ = compact_model_tool_result_entry(
+    entry, tool_name="read_statement", log_session_id="test", logger=logger,
+    max_chars=1000,
+  )
+  assert len(live["content"]) <= 1000
+  assert live["content"] != entry["content"]
+  assert RENDERED_MODEL_COPY_MARK not in live
+  assert entry == before
+
+
+def _source_envelope_over_the_frame() -> dict:
+  # One source row is ~1 KiB, so one row per KiB of the frame outgrows it.
+  row_count = AUTONOMOUS_EVENT_CHANNEL_MAX_FRAME_BYTES // 1024 + 1
+  rows = [
+    {"index": index, "document_id": f"filing-{index}", "excerpt": "e" * 1024}
+    for index in range(1, row_count + 1)
+  ]
+  return {
+    "type": "source_envelope",
+    "_event_only": True,
+    "sources_for_call": rows[-75:],
+    "fresh_sources": rows[-75:],
+    "registry_snapshot": rows,
+  }
+
+
+def _tool_call_complete(result: dict, blocks: list) -> dict:
+  return {
+    "type": "tool_call_complete",
+    "tool_name": "read_statement",
+    "result": result,
+    "final_tool_result_blocks": blocks,
+  }
+
+
+@pytest.mark.parametrize("mark", [True, False])
+def test_uncompacted_model_copy_over_the_frame_streams_whole(mark):
+  # A rendered bounded read (exact mark) and an entry whose stray mark is only
+  # removed both come back as distinct dicts holding the result's own plain
+  # text; the citation envelope alone outgrows the frame.
+  rendered = "Revenue FY2025 1,234.5 USD millions [S67]\n" * 400
+  entry = {"type": "tool_result", "tool_use_id": "tool-1", "content": rendered}
+  entry[RENDERED_MODEL_COPY_MARK] = mark
+  logger = SimpleNamespace(info=lambda *args, **kwargs: None)
+  live, durable = compact_model_tool_result_entry(
+    entry, tool_name="read_statement", log_session_id="test", logger=logger,
+  )
+  assert live is not entry
+  assert live["content"] == rendered
+  event = _tool_call_complete(
+    {"status": "success", "rows": [{"label": "Revenue", "value": 1234.5}]},
+    [dict(durable), _source_envelope_over_the_frame()],
+  )
+  assert not autonomous_event_fits_frame(event)
+
+  streamed = project_tool_call_complete_for_stream(event, result_entry=entry, live_entry=live)
+
+  assert streamed is event
+  assert streamed["final_tool_result_blocks"][0]["content"] == rendered
+
+
+def test_compacted_model_copy_over_the_frame_still_projects_the_result():
+  result = {"status": "success", "blob": "b" * (AUTONOMOUS_EVENT_CHANNEL_MAX_FRAME_BYTES + 1)}
+  entry = {"type": "tool_result", "tool_use_id": "tool-1", "content": json.dumps(result)}
+  logger = SimpleNamespace(info=lambda *args, **kwargs: None)
+  live, _ = compact_model_tool_result_entry(
+    entry, tool_name="lookup", log_session_id="test", logger=logger, max_chars=MAX_CHARS,
+  )
+  event = _tool_call_complete(result, [])
+  assert not autonomous_event_fits_frame(event)
+
+  streamed = project_tool_call_complete_for_stream(event, result_entry=entry, live_entry=live)
+
+  assert autonomous_event_fits_frame(streamed)
+  assert streamed["result"]["_runner_truncated"] is True
+  assert streamed["result"]["original_chars"] == len(entry["content"])
+  assert streamed["result"]["status"] == "success"
+
+
+def test_compacted_model_copy_that_is_not_json_fails_loudly():
+  entry = {"type": "tool_result", "tool_use_id": "tool-1", "content": "x" * 100}
+  live = dict(entry, content="{not json")
+  event = _tool_call_complete({"status": "success"}, [_source_envelope_over_the_frame()])
+
+  with pytest.raises(json.JSONDecodeError):
+    project_tool_call_complete_for_stream(event, result_entry=entry, live_entry=live)

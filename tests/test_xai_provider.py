@@ -446,8 +446,8 @@ def test_non_string_event_code_is_not_stringified_into_error_code() -> None:
 @pytest.mark.parametrize(
   ("model_id", "expected_window", "expected_trigger"),
   [
-    ("grok-4.5", 500_000, 160_000),
-    ("grok-4.6", 500_000, 160_000),
+    ("grok-4.5", 500_000, 425_000),
+    ("grok-4.6", 500_000, 425_000),
   ],
 )
 def test_xai_windows_come_from_the_authority_entry(model_id: str, expected_window: int, expected_trigger: int) -> None:

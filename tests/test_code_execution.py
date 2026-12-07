@@ -1,6 +1,7 @@
 from gateway_test_support.autonomous_launch_test_support import TEST_CAPABILITY_BIND
 import asyncio
 import json
+import logging
 import shutil
 import sys
 from pathlib import Path
@@ -29,7 +30,7 @@ from agent_gateway.mcp_client import McpClientManager
 from agent_gateway.event_log import EventLog
 from agent_gateway.runner import ToolResultContext
 from agent_gateway.secret_boundary import REDACTED_SECRET, SecretBoundary
-from agent_gateway.task_registry import TASK_NOTIFICATION_INLINE_PAYLOAD_MAX_BYTES, TaskState
+from agent_gateway.task_registry import TASK_NOTIFICATION_INLINE_PAYLOAD_MAX_BYTES, TaskNotification, TaskState
 from agent_gateway.tool_dispatcher_helpers import ToolResult
 from agent_gateway.tool_result_spill import SpillCapabilities, SpillSink, resolve_spill_producer
 from tests.host_timing_test_support import harness_wait_seconds
@@ -842,6 +843,55 @@ def test_code_execute_background_result_is_the_bounded_model_projection(tmp_path
   asyncio.run(_run_test())
 
 
+@pytest.mark.parametrize("stdout", ['"' * 60_000, "&<" * 30_000], ids=["quotes", "ampersands-and-angles"])
+def test_code_job_model_result_fits_the_registry_escaped_byte_bound(tmp_path: Path, stdout: str) -> None:
+  runner = _job_runner(spill_dir=tmp_path)
+  model_result = _code_job_model_result(runner, "ce_escaped", {"status": "ok", "stdout": stdout})
+
+  notification = TaskNotification(
+    task_id="ce_escaped",
+    agent_name=None,
+    event="completed",
+    summary="done",
+    timestamp=0.0,
+    payload=model_result,
+  )
+  inline_payload, omission_reason = notification.inline_payload()
+  assert omission_reason is None
+  assert inline_payload is not None
+  assert json.loads(inline_payload) == model_result
+  assert model_result["_runner_truncated"] is True
+  spill_sink = runner._spill_dir_provider
+  assert spill_sink is not None
+  spill_root = resolve_spill_producer(spill_sink, model_result["spill_ref"])
+  assert spill_root is not None
+  spill_filename = model_result["spill_ref"].split(":")[2]
+  spilled_result = json.loads((spill_root / spill_filename).read_text(encoding="utf-8"))
+  assert spilled_result["stdout"] == stdout
+
+
+def test_code_job_model_result_hands_an_unmeasurable_result_to_the_registry(tmp_path: Path) -> None:
+  runner = _job_runner(spill_dir=tmp_path)
+  # A displayed non-finite float survives the result's default=str dump as a bare NaN token,
+  # which the registry's strict measure refuses; the helper must not refuse it first.
+  result = {"status": "ok", "stdout": "x", "displays": [{"application/json": {"ratio": float("nan")}}]}
+
+  model_result = _code_job_model_result(runner, "ce_nan", result)
+
+  assert model_result["status"] == "ok"
+  notification = TaskNotification(
+    task_id="ce_nan",
+    agent_name=None,
+    event="completed",
+    summary="done",
+    timestamp=0.0,
+    payload=model_result,
+  )
+  inline_payload, omission_reason = notification.inline_payload()
+  assert inline_payload is None
+  assert omission_reason == "non_json_payload"
+
+
 def test_code_job_model_result_and_spill_never_carry_the_runner_secret(tmp_path: Path) -> None:
   secret = "CUSTOM-ACTIVE-CREDENTIAL-CODE-JOB-8f21d7"
   runner = _job_runner(spill_dir=tmp_path, auth_config={"api_key": secret})
@@ -962,7 +1012,7 @@ def test_cleanup_code_execution_kills_its_cells_jobs_without_a_live_turn(
     ]
 
     # Session expiry and autonomous teardown run cleanup with no live turn.
-    session.active_turn = None
+    assert session.active_turn is None
     work_dir = Path(session.code_execution_work_dir or "")
     at_removal: list[tuple[Any, Any]] = []
     rmtree = shutil.rmtree
@@ -1133,3 +1183,406 @@ def test_docker_availability_probe_memoises_per_image_within_ttl(monkeypatch) ->
     assert probed_images == ["ready:latest", "missing:latest", "missing:latest", "missing:latest"]
   finally:
     clear_docker_availability_cache()
+
+
+def test_docker_process_launch_enforces_hardened_container_flags(
+  tmp_path: Path,
+  monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  from agent_gateway.code_execution._backends import _docker as docker_mod
+
+  captured_commands: list[tuple[str, ...]] = []
+  ro_mount = tmp_path / "artifacts"
+  ro_mount.mkdir()
+  work_dir = tmp_path / "work"
+  work_dir.mkdir()
+
+  async def fake_docker_exec(*args: str, check: bool = True) -> tuple[int, str, str]:
+    del check
+    captured_commands.append(args)
+    if args and args[0] == "create":
+      return 0, "cid-hardened-123\n", ""
+    return 0, "", ""
+
+  class _FakeProc:
+    returncode: int | None = 0
+    stdin = None
+    stdout = None
+    stderr = None
+
+    async def wait(self) -> int:
+      return 0
+
+  async def fake_create_subprocess_exec(*_args, **_kwargs):
+    return _FakeProc()
+
+  monkeypatch.setattr(docker_mod, "_docker_exec", fake_docker_exec)
+  monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_create_subprocess_exec)
+
+  async def _run() -> None:
+    proc = docker_mod._DockerProcess(
+      str(work_dir),
+      "hank-code-exec:test",
+      readonly_mounts=(str(ro_mount),),
+    )
+    await proc.start({})
+    await proc.aclose()
+
+  asyncio.run(_run())
+
+  create_argv = list(captured_commands[0])
+  assert create_argv[0] == "create"
+  assert create_argv[create_argv.index("--network") + 1] == "none"
+  assert create_argv[create_argv.index("--cap-drop") + 1] == "ALL"
+  assert create_argv[create_argv.index("--security-opt") + 1] == "no-new-privileges:true"
+  assert create_argv[create_argv.index("--pids-limit") + 1] == "128"
+  assert "--read-only" in create_argv
+  assert create_argv[create_argv.index("--tmpfs") + 1] == "/tmp:rw,noexec,nosuid,size=64m,mode=1777"
+  user_spec = create_argv[create_argv.index("--user") + 1]
+  assert user_spec != "0:0" and ":" in user_spec
+  assert "HOME=/workspace" in create_argv
+  assert f"{ro_mount.resolve()}:{ro_mount.resolve()}:ro" in create_argv
+  assert any(cmd[:2] == ("rm", "-f") and "cid-hardened-123" in cmd for cmd in captured_commands)
+
+
+def test_docker_process_rejects_empty_image_and_unsafe_work_dir(tmp_path: Path) -> None:
+  from agent_gateway.code_execution._backends import _docker as docker_mod
+
+  work_dir = tmp_path / "work"
+  work_dir.mkdir()
+  symlink_dir = tmp_path / "work-link"
+  symlink_dir.symlink_to(work_dir)
+
+  async def _run() -> None:
+    for bad_dir, bad_image in (
+      (str(work_dir), "   "),
+      ("", "hank-code-exec:test"),
+      ("/", "hank-code-exec:test"),
+      (str(tmp_path / "missing"), "hank-code-exec:test"),
+      (str(symlink_dir), "hank-code-exec:test"),
+    ):
+      proc = docker_mod._DockerProcess(bad_dir, bad_image)
+      with pytest.raises(ValueError):
+        await proc.start({})
+
+  asyncio.run(_run())
+
+
+def test_docker_process_rejects_invalid_inputs_and_aclose_without_docker_binary(
+  tmp_path: Path,
+  monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  from agent_gateway.code_execution._backends import _docker as docker_mod
+
+  monkeypatch.setenv("PATH", "")
+  calls: list[tuple[str, ...]] = []
+  real_docker_exec = docker_mod._docker_exec
+
+  async def spy_docker_exec(*args: str, check: bool = True) -> tuple[int, str, str]:
+    calls.append(args)
+    return await real_docker_exec(*args, check=check)
+
+  monkeypatch.setattr(docker_mod, "_docker_exec", spy_docker_exec)
+
+  work_dir = tmp_path / "work"
+  work_dir.mkdir()
+  symlink_dir = tmp_path / "work-link"
+  symlink_dir.symlink_to(work_dir)
+
+  async def _run() -> None:
+    for bad_dir, bad_image in (
+      (str(work_dir), "   "),
+      ("", "hank-code-exec:test"),
+      ("/", "hank-code-exec:test"),
+      (str(tmp_path / "missing"), "hank-code-exec:test"),
+      (str(symlink_dir), "hank-code-exec:test"),
+    ):
+      proc = docker_mod._DockerProcess(bad_dir, bad_image)
+      with pytest.raises(ValueError):
+        await proc.start({})
+      assert proc._create_attempted is False
+      assert proc._removed is False
+
+    unstarted = docker_mod._DockerProcess(str(work_dir), "hank-code-exec:test")
+    await unstarted.aclose()
+    assert unstarted._create_attempted is False
+    assert unstarted._removed is False
+
+  asyncio.run(_run())
+  assert calls == []
+
+
+def _install_fake_docker_runtime(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, ...]]:
+  from agent_gateway.code_execution._backends import _docker as docker_mod
+  from agent_gateway.code_execution._frame_codec import decode_frame, encode_frame
+
+  captured_commands: list[tuple[str, ...]] = []
+  next_cid = [0]
+
+  async def fake_docker_exec(*args: str, check: bool = True) -> tuple[int, str, str]:
+    del check
+    captured_commands.append(args)
+    if args and args[0] == "create":
+      next_cid[0] += 1
+      return 0, f"cid-session-{next_cid[0]}\n", ""
+    if args and args[0] == "wait":
+      return 0, "0\n", ""
+    return 0, "", ""
+
+  class _FakeStdin:
+    def __init__(self, stdout_reader: asyncio.StreamReader) -> None:
+      self._stdout = stdout_reader
+      self._buffer = bytearray()
+      self._closed = False
+
+    def write(self, data: bytes) -> None:
+      self._buffer.extend(data)
+      while b"\n" in self._buffer:
+        line, _, rest = self._buffer.partition(b"\n")
+        self._buffer = bytearray(rest)
+        frame = decode_frame(bytes(line))
+        if frame.get("type") == "cell":
+          cell_id = frame["id"]
+          self._stdout.feed_data(encode_frame({"type": "started", "id": cell_id}))
+          self._stdout.feed_data(encode_frame({"type": "stdout", "id": cell_id, "text": "cell-ok\n"}))
+          self._stdout.feed_data(encode_frame({
+            "type": "done", "id": cell_id, "return_code": 0, "error": None, "compute_ms": 1,
+          }))
+
+    async def drain(self) -> None:
+      return None
+
+    def close(self) -> None:
+      self._closed = True
+
+    def is_closing(self) -> bool:
+      return self._closed
+
+    async def wait_closed(self) -> None:
+      return None
+
+  class _FakeAttachedProcess:
+    def __init__(self) -> None:
+      self.returncode: int | None = None
+      self.stdout = asyncio.StreamReader()
+      self.stderr = asyncio.StreamReader()
+      self.stderr.feed_eof()
+      self.stdin = _FakeStdin(self.stdout)
+
+    def kill(self) -> None:
+      self.returncode = -9
+      self.stdout.feed_eof()
+
+    async def wait(self) -> int:
+      if self.returncode is None:
+        self.returncode = 0
+        self.stdout.feed_eof()
+      return self.returncode
+
+  real_create_subprocess_exec = asyncio.create_subprocess_exec
+
+  async def fake_create_subprocess_exec(*args: object, **kwargs: object):
+    if args[:3] == ("docker", "start", "--attach"):
+      return _FakeAttachedProcess()
+    return await real_create_subprocess_exec(*args, **kwargs)  # type: ignore[arg-type]
+
+  monkeypatch.setattr(docker_mod, "_docker_exec", fake_docker_exec)
+  monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_create_subprocess_exec)
+  monkeypatch.setattr(docker_mod.DockerBackend, "unavailable_reason", lambda _self: None)
+  clear_docker_availability_cache()
+  return captured_commands
+
+
+def test_docker_container_survives_cell_and_is_removed_on_session_expiry(
+  tmp_path: Path,
+  monkeypatch: pytest.MonkeyPatch,
+  caplog: pytest.LogCaptureFixture,
+) -> None:
+  captured_commands = _install_fake_docker_runtime(monkeypatch)
+  ro_mount = tmp_path / "artifacts"
+  ro_mount.mkdir()
+  work_root = tmp_path / "work-root"
+  work_root.mkdir()
+
+  async def _run() -> None:
+    store = SessionStore(ttl=3600)
+    store.add_on_final_expiry(cleanup_code_execution)
+    session = store.create_session(api_key_hash="hash", user_id="alice")
+    bundle = build_code_execution(
+      session,
+      config=CodeExecutionConfig(
+        placement="docker",
+        docker_image="hank-code-exec:test",
+        readonly_mounts=(str(ro_mount),),
+        work_dir_root=str(work_root),
+      ),
+    )
+
+    first_res, first_err = await _dispatch_bundle_tool(session, bundle, "code_execute", {"code": "print(1)"})
+    second_res, second_err = await _dispatch_bundle_tool(session, bundle, "code_execute", {"code": "print(2)"})
+    assert first_err is None and first_res is not None
+    assert second_err is None and second_res is not None
+    assert first_res["stdout"] == "cell-ok\n"
+    assert second_res["stdout"] == "cell-ok\n"
+
+    # Container is created once and persists across cells while the session stays open.
+    create_calls = [cmd for cmd in captured_commands if cmd and cmd[0] == "create"]
+    assert len(create_calls) == 1
+    assert "--read-only" in create_calls[0]
+    assert "--cap-drop" in create_calls[0] and "ALL" in create_calls[0]
+    assert "--user" in create_calls[0]
+    assert f"{ro_mount.resolve()}:{ro_mount.resolve()}:ro" in create_calls[0]
+    assert not any(cmd and cmd[0] == "rm" for cmd in captured_commands)
+
+    work_dir = session.code_execution_work_dir
+    assert work_dir is not None and Path(work_dir).is_dir()
+    assert "docker" in session.code_execution_kernels
+
+    await store.expire_session_async(session.session_id)
+    assert ("rm", "-f", "cid-session-1") in captured_commands
+    assert session.code_execution_kernels == {}
+    assert session.code_execution_work_dir is None
+    assert not Path(work_dir).exists()
+
+  try:
+    with caplog.at_level(logging.WARNING, logger="agent_gateway.code_execution._cleanup"):
+      asyncio.run(_run())
+  finally:
+    clear_docker_availability_cache()
+  assert not any(
+    "code_execute session resource close failed" in record.getMessage()
+    for record in caplog.records
+  )
+
+
+def test_gateway_app_expiry_and_shutdown_drain_docker_containers(
+  tmp_path: Path,
+  monkeypatch: pytest.MonkeyPatch,
+  caplog: pytest.LogCaptureFixture,
+) -> None:
+  from agent_gateway.server import ChatRuntime, GatewayServerConfig, create_gateway_app
+  from model_authority.current import INITIAL_MODEL_REGISTRY, INITIAL_MODEL_SELECTION_POLICY
+
+  captured_commands = _install_fake_docker_runtime(monkeypatch)
+  work_root = tmp_path / "work-root"
+  work_root.mkdir()
+
+  async def _build_chat_runtime(_session, request, _channel, _auth_manager, *, storage_root: Path | None = None):
+    _ = storage_root
+    return ChatRuntime(
+      system_prompt="test",
+      build_runner=lambda _event_log, _session_id, _started_at: None,  # type: ignore[arg-type,return-value]
+      capability_execution=request.capability_execution,
+    )
+
+  app = create_gateway_app(
+    GatewayServerConfig(
+      jwt_secret="code-exec-drain-test-secret-0123456789",
+      valid_api_keys={"test-key"},
+      tenant_id="test-product",
+      model_registry=INITIAL_MODEL_REGISTRY,
+      model_selection_policy=INITIAL_MODEL_SELECTION_POLICY,
+      build_chat_runtime=_build_chat_runtime,
+    )
+  )
+
+  async def _run() -> None:
+    async with app.router.lifespan_context(app):
+      store: SessionStore = app.state.auth.session_store
+      s1 = store.create_session(api_key_hash="hash-1", user_id="alice")
+      s2 = store.create_session(api_key_hash="hash-2", user_id="bob")
+      cfg = CodeExecutionConfig(
+        placement="docker",
+        docker_image="hank-code-exec:test",
+        work_dir_root=str(work_root),
+      )
+      b1 = build_code_execution(s1, config=cfg)
+      b2 = build_code_execution(s2, config=cfg)
+
+      res1, err1 = await _dispatch_bundle_tool(s1, b1, "code_execute", {"code": "print('s1')"})
+      res2, err2 = await _dispatch_bundle_tool(s2, b2, "code_execute", {"code": "print('s2')"})
+      assert err1 is None and res1 is not None
+      assert err2 is None and res2 is not None
+      assert not any(cmd and cmd[0] == "rm" for cmd in captured_commands)
+
+      # Explicit session expiry triggers cleanup_code_execution for s1 only.
+      await store.expire_session_async(s1.session_id)
+      assert ("rm", "-f", "cid-session-1") in captured_commands
+      assert ("rm", "-f", "cid-session-2") not in captured_commands
+      assert s1.code_execution_kernels == {}
+      assert "docker" in s2.code_execution_kernels
+      s2_work_dir = s2.code_execution_work_dir
+      assert s2_work_dir is not None and Path(s2_work_dir).is_dir()
+
+    # Lifespan teardown drains remaining active session s2 via _drain_code_execution_on_shutdown.
+    assert ("rm", "-f", "cid-session-2") in captured_commands
+    assert s2.code_execution_kernels == {}
+    assert s2.code_execution_work_dir is None
+    assert not Path(s2_work_dir).exists()
+
+  try:
+    with caplog.at_level(logging.WARNING, logger="agent_gateway.code_execution._cleanup"):
+      asyncio.run(_run())
+  finally:
+    clear_docker_availability_cache()
+  assert not any(
+    "code_execute session resource close failed" in record.getMessage()
+    for record in caplog.records
+  )
+
+
+def test_failed_docker_remove_retains_custody_and_retries_on_next_cleanup(
+  tmp_path: Path,
+  monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  """gw-F6: a failed docker rm -f during session teardown must retain container custody for retry."""
+  from agent_gateway.code_execution._backends import _docker as docker_mod
+  from agent_gateway.code_execution._backends._kernel import KernelState
+  from agent_gateway.session import GatewaySession
+
+  rm_calls: list[tuple[str, ...]] = []
+  daemon_up = False
+
+  async def fake_docker_exec(*args: str, check: bool = True) -> tuple[int, str, str]:
+    del check
+    rm_calls.append(args)
+    if not daemon_up:
+      return 1, "", "Cannot connect to the Docker daemon"
+    return 0, "", ""
+
+  monkeypatch.setattr(docker_mod, "_docker_exec", fake_docker_exec)
+
+  async def _run() -> None:
+    nonlocal daemon_up
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    proc = docker_mod._DockerProcess(str(work_dir), "hank-code-exec:test")
+    proc._create_attempted = True
+    proc.container_id = "cid-orphan-f6"
+
+    kernel = KernelState()
+    kernel.runner = proc
+    session = GatewaySession(
+      session_id="sess-f6",
+      api_key_hash="hash",
+      created_at=1,
+      expires_at=2,
+      user_id="alice",
+      user_email="alice@example.com",
+    )
+    session.code_execution_kernels["docker"] = kernel
+    session.code_execution_work_dir = str(work_dir)
+
+    # 1. First cleanup: docker daemon is down -> rm -f fails; kernel is closed & unusable,
+    #    but custody of cid-orphan-f6 is retained rather than dropped.
+    await cleanup_code_execution(session)
+    assert kernel.closed is True
+    assert kernel.runner is None
+    assert rm_calls == [("rm", "-f", "cid-orphan-f6")]
+
+    # 2. Docker daemon recovers; a repeat cleanup retries and confirms removal of cid-orphan-f6.
+    daemon_up = True
+    await cleanup_code_execution(session)
+    assert rm_calls == [("rm", "-f", "cid-orphan-f6"), ("rm", "-f", "cid-orphan-f6")]
+
+  asyncio.run(_run())

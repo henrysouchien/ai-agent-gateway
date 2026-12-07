@@ -49,9 +49,10 @@ from typing import Literal
 #: The wrap-up guidance the steer carries after its numbers
 #: (``soft_budget_steer_notice``).
 SOFT_BUDGET_STEER_NOTICE = (
-  "Start wrapping up: finish the step you are on, avoid opening new lines of "
-  "work, and move toward your final answer from the evidence already "
-  "produced. Your tools remain available."
+  "Start wrapping up: finish the step you are on, start nothing new, and write "
+  "your answer from what you have. Say plainly which parts of the request you "
+  "did not get to because you ran out of steps (never another reason), and "
+  "offer to continue them in the next message. Your tools remain available."
 )
 
 
@@ -59,13 +60,15 @@ SOFT_BUDGET_STEER_NOTICE = (
 class SoftBudgetAction:
   """One ladder stage firing.
 
-  ``observed`` is the provider requests completed when the stage fired
-  (turns plus continuation segments); ``threshold`` is always the steer
-  threshold. ``kind`` is always ``"turns"`` and stays on the event for the
-  wire.
+  For ``kind="turns"`` (this ladder), ``observed`` is the provider requests
+  completed when the stage fired (turns plus continuation segments) and
+  ``threshold`` is always the steer threshold. ``kind="spend_usd"`` is the
+  run's dollar spend ceiling (``_observe_provider_request_boundary``):
+  ``observed`` is the USD spent and ``threshold`` the ceiling in USD. ``kind``
+  stays on the event for the wire.
   """
 
-  kind: Literal["turns"]
+  kind: Literal["turns", "spend_usd"]
   stage: Literal["steer", "final", "abort"]
   observed: float
   threshold: float

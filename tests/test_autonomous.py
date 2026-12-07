@@ -16,6 +16,9 @@ if str(PKG_DIR) not in sys.path:
   sys.path.insert(0, str(PKG_DIR))
 
 import agent_gateway.autonomous as autonomous  # noqa: E402
+from functools import partial
+from agent.autonomous.launch_admission import answer_tool_question
+from api.product_tool_registration import product_tool_registration_composition
 from agent_gateway import EventLog  # noqa: E402
 from agent_gateway.events import event_to_dict  # noqa: E402
 from hank_model_transport.multi_user.billing import SessionUsageSummary  # noqa: E402
@@ -1652,6 +1655,14 @@ def test_run_autonomous_skills_dir_registers_send_message_tool_and_builtin_name(
   captured: dict[str, Any] = {}
   skills_dir = tmp_path / "skills"
   skills_dir.mkdir(parents=True, exist_ok=True)
+  tool_answerer = partial(answer_tool_question, catalog=product_tool_registration_composition().catalog, claim_signing_authority=None, storage_root=None, commercial_work_start=None)
+  original_make_handler = autonomous.make_run_agent_handler
+
+  def _record_make_handler(*args: Any, **kwargs: Any):
+    captured["tool_answerer"] = kwargs["tool_answerer"]
+    return original_make_handler(*args, **kwargs)
+
+  monkeypatch.setattr(autonomous, "make_run_agent_handler", _record_make_handler)
 
   from agent_gateway.autonomous_claim_broker import AutonomousClaimSigner
   from agent_gateway.claim_signing_authority import GatewayUserClaimSigner
@@ -1727,6 +1738,8 @@ def test_run_autonomous_skills_dir_registers_send_message_tool_and_builtin_name(
       registry_scope=NoRegistryScope(),
       **_bound_execution(),
       skills_dir=skills_dir,
+      agent_type="analyst",
+      tool_answerer=tool_answerer,
       **_raw_capability_execution_resolver(
         capability_execution_resolver=stub_capability_execution_resolver(run_mode="autonomous"),
       ),
@@ -1741,6 +1754,48 @@ def test_run_autonomous_skills_dir_registers_send_message_tool_and_builtin_name(
   assert captured["local_handlers"] >= {"run_agent", "get_background_result", "send_message"}
   assert captured["tool_defs"] >= {"run_agent", "get_background_result", "send_message"}
   assert captured["builtin_tool_names"] >= {"run_agent", "get_background_result", "send_message"}
+  assert captured["tool_answerer"] is tool_answerer
+
+
+@pytest.mark.parametrize("missing", ["tool_answerer", "agent_type"])
+@pytest.mark.parametrize("source", ["skills_dir", "operation_catalog"])
+def test_run_autonomous_requires_authority_for_automatic_run_agent(
+  tmp_path: Path,
+  source: str,
+  missing: str,
+) -> None:
+  from agent_gateway.admission import AgentTypeRequired, ToolAnswererRequired
+  from agent_gateway.skills import SkillLoader
+  from gateway_test_support.capability_execution_test_support import stub_capability_execution_resolver
+
+  skills_dir = tmp_path / "skills"
+  skills_dir.mkdir()
+  options: dict[str, Any] = (
+    {"skills_dir": skills_dir}
+    if source == "skills_dir"
+    else {"operation_catalog": SkillLoader(skills_dir)}
+  )
+  expected_error: type[ValueError]
+  if missing == "tool_answerer":
+    options["agent_type"] = "analyst"
+    expected_error = ToolAnswererRequired
+  else:
+    options["tool_answerer"] = partial(answer_tool_question, catalog=product_tool_registration_composition().catalog, claim_signing_authority=None, storage_root=None, commercial_work_start=None)
+    expected_error = AgentTypeRequired
+  with pytest.raises(expected_error):
+    _run(
+      autonomous.run_autonomous(
+        "You are helpful.",
+        "Run the task.",
+        registry_scope=NoRegistryScope(),
+        **_bound_execution(),
+        **options,
+        capability_execution_resolver=stub_capability_execution_resolver(run_mode="autonomous"),
+        user_id="alice",
+        billing_mode="byok",
+        rate_table_version="unknown",
+      )
+    )
 
 
 def test_run_autonomous_forwards_the_admitted_claim_signer(
@@ -1819,6 +1874,8 @@ def test_run_autonomous_refuses_child_surface_without_capability_resolver(
         registry_scope=NoRegistryScope(),
         **_bound_execution(),
         skills_dir=skills_dir,
+        agent_type="analyst",
+        tool_answerer=partial(answer_tool_question, catalog=product_tool_registration_composition().catalog, claim_signing_authority=None, storage_root=None, commercial_work_start=None),
         user_id="alice",
         billing_mode="byok",
         rate_table_version="unknown",
@@ -1931,6 +1988,8 @@ def test_run_autonomous_pairs_prebound_execution_with_explicit_resolver_for_back
     "System", "Delegate a read.", **authority,
     registry_scope=NoRegistryScope(),
     skills_dir=skills_dir,
+    agent_type="analyst",
+    tool_answerer=partial(answer_tool_question, catalog=product_tool_registration_composition().catalog, claim_signing_authority=None, storage_root=None, commercial_work_start=None),
     capability_execution_resolver=resolver,
     user_id="alice", billing_mode="byok", rate_table_version="unknown",
   ))
@@ -2008,7 +2067,7 @@ def test_run_autonomous_delegated_code_handler_keeps_its_executable_route(
      "input_schema": {"type": "object"}},
   ]
 
-  def bind_code_execution(bundle: CodeExecutionBundle, dispatcher: ToolDispatcher) -> None:
+  def bind_code_execution(bundle: CodeExecutionBundle, dispatcher: ToolDispatcher, tool_source: Any) -> None:
     bundle.bind_dispatcher(
       dispatcher, tool_definitions=dispatcher.get_tool_definitions,
       code_callable=lambda name: name in parent_handlers,
@@ -2064,7 +2123,7 @@ def test_run_autonomous_delegated_code_handler_keeps_its_executable_route(
         get_tool_definitions=lambda: definitions,
         run_context=run_context_for_test(registry_scope=RegistryScope('run', 'test-run', '/tmp/test-store')),
       )
-      bind_code_execution(parent_bundle, parent_dispatcher)
+      bind_code_execution(parent_bundle, parent_dispatcher, None)
       result, error = await parent_dispatcher.dispatch(
         "parent-cell", "code_execute", {
           "code": "print([row['name'] for row in hank.search('parent_read')])",
@@ -2087,6 +2146,8 @@ def test_run_autonomous_delegated_code_handler_keeps_its_executable_route(
         "System", "Compute.", **authority,
         registry_scope=NoRegistryScope(),
         skills_dir=skills_dir,
+        agent_type="analyst",
+        tool_answerer=partial(answer_tool_question, catalog=product_tool_registration_composition().catalog, claim_signing_authority=None, storage_root=None, commercial_work_start=None),
         tool_handlers=parent_handlers,
         tool_definitions=definitions,
         code_execution_factory=child_factory if use_factory else None,
@@ -2121,16 +2182,13 @@ def test_run_autonomous_delegated_code_handler_keeps_its_executable_route(
     assert captured["child_session"].code_execution_work_dir is None
 
 
-@pytest.mark.parametrize(
-  ("launch_value", "flipped"), [("ask_all", "approve_all"), ("approve_all", "ask_all")],
-)
-def test_run_autonomous_binds_the_approval_settings_at_launch(
+@pytest.mark.parametrize("launch_value", ["ask_all", "approve_all"])
+def test_run_autonomous_keeps_the_approval_settings_its_launch_entry_bound(
   monkeypatch: pytest.MonkeyPatch,
   tmp_path: Path,
   launch_value: str,
-  flipped: str,
 ) -> None:
-  from agent_gateway.run_settings import set_operator_setting
+  from gateway_test_support.approval_policy_test_support import launching_under
   from agent_gateway.single_user_policy import (
     ApprovalSettings,
     current_approval_settings,
@@ -2138,8 +2196,6 @@ def test_run_autonomous_binds_the_approval_settings_at_launch(
   )
   from agent_gateway.task_registry import TaskRegistry
 
-  monkeypatch.setenv("HANK_RUN_SETTINGS_PATH", str(tmp_path / "operator.json"))
-  set_operator_setting("approval_policy", launch_value)
   seen: list[str] = []
 
   class _Runner:
@@ -2147,8 +2203,7 @@ def test_run_autonomous_binds_the_approval_settings_at_launch(
       self._task_registry = TaskRegistry()
 
   async def run_parent(_runner: Any, _log: EventLog, **_kwargs: Any) -> autonomous.RunOutput:
-    # The decision point: the operator file has moved, the run must not.
-    set_operator_setting("approval_policy", flipped)
+    # The decision point: the run reads the pin its launch entry bound.
     seen.append(current_approval_settings().approval_policy)
     return autonomous.RunOutput("done", [], {}, None, False)
 
@@ -2168,16 +2223,50 @@ def test_run_autonomous_binds_the_approval_settings_at_launch(
     )
     return output.response
 
-  assert _run(launch()) == "done"
+  with launching_under(launch_value):  # type: ignore[arg-type]
+    assert _run(launch()) == "done"
   assert seen == [launch_value]
-  assert current_approval_settings().approval_policy == flipped
 
   # Launched under an existing pin (an autonomous child) it keeps that pin,
-  # even though the live file now says otherwise.
+  # even though the tenant's row now says otherwise.
   seen.clear()
   outer = ApprovalSettings.from_record(
-    {"approval_policy": launch_value, "approve_live_orders": False},
+    {"approval_policy": launch_value},
   )
   with pin_approval_settings(outer):
     assert _run(launch()) == "done"
   assert seen == [launch_value]
+
+
+def test_manager_withholds_a_tool_name_two_servers_offer_and_reports_both(
+  tmp_path: Path,
+) -> None:
+  manager = autonomous.McpClientManager(config_path=tmp_path / "mcp.json")
+
+  def _server(name: str, tool_names: list[str]) -> _ServerState:
+    return _ServerState(
+      name=name,
+      **_raw_mcp_session(session=object()),
+      exit_contexts=[],
+      tool_definitions=[
+        {"name": tool, "input_schema": {"type": "object"}} for tool in tool_names
+      ],
+      tool_names=set(tool_names),
+      tool_prefix="",
+      config=None,
+    )
+
+  manager._servers = {
+    "alpha-mcp": _server("alpha-mcp", ["shared_tool", "alpha_only"]),
+    "beta-mcp": _server("beta-mcp", ["shared_tool", "beta_only"]),
+  }
+  manager._apply_collision_filtering(policy_server_for_tool=lambda _name: None)
+
+  assert {d["name"] for d in manager._tool_definitions} == {"alpha_only", "beta_only"}
+  assert manager.get_duplicate_tool_names() == [
+    {"name": "shared_tool", "servers": ["alpha-mcp", "beta-mcp"]}
+  ]
+  assert manager.is_mcp_tool("shared_tool") is False
+  assert manager.get_server_for_tool("shared_tool") is None
+  assert manager.resolve_tool_name("alpha-mcp", "shared_tool") is None
+  assert manager.get_server_for_tool("alpha_only") == "alpha-mcp"

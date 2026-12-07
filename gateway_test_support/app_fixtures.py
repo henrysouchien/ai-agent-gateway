@@ -231,6 +231,7 @@ def make_test_app():
       return ResolverResult(
         user_id=str(payload.user_id or "alice"),
         channel=channel,
+        signed_in_person=channel != "mcp",
         auth_config=AuthConfig.from_dict(bound_auth_config),
         credential_principal="service",
         allow_service_for_interactive=True,

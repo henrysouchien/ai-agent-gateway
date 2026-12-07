@@ -143,8 +143,6 @@ class OperationRuntimePolicy:
   session_inject_servers: frozenset[str]
   tool_packs: tuple[str, ...] = ()
   tool_packs_enabled: bool = True
-  model: str | None = None
-  provider: str | None = None
   effort: Effort | None = None
   initial_message: str | None = None
   delivery_label: str | None = None
@@ -192,8 +190,6 @@ class OperationRuntimePolicy:
           "state_dir must be a canonical relative POSIX path without traversal"
         )
 
-    _require_optional_identifier(self.model, field_name="model")
-    _require_optional_identifier(self.provider, field_name="provider")
     _require_optional_identifier(self.initial_message, field_name="initial_message")
     _require_optional_identifier(self.delivery_label, field_name="delivery_label")
 
@@ -319,10 +315,27 @@ class OperationRefusedError(Exception):
   catalog owns what the code means, the gateway only carries it.
   """
 
-  def __init__(self, *, code: str, message: str) -> None:
+  def __init__(
+    self, *, code: str, message: str, unrouted_here: tuple[str, ...] = (),
+  ) -> None:
     self.code = code
     self.message = message
+    self.unrouted_here = unrouted_here
     super().__init__(message)
+
+
+class RequiredContextMissingError(OperationRefusedError):
+  """A launch lacked context its operation requires; the keys are typed data."""
+
+  def __init__(
+    self,
+    *,
+    code: str,
+    message: str,
+    missing_context_keys: tuple[str, ...],
+  ) -> None:
+    super().__init__(code=code, message=message)
+    self.missing_context_keys = missing_context_keys
 
 
 @runtime_checkable
@@ -345,6 +358,7 @@ __all__ = [
   "MutationMode",
   "OperationRefusedError",
   "OperationRuntimePolicy",
+  "RequiredContextMissingError",
   "ResolvedOperationRuntime",
   "RunMode",
   "SEMANTIC_SCOPES",

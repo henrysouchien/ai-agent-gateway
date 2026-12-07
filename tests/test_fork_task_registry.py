@@ -107,7 +107,7 @@ def _completed_fork_entry(tmp_path: Path, fork_id: str, cost: Decimal | float) -
     completed_at=entry.started_at,
   ))
   registry = TaskRegistry()
-  registry.load_from_events([registration.event, completion.event])
+  registry.load_from_events([registration.event, completion.event], complete=False)
   restored = registry.get(fork_id)
   assert restored is not None
   return restored

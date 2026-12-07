@@ -45,7 +45,7 @@ from model_authority.registry import ModelRegistryEntry
 from model_authority.selection import CapabilityDefault, ProductModelSelectionPolicy, project_tier
 from hank_model_transport.providers import AnthropicProvider, ModelProvider
 from model_authority.rates import load_rate_table
-from .admission import current_parent_context, root_context
+from .admission import AgentTypeRequired, ToolAnswerer, ToolAnswererRequired, current_parent_context, root_context
 from .containment_settings import ContainmentSettings
 from .runner import AgentRunner, ToolResultContext
 from .runtime_spill import build_spill_sink
@@ -57,7 +57,6 @@ from .server import (
   ChatRequest,
   ChatRuntime,
   GatewayServerConfig,
-  _make_request_approval,
   create_gateway_app,
 )
 from .session import AuthManager, GatewaySession, session_owner_user_id
@@ -254,6 +253,8 @@ def create_agent(
   tool_definitions: list[dict[str, Any]] | None = None,
   skills_dir: str | Path | None = None,
   operation_catalog: AgentOperationCatalog | None = None,
+  tool_answerer: ToolAnswerer | None = None,
+  agent_type: str | None = None,
   skills_excluded_tools: set[str] | None = None,
   skill_state_file: str | Path | None = None,
   outputs_dir: str | Path | None = None,
@@ -299,9 +300,12 @@ def create_agent(
   By default it uses the registry's Anthropic model. To switch to the built-in
   OpenAI, ChatGPT Codex, or xAI adapter, pass both the provider name and a
   matching eligible stable `model_key`; alternatively, pass a `ModelProvider`
-  instance that agrees with the selected registry entry. Use
-  `create_gateway_app()` when you need channel-specific runtimes, approval
-  rules for arbitrary tools, or direct control over runner construction.
+  instance that agrees with the selected registry entry.
+
+  An agent made here has no one to ask: a tool `needs_approval` flags is
+  refused with `approval_required` and never run. Use `create_gateway_app()`
+  when a person should approve tools, or when you need channel-specific
+  runtimes or direct control over runner construction.
 
   Args:
     system_prompt: Prompt string, or a list of `(text, should_cache)` blocks for
@@ -345,6 +349,10 @@ def create_agent(
       registered automatically unless you override it yourself.
     operation_catalog: Application-supplied immutable operation catalog for
       new admissions. Mutually exclusive with `skills_dir`.
+    tool_answerer: Application's tool-availability authority, required when
+      this helper constructs `run_agent` for skills or an operation catalog.
+    agent_type: Explicit name in the application's tool defaults, required
+      when this helper constructs `run_agent`; no agent type is inferred.
     skills_excluded_tools: Tool names hidden from spawned sub-agents.
     skill_state_file: Optional JSON file used by callable skills with
       `persist_state: true`. Previous state is injected into the sub-agent
@@ -378,8 +386,9 @@ def create_agent(
       consumption gate run before request-scoped runtime construction.
 
   Returns:
-    A configured FastAPI application exposing session init, chat SSE streaming,
-    tool approval, and health-check routes.
+    A configured FastAPI application exposing session init, chat SSE streaming
+    and health-check routes. Its approval routes have nothing to answer: this
+    agent raises no ask.
 
   Example:
     Minimal server:
@@ -551,6 +560,13 @@ def create_agent(
   operation_source = (
     operation_catalog if operation_catalog is not None else skill_loader
   )
+  if operation_source is not None and "run_agent" not in (tool_handlers or {}) and tool_answerer is None:
+    raise ToolAnswererRequired()
+  if (
+    operation_source is not None and "run_agent" not in (tool_handlers or {})
+    and (agent_type is None or not agent_type.strip())
+  ):
+    raise AgentTypeRequired()
   resolved_session_log_base_dir = (
     _resolve_session_log_base_dir(session_log_base_dir)
     if operation_source is not None
@@ -672,6 +688,7 @@ def create_agent(
       extra_tool_defs.extend(ce_bundle.tool_definitions)
 
     if operation_source is not None and "run_agent" not in local_handlers:
+      assert tool_answerer is not None
       from .sub_agent import (
         make_get_background_result_handler,
         make_get_background_result_tool_def,
@@ -684,6 +701,7 @@ def create_agent(
 
       local_handlers["run_agent"] = make_run_agent_handler(
         runner_ref,
+        tool_answerer=tool_answerer,
         parent_session=session,
         skill_loader=skill_loader,
         operation_catalog=operation_catalog,
@@ -822,7 +840,6 @@ def create_agent(
         profile="chat_embedded",
         local_tool_handlers=local_handlers,
         needs_approval=_needs_approval,
-        request_approval=_make_request_approval(session, event_log),
         event_log=event_log,
         session_id=session_id,
         mcp_session_inject_servers=mcp_session_inject_servers,
@@ -835,6 +852,7 @@ def create_agent(
           session_id=session_id,
           run_id=session_id,
           profile="chat_embedded",
+          profile_name=agent_type,
           registry_scope=NoRegistryScope(),
         ),
         get_tool_definitions=_get_tool_defs,

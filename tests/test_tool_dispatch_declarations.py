@@ -337,3 +337,118 @@ def test_producer_vendor_reader_without_source_rows(result: dict[str, object]) -
   from agent_gateway.tool_dispatch_source_identity import read_source_identities
 
   assert read_source_identities({"kind": "producer_vendor_sources"}, result) == ()
+
+
+def test_resolved_source_handles_reader_covers_typed_and_direct_accessions() -> None:
+  from agent_gateway.tool_dispatch_source_identity import read_source_identities
+
+  descriptor = {"kind": "resolved_source_handles"}
+  assert read_source_identities(descriptor, {"status": "not_found"}) == ()
+  assert read_source_identities(descriptor, {"status": "resolved"}) == ()
+  assert read_source_identities(
+    descriptor,
+    {"status": "resolved", "citation": {"accession": "not-an-accession"}},
+  ) == ()
+
+  typed_identities = read_source_identities(
+    descriptor,
+    {
+      "status": "resolved",
+      "kind": "typed_capture",
+      "capture_kind": "proxy_disclosures",
+      "ticker": "MSCI",
+      "source_handles": [
+        "skip-non-mapping",
+        {"source_id": ""},
+        {
+          "source_id": "edgar:0001108827-26-000010",
+          "producer_locator": "edgar:0001108827-26-000010#sct:Henry Fernandez:2025",
+        },
+        {"source_id": "fmp_transcripts:MSCI_2025-Q4"},
+      ],
+    },
+  )
+  assert typed_identities == (
+    {
+      "document_id": "edgar:0001108827-26-000010",
+      "source_kind": "vendor",
+      "provider": "edgar",
+      "endpoint": "resolve_source",
+      "key_fields": {
+        "source_id": "edgar:0001108827-26-000010",
+        "producer_locator": "edgar:0001108827-26-000010#sct:Henry Fernandez:2025",
+        "capture_kind": "proxy_disclosures",
+        "ticker": "MSCI",
+      },
+      "source_url": "https://www.sec.gov/Archives/edgar/data/1108827/000110882726000010/0001108827-26-000010-index.htm",
+      "section_label": "edgar:0001108827-26-000010#sct:Henry Fernandez:2025",
+    },
+    {
+      "document_id": "fmp_transcripts:MSCI_2025-Q4",
+      "source_kind": "vendor",
+      "provider": "fmp",
+      "endpoint": "resolve_source",
+      "key_fields": {
+        "source_id": "fmp_transcripts:MSCI_2025-Q4",
+        "producer_locator": "fmp_transcripts:MSCI_2025-Q4",
+        "capture_kind": "proxy_disclosures",
+        "ticker": "MSCI",
+      },
+      "source_url": "fmp_transcripts:MSCI_2025-Q4",
+      "section_label": "fmp_transcripts:MSCI_2025-Q4",
+    },
+  )
+
+  minimal_typed = read_source_identities(
+    descriptor,
+    {
+      "status": "resolved",
+      "source_handles": [{"source_id": "edgar:0000000000-26-000001"}],
+    },
+  )
+  assert minimal_typed == (
+    {
+      "document_id": "edgar:0000000000-26-000001",
+      "source_kind": "vendor",
+      "provider": "edgar",
+      "endpoint": "resolve_source",
+      "key_fields": {
+        "source_id": "edgar:0000000000-26-000001",
+        "producer_locator": "edgar:0000000000-26-000001",
+      },
+      "source_url": "https://www.sec.gov/Archives/edgar/data/0/000000000026000001/0000000000-26-000001-index.htm",
+      "section_label": "edgar:0000000000-26-000001",
+    },
+  )
+
+  from_resolved = read_source_identities(
+    descriptor,
+    {
+      "status": "resolved",
+      "kind": "filing_line",
+      "resolved": {"accession": "0001108827-26-000010"},
+    },
+  )
+  assert from_resolved == (
+    {
+      "document_id": "edgar:0001108827-26-000010",
+      "source_kind": "vendor",
+      "provider": "edgar",
+      "endpoint": "resolve_source",
+      "key_fields": {"accession": "0001108827-26-000010", "kind": "filing_line"},
+      "source_url": "https://www.sec.gov/Archives/edgar/data/1108827/000110882726000010/0001108827-26-000010-index.htm",
+      "section_label": "edgar:0001108827-26-000010",
+    },
+  )
+
+  from_citation = read_source_identities(
+    descriptor,
+    {
+      "status": "resolved",
+      "citation": {"accession": "0001108827-26-000011"},
+    },
+  )
+  assert from_citation[0]["key_fields"] == {
+    "accession": "0001108827-26-000011",
+    "kind": "resolved",
+  }

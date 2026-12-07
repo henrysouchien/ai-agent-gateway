@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
@@ -12,12 +13,12 @@ GATEWAY_DIR = Path(__file__).resolve().parents[1]
 if str(GATEWAY_DIR) not in sys.path:
   sys.path.insert(0, str(GATEWAY_DIR))
 
-from agent_gateway.mcp_activation import (  # noqa: E402
+from agent_gateway.mcp_activation import (
+  LoadRecord,
   McpActivationError,
   McpActivationFold,
-  derive_live_surface,
-  live_tool_surface,
 )
+from agent_gateway.tool_definition import OriginatedToolDefinition  # noqa: E402
 
 
 SERVER_CATALOG = {
@@ -41,19 +42,12 @@ class _Profile:
     self.denied_mcp_servers = denied_mcp_servers
 
 
-def _surface(fold, *, profile=None, denied=None):
-  return derive_live_surface(
-    profile=profile,
-    server_catalog=SERVER_CATALOG,
-    activation_fold=fold,
-    denied_mcp_servers=denied,
-  )
 
 
 def test_fold_is_append_only_and_orders_its_records() -> None:
   fold = McpActivationFold()
-  first = fold.record("market-data-mcp", tools=["screen_stocks"], source="load_tools")
-  second = fold.record("market-data-mcp", tools=["compare_peers"], source="load_tools")
+  first = fold.record("market-data-mcp", tools=["screen_stocks"], source="load_tools", definitions=())
+  second = fold.record("market-data-mcp", tools=["compare_peers"], source="load_tools", definitions=())
 
   assert fold.records == (first, second)
   assert fold.activated_servers == frozenset({"market-data-mcp"})
@@ -66,179 +60,219 @@ def test_fold_is_append_only_and_orders_its_records() -> None:
 
 def test_fold_rejects_an_empty_server_id() -> None:
   with pytest.raises(McpActivationError):
-    McpActivationFold().record("   ", tools=["screen_stocks"])
+    McpActivationFold().record(
+      "   ", tools=["screen_stocks"], source="load_tools", definitions=(),
+    )
+
+
+def test_local_loads_and_unloads_fold_in_order_beside_server_loads() -> None:
+  fold = McpActivationFold()
+  fold.load_local("fms-report", tools={"fms_report_a", "fms_report_b"}, source="load_tools", definitions=())
+  fold.record("market-data-mcp", tools=["screen_stocks"], source="load_tools", definitions=())
+  fold.unload_local("fms-report", tools={"fms_report_a", "not_loaded"}, source="load_tools")
+  assert fold.load_local("fms-report", tools={"fms_report_b"}, source="load_tools", definitions=()) is None
+  assert fold.unload_local("fms-report", tools={"not_loaded"}, source="load_tools") is None
+
+  assert [(record.action, record.group_kind, record.tools) for record in fold.records] == [
+    ("load", "local_pack", frozenset({"fms_report_a", "fms_report_b"})),
+    ("load", "mcp_server", frozenset({"screen_stocks"})),
+    ("unload", "local_pack", frozenset({"fms_report_a"})),
+  ]
+  assert fold.loaded_local_tools == frozenset({"fms_report_b"})
+  assert fold.activated_servers == frozenset({"market-data-mcp"})
+  assert fold.granted_tool_names == frozenset({"screen_stocks"})
+
+
+def test_a_load_record_round_trips_through_json_with_its_definitions() -> None:
+  fold = McpActivationFold()
+  server_load = fold.record(
+    "market-data-mcp",
+    tools=["screen_stocks"],
+    source="run_agent",
+    definitions=[
+      OriginatedToolDefinition(
+        definition={
+          "name": "screen_stocks",
+          "description": "Screen stocks.",
+          "input_schema": {
+            "type": "object",
+            "properties": {"limit": {"type": "integer", "minimum": 1.5}},
+            "required": ["limit"],
+          },
+        },
+        origin="mcp",
+        server_id="market-data-mcp",
+      ),
+      OriginatedToolDefinition(
+        definition={"name": "compare_peers", "input_schema": {"type": "object"}},
+        origin="mcp",
+        server_id="market-data-mcp",
+      ),
+    ],
+  )
+  pack_load = fold.load_local(
+    "fms-report",
+    tools={"fms_report_a"},
+    source="invoke_skill",
+    definitions=[{"name": "fms_report_a", "description": "A.", "input_schema": {"type": "object"}}],
+  )
+  unload = fold.unload_local("fms-report", tools={"fms_report_a"}, source="load_tools")
+  assert pack_load is not None and unload is not None
+  # The record keeps the definitions of the tools it grants, nothing more.
+  assert set(server_load.definitions) == {"screen_stocks"}
+
+  for record in (server_load, pack_load, unload):
+    stored = json.loads(json.dumps(record.to_json()))
+    assert LoadRecord.from_json(stored) == record
+    assert LoadRecord.from_json(stored).to_json() == stored
+  assert McpActivationFold(
+    LoadRecord.from_json(json.loads(json.dumps(record.to_json()))) for record in fold.records
+  ) == fold
 
 
 def test_whole_server_activation_is_distinct_from_a_scoped_one() -> None:
   fold = McpActivationFold()
-  fold.record("market-data-mcp", tools=None, source="run_agent")
+  fold.record("market-data-mcp", tools=None, source="run_agent", definitions=())
 
   assert fold.whole_servers == frozenset({"market-data-mcp"})
   assert fold.granted_tools("market-data-mcp") == frozenset()
 
 
-def test_empty_fold_surface_is_every_catalog_server_under_the_profile_ceiling() -> None:
-  # No channel tier withholds a server: both connected servers are live. The
-  # registered ceiling still scopes portfolio-reads; market-data registers no
-  # ceiling and advertises its whole tool list.
-  profile = _Profile(core_mcp_tools={"portfolio-reads-mcp": {"get_positions"}})
-
-  surface = _surface(McpActivationFold(), profile=profile)
-
-  assert surface.active_servers == frozenset(SERVER_CATALOG)
-  assert surface.allowed_mcp_tools_by_server == {
-    "portfolio-reads-mcp": frozenset({"get_positions"}),
-    "market-data-mcp": frozenset({"screen_stocks", "compare_peers"}),
-  }
-  assert surface.deferred_mcp_tools == frozenset({"get_returns"})
-  assert surface.deferred_mcp_tool_ids == frozenset({
-    "mcp__portfolio-reads-mcp__get_returns",
-  })
+def _market_data_definitions() -> list[OriginatedToolDefinition]:
+  return [
+    OriginatedToolDefinition(
+      definition={"name": name, "input_schema": {"type": "object"}},
+      origin="mcp",
+      server_id="market-data-mcp",
+    )
+    for name in ("screen_stocks", "compare_peers")
+  ]
 
 
-def test_live_surface_detaches_and_freezes_nested_authority_inputs() -> None:
-  catalog = {
-    "research-corpus-mcp": {
-      "tools": ["corpus_search"],
-      "metadata": {"labels": ["research"]},
-    },
-  }
-  allowed = {"research-corpus-mcp": {"corpus_search"}}
-
-  surface = live_tool_surface(
-    active_servers={"research-corpus-mcp"},
-    server_catalog=catalog,
-    allowed_mcp_tools_by_server=allowed,
-  )
-  catalog["research-corpus-mcp"]["tools"].append("corpus_write")
-  allowed["research-corpus-mcp"].add("corpus_write")
-
-  assert surface.server_catalog["research-corpus-mcp"]["tools"] == (
-    "corpus_search",
-  )
-  assert surface.allowed_mcp_tools_by_server["research-corpus-mcp"] == (
-    frozenset({"corpus_search"})
-  )
-  with pytest.raises(TypeError):
-    surface.server_catalog["other-mcp"] = {}  # type: ignore[index]
-  with pytest.raises(TypeError):
-    surface.server_catalog["research-corpus-mcp"]["metadata"]["extra"] = True
-  with pytest.raises(TypeError):
-    surface.allowed_mcp_tools_by_server["research-corpus-mcp"] = frozenset()  # type: ignore[index]
-
-
-def test_one_activation_moves_advertised_and_allowed_together() -> None:
-  # The desync class: a pack could leave the deferred set while the allowlist
-  # never learned the grant. One fold makes the two the same fact.
-  profile = _Profile(core_mcp_tools={
-    "portfolio-reads-mcp": {"get_positions"},
-    "market-data-mcp": set(),
-  })
+@pytest.mark.parametrize("tools", [None, ["screen_stocks"]])
+def test_a_whole_server_load_keeps_every_definition_it_read_and_replays_with_them(tools) -> None:
+  # run_agent's activation passes whole_server=True together with the tools it
+  # names; the record must still be a whole-server record with every definition.
   fold = McpActivationFold()
-  fold.record("market-data-mcp", tools=["screen_stocks"], source="load_tools")
-
-  surface = _surface(fold, profile=profile)
-
-  assert "market-data-mcp" in surface.active_servers
-  assert surface.allowed_mcp_tools_by_server["market-data-mcp"] == frozenset(
-    {"screen_stocks"}
+  record = fold.record(
+    "market-data-mcp",
+    tools=tools,
+    whole_server=True,
+    source="run_agent",
+    definitions=_market_data_definitions(),
   )
-  assert "screen_stocks" not in surface.deferred_mcp_tools
-  assert "compare_peers" in surface.deferred_mcp_tools
+
+  assert record.whole_server
+  assert set(record.definitions) == {"screen_stocks", "compare_peers"}
+  replayed = LoadRecord.from_json(json.loads(json.dumps(record.to_json())))
+  assert set(replayed.definitions) == {"screen_stocks", "compare_peers"}
+  assert fold.covers("market-data-mcp", tools=tools, whole_server=True)
 
 
-def test_every_advertised_tool_is_an_allowed_tool_for_any_fold() -> None:
-  profile = _Profile(core_mcp_tools={"portfolio-reads-mcp": {"get_positions"}})
+def _sinked_fold(seed=()):
+  fold = McpActivationFold(seed)
+  seen: list[LoadRecord] = []
+
+  def sink(_party_key: str, record: LoadRecord) -> None:
+    seen.append(record)
+
+  fold.bind_sink(sink)
+  return fold, seen
+
+
+def test_the_sink_sees_exactly_the_committed_records_in_order() -> None:
+  replayed = McpActivationFold()
+  replayed.load_local("pack", tools={"a"}, source="load_tools", definitions=())
+  fold, seen = _sinked_fold(replayed.records)
+  # The replay is the fold's state and is never reported again.
+  assert seen == []
+
+  outside = fold.load_local("pack", tools={"b"}, source="load_tools", definitions=())
+  mark = fold.open_stage()
+  fold.record("market-data-mcp", tools=["screen_stocks"], source="load_tools", definitions=())
+  fold.load_local("pack", tools={"c"}, source="load_tools", definitions=())
+  # Appends inside a stage are not reported; taking them back closes the stage.
+  assert seen == [outside]
+  staged = fold.take_since(mark)
+  assert len(staged) == 2 and fold.records == (*replayed.records, outside)
+
+  fold.commit(staged)
+  assert seen == [outside, *staged]
+  assert fold.records == (*replayed.records, outside, *staged)
+
+  # A stage taken back and never committed reports nothing.
+  mark = fold.open_stage()
+  fold.load_local("pack", tools={"d"}, source="load_tools", definitions=())
+  fold.take_since(mark)
+  assert seen == [outside, *staged]
+
+
+def test_a_raising_sink_refuses_the_load_and_stops_a_commit_at_that_record() -> None:
   fold = McpActivationFold()
-  fold.record("market-data-mcp", tools=["screen_stocks"], source="load_tools")
-  fold.record("portfolio-reads-mcp", tools=None, source="run_agent")
+  refused = {"b"}
 
-  surface = _surface(fold, profile=profile)
+  def sink(_party_key: str, record: LoadRecord) -> None:
+    if record.tools & refused:
+      raise RuntimeError("tool_load_not_recorded")
 
-  advertised = {
-    tool_name
-    for server_name in surface.active_servers
-    for tool_name in SERVER_CATALOG[server_name]["tools"]
-    if tool_name not in surface.deferred_mcp_tools
-  }
-  allowed = {
-    tool_name
-    for tool_names in surface.allowed_mcp_tools_by_server.values()
-    for tool_name in tool_names
-  }
-  assert advertised <= allowed
+  fold.bind_sink(sink)
+  with pytest.raises(RuntimeError):
+    fold.load_local("pack", tools={"b"}, source="load_tools", definitions=())
+  assert fold.records == ()
+
+  mark = fold.open_stage()
+  fold.load_local("pack", tools={"a"}, source="load_tools", definitions=())
+  fold.load_local("pack", tools={"b"}, source="load_tools", definitions=())
+  fold.load_local("pack", tools={"c"}, source="load_tools", definitions=())
+  staged = fold.take_since(mark)
+  with pytest.raises(RuntimeError):
+    fold.commit(staged)
+  assert fold.records == staged[:1]
 
 
-def test_a_denied_server_is_absent_from_the_surface_even_when_activated() -> None:
-  profile = _Profile(core_mcp_tools={"portfolio-reads-mcp": {"get_positions"}})
+def test_the_sink_binds_once_and_a_stage_opens_once() -> None:
+  fold, _ = _sinked_fold()
+  with pytest.raises(McpActivationError):
+    fold.bind_sink(lambda _party_key, record: None)
+  fold.open_stage()
+  with pytest.raises(McpActivationError):
+    fold.open_stage()
+  with pytest.raises(McpActivationError):
+    fold.commit(())
+
+
+def test_party_folds_forward_to_one_sink_without_sharing_state_or_stages() -> None:
+  root = McpActivationFold()
+  seen: list[tuple[str, LoadRecord]] = []
+  root.bind_sink(lambda key, record: seen.append((key, record)))
+  child = root.for_party("child")
+  sibling = root.for_party("sibling")
+  mark = child.open_stage()
+  child.load_local("pack", tools={"child_tool"}, source="load_tools", definitions=())
+  root.load_local("pack", tools={"root_tool"}, source="load_tools", definitions=())
+  sibling.load_local("pack", tools={"sibling_tool"}, source="load_tools", definitions=())
+  assert [key for key, _ in seen] == ["root", "sibling"]
+  staged = child.take_since(mark)
+  child.commit(staged)
+  assert [key for key, _ in seen] == ["root", "sibling", "child"]
+  assert root.loaded_local_tools == {"root_tool"}
+  assert child.loaded_local_tools == {"child_tool"}
+  assert sibling.loaded_local_tools == {"sibling_tool"}
+  assert all("party_key" not in record.to_json() for _, record in seen)
+
+  fork = child.for_party("fork", records=child.records)
+  child.unload_local("pack", tools={"child_tool"}, source="load_tools")
+  assert fork.loaded_local_tools == {"child_tool"}
+  assert child.loaded_local_tools == set()
+  fork.load_local("pack", tools={"fork_tool"}, source="load_tools", definitions=())
+  assert seen[-1][0] == "fork"
+  assert child.loaded_local_tools == set()
+
+
+@pytest.mark.parametrize("party_key", ["", "x" * 257, None, 1])
+def test_party_keys_refuse_outside_the_d7_contract(party_key) -> None:
   fold = McpActivationFold()
-  fold.record("market-data-mcp", tools=["screen_stocks"], source="load_tools")
-
-  surface = _surface(fold, profile=profile, denied={"market-data-mcp"})
-
-  assert surface.active_servers == frozenset({"portfolio-reads-mcp"})
-  assert "market-data-mcp" not in surface.allowed_mcp_tools_by_server
-  assert "market-data-mcp" not in surface.server_catalog
-
-
-def test_a_profileless_surface_advertises_every_active_server_tool() -> None:
-  fold = McpActivationFold()
-  fold.record("market-data-mcp", tools=["screen_stocks"], source="load_tools")
-
-  surface = _surface(fold, profile=None)
-
-  assert surface.deferred_mcp_tools == frozenset()
-  assert surface.allowed_mcp_tools_by_server["market-data-mcp"] == frozenset(
-    {"screen_stocks", "compare_peers"}
-  )
-
-
-def test_an_unscoped_active_server_defers_nothing() -> None:
-  profile = _Profile(
-    core_mcp_tools={"portfolio-reads-mcp": {"get_positions"}},
-    unscoped_active_mcp_servers=frozenset({"portfolio-reads-mcp"}),
-  )
-
-  surface = _surface(McpActivationFold(), profile=profile)
-
-  assert surface.allowed_mcp_tools_by_server["portfolio-reads-mcp"] == frozenset(
-    {"get_positions", "get_returns"}
-  )
-  assert "get_returns" not in surface.deferred_mcp_tools
-
-
-def test_a_registered_ceiling_bounds_every_grant_on_every_route() -> None:
-  # The invite ceiling: a profile that may reach only `get_current_model` on
-  # the portfolio server keeps that bound whether a load grant names other
-  # tools, or a run_agent activation takes the whole server. Default-visible
-  # (`core_mcp_tools`) is a different fact and grants still widen it.
-  catalog = {
-    "portfolio-reads-mcp": {"tools": ["get_current_model", "get_positions", "execute_trade"]},
-    "market-data-mcp": {"tools": ["screen_stocks", "compare_peers"]},
-  }
-  profile = _Profile(
-    core_mcp_tools={"portfolio-reads-mcp": {"get_current_model"}, "market-data-mcp": set()},
-    mcp_tool_ceilings={"portfolio-reads-mcp": {"get_current_model"}},
-  )
-  fold = McpActivationFold()
-  fold.record("portfolio-reads-mcp", tools=["execute_trade", "get_positions"], source="load_tools")
-  fold.record("market-data-mcp", tools=["screen_stocks"], source="load_tools")
-
-  surface = derive_live_surface(profile=profile, server_catalog=catalog, activation_fold=fold)
-
-  assert surface.allowed_mcp_tools_by_server == {
-    "portfolio-reads-mcp": frozenset({"get_current_model"}),
-    "market-data-mcp": frozenset({"screen_stocks"}),
-  }
-  # The load grant widened nothing past the ceiling; the granted names are
-  # visible (a granted name is never deferred) but ceilinged out of allowed,
-  # so the dispatcher refuses them even though the prompt may mention them.
-  assert surface.deferred_mcp_tools == {"compare_peers"}
-  # Ungranted default-visible truth: compare_peers is catalog-only and deferred.
-  assert "compare_peers" not in surface.allowed_mcp_tools_by_server["market-data-mcp"]
-
-  fold.record("portfolio-reads-mcp", tools=None, source="run_agent")
-  surface = derive_live_surface(profile=profile, server_catalog=catalog, activation_fold=fold)
-
-  assert surface.allowed_mcp_tools_by_server["portfolio-reads-mcp"] == frozenset({"get_current_model"})
-  assert surface.deferred_mcp_tools == {"compare_peers"}
+  with pytest.raises(McpActivationError):
+    fold.bind_sink(lambda _key, _record: None, party_key=party_key)
+  with pytest.raises(McpActivationError):
+    fold.for_party(party_key)

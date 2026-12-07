@@ -375,7 +375,7 @@ def _google_sse() -> bytes:
 def _ollama_sse() -> bytes:
   return _sse({
     "choices": [{"delta": {"content": _TEXT}, "finish_reason": "stop"}],
-  })
+  }) + b"data: [DONE]\n\n"
 
 
 _SMOKE = (

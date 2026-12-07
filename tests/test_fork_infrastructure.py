@@ -10,7 +10,7 @@ import logging
 import time
 from dataclasses import replace
 from decimal import Decimal
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from types import SimpleNamespace
 from typing import Any
 
@@ -256,6 +256,11 @@ def _learning_operation(
     terminal_on_persist=False,
   )
 
+
+
+_ADMITTED_DEFINITIONS = (
+  {"name": SOURCE_TOOL_ID, "description": "Read", "input_schema": {"type": "object"}},
+)
 
 
 def _runner() -> SimpleNamespace:
@@ -616,6 +621,8 @@ class _SpawnRunner:
   _fork_marker_position: tuple[int, int]
   _fork_suffix_tokens: int
   children: list["_SpawnRunner"] = []
+  # A runner outside a run owner's child has no call-row reporter (the mixin's class default).
+  _call_row_reporter = None
 
   def __init__(self, **kwargs: Any) -> None:
     self.kwargs = kwargs
@@ -764,6 +771,7 @@ def test_spawn_fork_reuses_resume_seed_and_fresh_tagged_log(
   )
   admitted = sealed_admitted_task(
     logical_task=logical_task, attempt=attempt, result_requirement=result_requirement,
+    provider_tool_definitions=_ADMITTED_DEFINITIONS,
   )
   entry = TaskEntry(task_id=attempt.physical_task_id, task_type="agent", admitted_task=admitted)
   bound_runners: list[Any] = []
@@ -793,11 +801,9 @@ def test_spawn_fork_reuses_resume_seed_and_fresh_tagged_log(
   assert result.values.terminal_narrative is not None
   assert result.values.projection is None
   child = _SpawnRunner.children[-1]
-  # The fork's tool surface is the parent's exact wire surface, minus nothing.
-  assert child.kwargs["get_tool_definitions"]() == handoff.wire_tools
-  assert "run_agent" in {
-    tool["name"] for tool in child.kwargs["get_tool_definitions"]()
-  }
+  # The fork's tool surface is the definitions its admission froze, not the
+  # parent's provider-rendered wire.
+  assert child.kwargs["get_tool_definitions"]() == list(_ADMITTED_DEFINITIONS)
   measurements = [
     record.data  # pyright: ignore[reportAttributeAccessIssue]  # structured log payload
     for record in caplog.records
@@ -929,6 +935,7 @@ def test_fork_settlement_derives_the_outcome_from_admitted_authority(
     logical_task=logical_task,
     attempt=attempt,
     result_requirement=result_requirement,
+    provider_tool_definitions=_ADMITTED_DEFINITIONS,
   )
   task_entry = TaskEntry(
     task_id=attempt.physical_task_id,
@@ -1063,6 +1070,7 @@ def _spawn_minimal_fork(tmp_path, cls: type[_SpawnRunner]) -> TaskResult:
   )
   admitted = sealed_admitted_task(
     logical_task=logical_task, attempt=attempt, result_requirement=result_requirement,
+    provider_tool_definitions=_ADMITTED_DEFINITIONS,
   )
   entry = TaskEntry(task_id=attempt.physical_task_id, task_type="agent", admitted_task=admitted)
   bound_runners: list[Any] = []
@@ -1127,6 +1135,28 @@ def test_live_fork_outlasts_the_activity_gap(tmp_path) -> None:
   assert result.execution.status == "succeeded"
 
 
+_PARENT_CALL_ROW_REPORTER = object()
+
+
+class _ReporterForkRunner(_SpawnRunner):
+  # The parent is this class too, so the class default is the parent's reporter; the
+  # child holds it in `bound` only when the spawn handed it over.
+  _call_row_reporter = _PARENT_CALL_ROW_REPORTER
+  bound: object | None = None
+
+  def bind_call_row_reporter(self, reporter: object) -> None:
+    self.bound = reporter
+
+
+def test_a_fork_is_handed_its_parents_call_row_reporter_by_the_spawn(tmp_path) -> None:
+  # Covers the bind in `_prepare_fork_child` (runner_fork_agents.py).
+  _spawn_minimal_fork(tmp_path, _ReporterForkRunner)
+
+  child = _SpawnRunner.children[-1]
+  assert isinstance(child, _ReporterForkRunner)
+  assert child.bound is _PARENT_CALL_ROW_REPORTER
+
+
 def test_run_loop_measures_fork_suffix_and_never_stops_the_fork() -> None:
   # GC13/GC14: the run loop owns the measurement. A suffix far past the old
   # 20k ceiling is recorded, and the request opens no forced-final turn.
@@ -1183,7 +1213,7 @@ def test_run_loop_measures_fork_suffix_and_never_stops_the_fork() -> None:
     system_prompt_estimate_text=lambda _prompt: "",
     token_estimate_snapshot=_estimate,
     turn_count=3,
-    turn_reminder=SimpleNamespace(text="", notification_reminder="", record_reminder=""),  # pyright: ignore[reportArgumentType]  # duck-typed reminder
+    turn_reminder=SimpleNamespace(text="", trust_policy="", notifications=""),  # pyright: ignore[reportArgumentType]  # duck-typed reminder
     user_turn_message=lambda text: {"role": "user", "content": text},
   ))
 
@@ -1369,11 +1399,12 @@ def test_approval_park_preserves_fork_admission_usage_and_owner(
       research_binding=AdmittedResearchBinding(), approval_route=NoApprovalRoute(),
       selection_provenance=None,
     )
+    parent_answer = _bind_fork_tool_owner(session, context, {SOURCE_TOOL_ID})
     capture_job_context(session, context)
     capture_root_turn(session, admit_root_turn(
       context,
       execution=parent_execution,
-      tool_grant={"tool_ids": [SOURCE_TOOL_ID], "withheld_tools": []},
+      tool_grant={"tool_ids": [SOURCE_TOOL_ID], "withheld_tools": [], "tool_answer": parent_answer.to_json()},
       approval_route=NoApprovalRoute(),
     ))
     parent = ObservedNativeForkRunner(
@@ -1653,8 +1684,10 @@ def test_approval_park_preserves_fork_admission_usage_and_owner(
   asyncio.run(case())
 
 
+@pytest.mark.parametrize("autonomous", [False, True])
 def test_learning_fork_gains_no_tool_the_parents_effective_policy_excludes(
   owner_session_host_policy: Any,
+  autonomous: bool,
 ) -> None:
   """A tool on the wire but not advertised never reaches fork authority.
 
@@ -1713,16 +1746,29 @@ def test_learning_fork_gains_no_tool_the_parents_effective_policy_excludes(
       ),
       learning_fork_operation_catalog=_RootOperationCatalog("explore"),
     )
+    if autonomous:
+      from agent_gateway.call_row_lane import CallRowReporter
+      from agent_gateway.mcp_activation import McpActivationFold
+      reporter = CallRowReporter(has_approval_channel=False, send_frame=lambda _frame: None)
+      session.autonomous_call_row_reporter = reporter
+      session.autonomous_control_run_id = "run-5"
+      session.autonomous_load_party_keys = ("root",)
+      loads = McpActivationFold()
+      loads.load_local("pack", tools=[SOURCE_TOOL_ID], source="load_tools", definitions=[])
+      loads.load_local("pack", tools=[gated], source="load_tools", definitions=[])
+      for load in loads.records:
+        reporter.report_load(load, party="root")
     context = root_context_from_identity(
       tenant=tenant, job_id="parent-session",
       tool_ids=None, withheld_tools=frozenset({gated}),
       research_binding=AdmittedResearchBinding(), approval_route=NoApprovalRoute(),
       selection_provenance=None,
     )
+    parent_answer = _bind_fork_tool_owner(session, context, {SOURCE_TOOL_ID})
     capture_job_context(session, context)
     capture_root_turn(session, admit_root_turn(
       context, execution=parent_execution,
-      tool_grant={"tool_ids": None, "withheld_tools": [gated]},
+      tool_grant={"tool_ids": None, "withheld_tools": [gated], "tool_answer": parent_answer.to_json()},
       approval_route=NoApprovalRoute(),
     ))
     parent = AgentRunner(
@@ -1775,6 +1821,14 @@ def test_learning_fork_gains_no_tool_the_parents_effective_policy_excludes(
     assert admitted.execution_snapshot is not None
     for definition in admitted.execution_snapshot.provider_tool_definitions or ():
       assert "defer_loading" not in definition.definition
+    # An autonomous run's fork records where its inherited loads end, in the
+    # metadata its registration is journaled from; elsewhere it records none.
+    if autonomous:
+      assert entry.metadata["fork_load_cut"] == {
+        "control_run_id": "run-5", "load_seq": 2, "parent_party_keys": ["root"],
+      }
+    else:
+      assert "fork_load_cut" not in entry.metadata
     if run is not None:
       unstarted = asyncio.ensure_future(run)
       unstarted.cancel()
@@ -1782,3 +1836,430 @@ def test_learning_fork_gains_no_tool_the_parents_effective_policy_excludes(
         await unstarted
 
   asyncio.run(case())
+
+
+@pytest.mark.parametrize("wire_shape", ["function_rendered", "anthropic_subset"])
+@pytest.mark.parametrize("parent_allows_unloaded", [True, False])
+def test_learning_fork_definitions_come_from_the_catalog_not_the_parent_wire(
+  owner_session_host_policy: Any,
+  wire_shape: str,
+  parent_allows_unloaded: bool,
+  monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  """The fork holds a definition for every granted tool, whatever the wire sent.
+
+  The wire list is the provider's rendering of the parent's request: tools in
+  function form for non-Anthropic protocols (no top-level name), and for
+  Anthropic only the loaded tools, the rest deferred or absent.  The grant is
+  drawn from the advertised surface, so a wire-derived definition set misses
+  tools it names.  The snapshot must hold exactly the granted definitions.
+  """
+  from agent_gateway import runner_fork_agents
+
+  recorded: list[Any] = []
+  original_admit = runner_fork_agents.admit
+
+  def record_admission(*args: Any, **kwargs: Any) -> Any:
+    result = original_admit(*args, **kwargs)
+    recorded.append(result)
+    return result
+
+  monkeypatch.setattr(runner_fork_agents, "admit", record_admission)
+
+  from agent_gateway.admission import (
+    admit_root_turn,
+    capture_job_context,
+    capture_root_turn,
+    root_context_from_identity,
+  )
+  from agent_gateway.approval_route import NoApprovalRoute
+  from agent_workflow_contracts.models import AdmittedResearchBinding, AdmittedTenant
+  from pathlib import Path
+
+  owner_session_host_policy.get_local_tool_effect = lambda _name: "read"
+  loaded, unloaded = "loaded_pack_tool", "unloaded_pack_tool"
+  granted_names = (SOURCE_TOOL_ID, loaded, unloaded)
+
+  async def noop(tool_input: dict[str, Any], **_kwargs: Any):
+    return {}, None
+
+  async def case() -> None:
+    parent_bind = _bind()
+    provider = _Provider()
+    parent_execution = _inheriting_resolver(parent_bind, provider).materialize_bind(parent_bind)
+    definitions = [
+      {"name": name, "description": name, "input_schema": {"type": "object"}}
+      for name in granted_names
+    ]
+    if wire_shape == "function_rendered":
+      wire_tools = [
+        {
+          "type": "function",
+          "function": {
+            "name": definition["name"],
+            "description": definition["description"],
+            "parameters": definition["input_schema"],
+          },
+        }
+        for definition in definitions
+      ]
+    else:
+      wire_tools = [
+        copy.deepcopy(definitions[0]),
+        {**copy.deepcopy(definitions[1]), "defer_loading": True},
+      ]
+    dispatcher = ToolDispatcher(
+      mcp_client=McpClientManager(config_path=None),
+      local_tool_handlers={name: noop for name in (*granted_names, "memory_write")},
+      get_tool_definitions=lambda: definitions,
+      capability_bind=parent_execution.bind,
+      role="owner",
+      run_context=run_context_for_test(registry_scope=RegistryScope('run', 'test-run', '/tmp/test-store')),
+    )
+    tenant = AdmittedTenant(tenant_id="tenant-1", storage_id="fork-owner", role="owner")
+    session = GatewaySession(
+      session_id="parent-session", api_key_hash="hash", created_at=1, expires_at=2,
+      user_id="fork-owner", owner_user_id="fork-owner", tenant_id=tenant.tenant_id,
+      session_credential_handle=CredentialHandle(
+        handle_id=parent_bind.credential_ref, provider=parent_bind.provider,
+        principal="user", tenant_id="tenant-1", actor_id="fork-owner",
+      ),
+      learning_fork_operation_catalog=_RootOperationCatalog("explore"),
+    )
+    context = root_context_from_identity(
+      tenant=tenant, job_id="parent-session",
+      tool_ids=None, withheld_tools=frozenset(),
+      research_binding=AdmittedResearchBinding(), approval_route=NoApprovalRoute(),
+      selection_provenance=None,
+    )
+    expected_tools = set(granted_names)
+    if not parent_allows_unloaded:
+      expected_tools.remove(unloaded)
+    parent_answer = _bind_fork_tool_owner(session, context, expected_tools)
+    capture_job_context(session, context)
+    capture_root_turn(session, admit_root_turn(
+      context, execution=parent_execution,
+      tool_grant={"tool_ids": None, "withheld_tools": [], "tool_answer": parent_answer.to_json()},
+      approval_route=NoApprovalRoute(),
+    ))
+    parent = AgentRunner(
+      event_log=EventLog(), dispatcher=dispatcher, session_id="parent-session",
+      capability_execution=parent_execution, user_id="fork-owner",
+      billing_mode="byok", rate_table_version="v1",
+      get_tool_definitions=lambda: definitions,
+      gateway_session=session,
+    )
+    parent._task_registry.bind_owner(RegistryOwner(
+      job_id="parent-session", tenant=lambda: tenant,
+    ))
+    parent._last_request_system_blocks = (("system", True),)
+    parent._last_request_wire_tools = copy.deepcopy(wire_tools)
+    parent._last_request_advertised_tool_names = frozenset(granted_names)
+    parent._last_request_message_marker_position = (0, 0)
+    parent._last_request_max_tokens = 4096
+    seed = [{"role": "user", "content": [{"type": "text", "text": "Prepare the fork."}]}]
+    handoff = build_post_turn_handoff(
+      parent, seed, {"role": "assistant", "content": [{"type": "text", "text": "Ready."}]},
+    )
+    work_item = LearningForkWorkItem(
+      parent=parent, handoff=handoff,
+      config=LearningForkConfig(
+        directive="learn",
+        scope_memory_write=lambda handler, *, fork_id, user_id: handler,
+        ledger_path=lambda _owner: Path("/nonexistent/fork-ledger.sqlite3"),
+        operation_snapshot_builder=_learning_operation,
+        child_session_log_builder=lambda child_session: None,  # type: ignore[arg-type,return-value]
+        fork_journal_reader=lambda _fork_id: None,
+      ),
+      ledger=None,  # type: ignore[arg-type]
+      session_id="parent-session", owner="fork-owner", user_id="fork-owner",
+    )
+    fork_id = "learn-0123abcd"
+    try:
+      run = spawn_learning_fork(fork_id, work_item)
+    except ValueError as error:
+      assert "provider tool definitions are missing" not in str(error), error
+      run = None
+    except Exception:  # the child journal builder is a stub
+      run = None
+    entry = parent._task_registry.get(fork_id)
+    assert entry is not None and entry.admitted_task is not None
+    admitted = entry.admitted_task
+    granted = {item.tool_id for item in admitted.tool_grant.tools}
+    assert granted == expected_tools
+    assert len(recorded) == 1
+    assert recorded[0].tool_answer is not None
+    assert recorded[0].tool_answer.available == frozenset(expected_tools)
+    assert frozenset(recorded[0].wire.on_demand_tool_ids) == expected_tools & {unloaded}
+    assert {
+      item.tool for item in recorded[0].wire.declared_tools_not_held
+    } == set(granted_names) - expected_tools
+    assert admitted.execution_snapshot is not None
+    held = {
+      definition.name
+      for definition in admitted.execution_snapshot.provider_tool_definitions or ()
+    }
+    assert held == granted
+    for definition in admitted.execution_snapshot.provider_tool_definitions or ():
+      assert "defer_loading" not in definition.definition
+    if run is not None:
+      unstarted = asyncio.ensure_future(run)
+      unstarted.cancel()
+      with pytest.raises(asyncio.CancelledError):
+        await unstarted
+
+  asyncio.run(case())
+
+
+def test_ordinary_fork_under_a_chat_completions_provider_runs_on_neutral_definitions(
+  tmp_path,
+  owner_session_host_policy: Any,
+) -> None:
+  """A fork's request tools are its admitted definitions, never the parent wire.
+
+  The parent's wire is the provider's rendering of its request: function-shaped
+  for chat completions, with no top-level name.  The fork child reads names
+  from its own tool list (its advertised set, the post-call diff of loaded
+  tools), so it must hold the neutral definitions its admission froze; the
+  provider renders them once, for the fork's own request.
+  """
+
+  from agent_gateway.admission import (
+    admit_root_turn,
+    capture_job_context,
+    capture_root_turn,
+    root_context_from_identity,
+  )
+  from agent_gateway.approval_route import NoApprovalRoute
+  from agent_workflow_contracts.models import AdmittedResearchBinding, AdmittedTenant
+  from hank_model_transport.providers.ollama import _convert_tools
+
+  owner_session_host_policy.get_local_tool_effect = lambda _name: "read"
+  requests: list[list[dict[str, Any]]] = []
+  handled: list[dict[str, Any]] = []
+
+  class ChatCompletionsProvider(_Provider):
+    name = "ollama_cloud"
+
+    def __init__(self) -> None:
+      self.stream_calls = 0
+
+    def get_model_info(self, model: str) -> ModelInfo:
+      return ModelInfo(
+        max_output_tokens=16_384, id=model, provider=self.name,
+        supports_thinking=True,
+      )
+
+    def create_client(self, config: dict[str, Any], *, timeout: float | None = None) -> object:
+      return object()
+
+    async def close_client(self, client: Any, timeout: float = 2.0) -> None:
+      return None
+
+    def build_request_params(self, **kwargs: Any) -> dict[str, Any]:
+      return {
+        "messages": copy.deepcopy(kwargs["messages"]),
+        "tools": _convert_tools(kwargs["tools"]),
+        "system": [{"type": "text", "text": "system"}],
+      }
+
+    async def stream(self, client: Any, params: dict[str, Any]):
+      self.stream_calls += 1
+      requests.append(copy.deepcopy(params["tools"]))
+      yield StreamEvent(type="message_start")
+      if self.stream_calls == 2:
+        yield StreamEvent(
+          type="tool_use_end",
+          tool_id="call-fork-1", tool_name=SOURCE_TOOL_ID, tool_input={"query": "q"},
+          raw_block={
+            "type": "tool_use", "id": "call-fork-1",
+            "name": SOURCE_TOOL_ID, "input": {"query": "q"},
+          },
+        )
+        yield StreamEvent(type="message_end", stop_reason="tool_use", request_input_tokens=5)
+        return
+      yield StreamEvent(type="text_delta", text="Done.")
+      yield StreamEvent(
+        type="text_end", raw_block={"type": "text", "text": "Done."},
+      )
+      yield StreamEvent(type="message_end", stop_reason="end_turn")
+
+  async def handler(tool_input: dict[str, Any], **_kwargs: Any):
+    handled.append(dict(tool_input))
+    return {"value": "evidence"}, None
+
+  async def case() -> None:
+    bind = _bind().model_copy(update={
+      "model_key": "ollama_cloud.test-model",
+      "provider": "ollama_cloud",
+      "upstream_model": "deepseek-v4.1-flash",
+      "adapter": "ollama_cloud.chat_completions",
+      "protocol_profile": "chat_completions.standard",
+      "route": "ollama.cloud",
+      "effort": "none",
+    })
+    provider = ChatCompletionsProvider()
+    execution = _inheriting_resolver(bind, provider).materialize_bind(bind)
+    definitions = [{
+      "name": SOURCE_TOOL_ID, "description": "Read admitted evidence",
+      "input_schema": {"type": "object"},
+    }]
+    dispatcher = ToolDispatcher(
+      run_context=run_context_for_test(registry_scope=RegistryScope('run', 'test-run', '/tmp/test-store')),
+      mcp_client=McpClientManager(config_path=None),
+      local_tool_handlers={SOURCE_TOOL_ID: handler},
+      get_tool_definitions=lambda: definitions,
+      capability_bind=execution.bind,
+      role="owner",
+      needs_approval=lambda *_args: False,
+    )
+    tenant = AdmittedTenant(tenant_id="tenant-1", storage_id="fork-owner", role="owner")
+    session = GatewaySession(
+      session_id="parent-session", api_key_hash="hash",
+      created_at=1, expires_at=2, user_id="fork-owner", owner_user_id="fork-owner",
+      tenant_id=tenant.tenant_id,
+      session_credential_handle=CredentialHandle(
+        handle_id=bind.credential_ref, provider=bind.provider, principal="user",
+        tenant_id="tenant-1", actor_id="fork-owner",
+      ),
+    )
+    context = root_context_from_identity(
+      tenant=tenant, job_id="parent-session",
+      tool_ids=frozenset({SOURCE_TOOL_ID}), withheld_tools=frozenset(),
+      research_binding=AdmittedResearchBinding(), approval_route=NoApprovalRoute(),
+      selection_provenance=None,
+    )
+    capture_job_context(session, context)
+    capture_root_turn(session, admit_root_turn(
+      context, execution=execution,
+      tool_grant={"tool_ids": [SOURCE_TOOL_ID], "withheld_tools": []},
+      approval_route=NoApprovalRoute(),
+    ))
+    parent_journal = AgentSessionLog(tmp_path / "parent-session.jsonl")
+    parent = AgentRunner(
+      event_log=EventLog(), dispatcher=dispatcher,
+      session_id="parent-session", capability_execution=execution,
+      user_id="fork-owner", billing_mode="byok", rate_table_version="v1",
+      agent_session_log=parent_journal, workspace_dir=tmp_path,
+      get_tool_definitions=lambda: definitions,
+      gateway_session=session,
+    )
+    parent._task_registry.bind_owner(RegistryOwner(
+      job_id="parent-session", tenant=lambda: tenant,
+    ))
+    seed = [{"role": "user", "content": [{"type": "text", "text": "Prepare the fork."}]}]
+    await parent.run(seed, system_prompt="Read evidence.")
+    assert requests[0] == _convert_tools(definitions)
+    assert "name" not in parent._last_request_wire_tools[0]
+    handoff = build_post_turn_handoff(
+      parent, seed,
+      {"role": "assistant", "content": [{"type": "text", "text": "Done."}]},
+    )
+    operation = AgentOperationRef(
+      namespace="agent-operation", name="test-fork", version="1.0",
+      digest=sha256_digest({"operation": "test-fork"}),
+    )
+    logical_task = OrdinaryDelegationTaskRef(delegation_id="test-fork-1", operation=operation)
+    attempt = AttemptRef(
+      attempt_number=1, attempt_id="attempt:test-fork:1",
+      physical_task_id="sub0:parent-session",
+    )
+    result_requirement = ResultRequirement(
+      mode="narrative", terminal_narrative="required",
+      outcome=OutcomeRequirement(required=False, source="none"),
+    )
+    admitted = sealed_admitted_task(
+      logical_task=logical_task, attempt=attempt, result_requirement=result_requirement,
+      provider_tool_definitions=tuple(definitions),
+    )
+    entry = TaskEntry(task_id=attempt.physical_task_id, task_type="agent", admitted_task=admitted)
+    children: list[Any] = []
+    result, error = await spawn_fork_agent(
+      parent, "finish the side quest",
+      handoff=handoff, capability_execution=execution,
+      logical_task=logical_task, attempt=attempt,
+      result_requirement=result_requirement,
+      result_provenance=provenance_of(admitted),
+      dispatcher=dispatcher, sub_session=None, identity=None, approval_route=None,
+      bind_job_runner=children.append, task_entry=entry,
+    )
+    assert error is None
+    assert isinstance(result, TaskResult)
+    assert result.execution.status == "succeeded", result.execution
+    assert handled == [{"query": "q"}]
+    completions = [
+      entry.event for entry in children[0]._log.entries
+      if entry.event.get("type") == "tool_call_complete"
+    ]
+    assert len(completions) == 1 and not completions[0].get("error"), completions
+    # The fork's own requests render its admitted definitions exactly once.
+    assert requests[1:] == [_convert_tools(definitions)] * 2
+
+  asyncio.run(case())
+
+def _bind_fork_tool_owner(session: Any, context: Any, tools: Collection[str]) -> Any:
+  from dataclasses import replace
+  from agent_gateway.tool_availability import NotHere, ToolAnswer, ToolAnswerSituation
+
+  answer = ToolAnswer(
+    available=frozenset(tools), shown=tuple(sorted(tools)), on_demand={},
+    not_here=(), connect=(), overrides=(), defaults_version=1, defaults_hash="test",
+    situation=ToolAnswerSituation("analyst", "headless", "operation_child"),
+  )
+
+  def answer_child(question: Any) -> ToolAnswer:
+    assert question.parent_answer == answer
+    assert question.authority_session is session
+    assert question.agent_type == "analyst"
+    declared = frozenset(tool for skill in question.skills for tool in skill.tools)
+    available = answer.available & declared
+    on_demand = tuple(sorted(available & {"unloaded_pack_tool"}))
+    return replace(
+      answer, available=available, on_demand={"test-pack": on_demand},
+      shown=tuple(sorted(available - frozenset(on_demand))),
+      not_here=tuple(
+        NotHere(tool, "parent", "parent does not make it available", None)
+        for tool in sorted(declared - available)
+      ),
+    )
+
+  session.learning_fork_tool_answerer = answer_child
+  assert context.tool_answer is None
+  return answer
+
+@pytest.mark.parametrize("has_answerer", [False, True])
+def test_learning_fork_refuses_missing_tool_owner_facts(has_answerer: bool) -> None:
+  from agent_gateway.admission import ToolAnswererRequired, capture_job_context, root_context, capture_root_turn, admit_root_turn
+  from agent_gateway.runner_fork_agents import ForkParentToolAnswerRequired
+  from types import SimpleNamespace
+  from typing import cast
+
+  session = GatewaySession(
+    user_id="owner",
+    session_id="missing-tool-owner", api_key_hash="hash", created_at=1, expires_at=2,
+  )
+  context = root_context(
+    None, withheld_tools=frozenset(), selection_provenance=None, research_file_id=None,
+  )
+  if has_answerer:
+    session.learning_fork_tool_answerer = lambda _question: cast(Any, None)
+  capture_job_context(session, context)
+  capture_root_turn(session, admit_root_turn(
+    context, execution=cast(Any, SimpleNamespace(bind=_bind())),
+    tool_grant={"tool_ids": None, "withheld_tools": []},
+    approval_route=context.approval_route,
+  ))
+  item = LearningForkWorkItem(
+    parent=cast(Any, SimpleNamespace(
+      _gateway_session=session,
+      _task_registry=SimpleNamespace(owner=SimpleNamespace(parent=None)),
+    )),
+    handoff=cast(Any, SimpleNamespace()), config=cast(Any, SimpleNamespace()),
+    ledger=cast(Any, None), session_id=session.session_id, owner="owner", user_id="owner",
+  )
+  expected = ForkParentToolAnswerRequired if has_answerer else ToolAnswererRequired
+  with pytest.raises(expected) as raised:
+    spawn_learning_fork("missing-owner-child", item)
+  if has_answerer:
+    assert isinstance(raised.value, ForkParentToolAnswerRequired)
+    assert raised.value.code == "fork_parent_tool_answer_required"

@@ -1,12 +1,17 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import inspect
+import logging
+import re
 import shutil
 import time
 import uuid
+from collections.abc import AsyncGenerator, Coroutine
 from dataclasses import dataclass, field
+from enum import Enum
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, Literal, Mapping, Optional, Set
@@ -29,20 +34,23 @@ from model_authority.binding import (
 )
 from model_authority.capabilities import CAPABILITY_IDS, SESSION_DRIVER_CAPABILITY
 from .events import DEFAULT_SCHEMA_VERSION
-from .event_log import EventLog, log_has_terminal
-from .mcp_activation import McpActivationFold
+from .event_log import EventLog, TurnRef, log_has_terminal
+from .mcp_activation import DerivedToolNames, McpActivationFold
+from .person_connections import ConnectionLevel
 from .session_event_history import SessionEventHistory
+from .input_requests import InputAnswerWaiters, InputContinuation
 from .session_capabilities import normalize_session_capabilities
 from hank_model_transport.policy_imports import require_inherited_role
 from hank_model_transport.user_provider_keys import is_user_key_provider, user_key_handle_id, user_key_marker
 from .ttl_policy import SESSION_TTL, TtlResolver, default_ttl_resolver, resolve_ttl_seconds
 
 if TYPE_CHECKING:
-  from .admission import ParentContext
+  from .admission import ParentContext, ToolAnswerer
   from .agent_session_log import AgentSessionLog, AgentSessionLogLocation
   from .agent_session_log_layout import AutonomousSessionLogAuthority
   from .approval_audit import ApprovalAuditEmitter
   from .approval_policy import RunContext
+  from .call_row_lane import CallRowReporter, PartyLoad
   from .autonomous_approval_channel import AutonomousApprovalChannelChild
   from .autonomous_launch_envelope import AutonomousControlAuthority
   from .batch_approval_projection import BatchApprovalScope
@@ -55,6 +63,97 @@ if TYPE_CHECKING:
   from .dispatcher_factory import GatewayDispatcherDeps
 
 CallerKind = Literal["human", "agent"]
+
+#: The session's run attribution when its init context names none. An absent
+#: field defaults on its own; a present malformed value is refused at this parser.
+DEFAULT_RUN_ATTRIBUTION: dict[str, str] = {"case": "none", "purpose": "unknown", "agent": "unknown"}
+_RUN_SLUG_RE = re.compile(r"^[A-Za-z0-9._-]{1,200}$")
+_RUN_FIELDS = frozenset(DEFAULT_RUN_ATTRIBUTION)
+
+
+class PresentRunMustBeMapping(ValueError):
+  """A present `context.run` of null is not an absent run."""
+
+  def __init__(self) -> None:
+    super().__init__("context.run must be a mapping")
+
+
+def normalize_run_attribution(raw: Any) -> dict[str, str]:
+  """The `{case, purpose, agent}` a session records from an init `context.run`.
+
+  An absent run (`None`) or an absent field defaults. A present run must be an
+  object of only those keys. A present null, or any other present value that
+  is not a slug of at most 200 characters, is refused. A well-formed value is
+  case-folded, never truncated.
+  """
+
+  if raw is None:
+    return dict(DEFAULT_RUN_ATTRIBUTION)
+  if not isinstance(raw, Mapping):
+    raise ValueError("context.run must be an object")
+  if set(raw.keys()) - _RUN_FIELDS:
+    raise ValueError("context.run contains unknown keys")
+  normalized: dict[str, str] = {}
+  for key, default in DEFAULT_RUN_ATTRIBUTION.items():
+    if key not in raw:
+      normalized[key] = default
+      continue
+    val = raw[key]
+    if val is None:
+      raise ValueError(f"context.run.{key} must be a non-empty slug")
+    if isinstance(val, str) and _RUN_SLUG_RE.fullmatch(val):
+      normalized[key] = val.lower()
+      continue
+    raise ValueError(f"context.run.{key} must match [A-Za-z0-9._-]{{1,200}}")
+  return normalized
+
+
+def init_context_run_attribution(context: Any) -> dict[str, str]:
+  """The run an init context names, before any session is created or expired.
+
+  An absent `run` key defaults. A present null is refused here: it is not an
+  absent run. A present object is parsed by `normalize_run_attribution`.
+  """
+
+  if context is not None and "run" in context:
+    raw = context["run"]
+    if raw is None:
+      raise PresentRunMustBeMapping()
+    return normalize_run_attribution(raw)
+  return dict(DEFAULT_RUN_ATTRIBUTION)
+
+
+def run_attribution_spend_attrs(run_attribution: Mapping[str, Any] | None) -> dict[str, str]:
+  """The `api_spend_events.attrs_json` keys a session's run attribution books."""
+
+  run = normalize_run_attribution(run_attribution)
+  return {f"run_{key}": run[key] for key in DEFAULT_RUN_ATTRIBUTION}
+
+
+#: The environment every launch packet exports; a client puts these in its init context.
+RUN_ATTRIBUTION_ENV: Mapping[str, str] = MappingProxyType(
+  {"case": "HANK_RUN_CASE", "purpose": "HANK_RUN_PURPOSE", "agent": "AGENT_NAME"}
+)
+
+
+def run_context_from_env(environ: Mapping[str, str]) -> dict[str, dict[str, str]]:
+  """The init-context fragment `{"run": {...}}` a client sends from its environment.
+
+  An unset or empty variable is omitted, so the gateway defaults that field.
+  A present non-empty value is stripped and case-folded; if it is not a slug
+  of at most 200 characters, this raises rather than dropping the field.
+  """
+
+  run: dict[str, str] = {}
+  for field_name, variable in RUN_ATTRIBUTION_ENV.items():
+    raw_val = environ.get(variable)
+    if raw_val is None or raw_val == "":
+      continue
+    folded = raw_val.strip().lower()
+    if not _RUN_SLUG_RE.fullmatch(folded):
+      raise ValueError(f"Invalid {variable} run attribution slug: {raw_val!r}")
+    run[field_name] = folded
+  return {"run": run} if run else {}
 
 
 JWT_ALGORITHM = "HS256"
@@ -69,6 +168,218 @@ WorkflowSettlementObstructionReader = Callable[[], tuple[Any, ...]]
 def _normalize_optional_identity_value(value: str | None) -> str | None:
   normalized = value.strip() if isinstance(value, str) else value
   return normalized or None
+
+
+class SessionLife(str, Enum):
+  """Recorded lifecycle of a GatewaySession object owned by SessionStore."""
+
+  LIVE = "LIVE"
+  RETIRING = "RETIRING"
+  GONE = "GONE"
+
+
+class SessionRegistrationRefused(ValueError):
+  """Refusal to register a session under an id whose prior object is LIVE or RETIRING."""
+
+  def __init__(self, reason: Literal["id_live", "prior_retiring"], message: str) -> None:
+    self.reason = reason
+    super().__init__(message)
+
+
+SessionLifeEvent = Literal["register", "expire", "retire_complete"]
+
+
+def step_session_life(
+  life: SessionLife | None,
+  event: SessionLifeEvent,
+) -> tuple[SessionLife | None, str]:
+  """Pure transition table for a session's life (none -> LIVE -> RETIRING -> GONE)."""
+
+  if event == "register":
+    if life is None or life is SessionLife.GONE:
+      return SessionLife.LIVE, "registered"
+    if life is SessionLife.LIVE:
+      return SessionLife.LIVE, "refused:id_live"
+    return SessionLife.RETIRING, "refused:prior_retiring"
+  if event == "expire":
+    if life is None or life is SessionLife.GONE:
+      return life, "not_found"
+    if life is SessionLife.LIVE:
+      return SessionLife.RETIRING, "retiring"
+    return SessionLife.RETIRING, "already_retiring"
+  if event == "retire_complete":
+    if life is SessionLife.RETIRING:
+      return SessionLife.GONE, "gone"
+    return life, "refused"
+  return life, "refused"
+
+
+TurnKind = Literal["chat", "continuation", "direct"]
+TurnPhase = Literal["idle", "preparing", "answering", "settling"]
+
+
+@dataclass(eq=False)
+class TurnClaim:
+  """Opaque handle held by one request; compared by identity."""
+
+  ref: TurnRef
+  kind: TurnKind
+
+
+@dataclass(frozen=True)
+class SlotVacant:
+  pass
+
+
+@dataclass(frozen=True)
+class SlotReserved:
+  claim: TurnClaim
+
+
+@dataclass(frozen=True)
+class SlotAttached:
+  claim: TurnClaim
+  turn: "SessionStream"
+
+
+TurnSlot = SlotVacant | SlotReserved | SlotAttached
+SLOT_VACANT = SlotVacant()
+
+
+@dataclass(frozen=True)
+class SlotReservedOutcome:
+  claim: TurnClaim
+
+
+@dataclass(frozen=True)
+class SlotBusy:
+  phase: TurnPhase
+  vacated: asyncio.Event
+
+
+@dataclass(frozen=True)
+class SlotRefused:
+  reason: str
+
+
+SlotReserveOutcome = SlotReservedOutcome | SlotBusy | SlotRefused
+
+
+@dataclass(frozen=True)
+class SlotAttachedOutcome:
+  context: Any = None
+
+
+@dataclass(frozen=True)
+class SlotLost:
+  reason: str = "claim_lost"
+
+
+@dataclass(frozen=True)
+class SlotSpendRefused:
+  kind: Literal["not_consumed", "consumed_not_runnable"]
+  code: str
+  message: str
+  status_code: int
+
+
+SlotAttachOutcome = SlotAttachedOutcome | SlotLost | SlotSpendRefused
+
+
+@dataclass(frozen=True)
+class SlotFinished:
+  turn: "SessionStream | None" = None
+  recorded_replayable: bool = False
+
+
+@dataclass(frozen=True)
+class SlotFinishLost:
+  reason: str = "claim_lost"
+
+
+SlotFinishOutcome = SlotFinished | SlotFinishLost
+TurnSlotEvent = Literal["reserve", "attach", "finish", "retire"]
+
+
+def step_turn_slot(
+  slot: TurnSlot,
+  life: SessionLife,
+  event: TurnSlotEvent,
+  *,
+  claim: TurnClaim | None = None,
+  new_claim: TurnClaim | None = None,
+  turn: "SessionStream | None" = None,
+  revoked: bool = False,
+  turn_has_terminal: bool = False,
+) -> tuple[TurnSlot, str]:
+  """Pure transition table for a session's single-writer turn slot."""
+
+  if isinstance(slot, SlotVacant):
+    if event == "reserve":
+      if life is SessionLife.LIVE and new_claim is not None:
+        return SlotReserved(new_claim), "reserved"
+      return SLOT_VACANT, "refused:session_retired"
+    if event == "attach":
+      return SLOT_VACANT, ("lost:session_retired" if revoked else "lost:claim_lost")
+    if event == "finish":
+      return SLOT_VACANT, "lost:claim_lost"
+    if event == "retire":
+      return SLOT_VACANT, "vacant"
+    return SLOT_VACANT, "refused"
+
+  if isinstance(slot, SlotReserved):
+    if event == "reserve":
+      return slot, "busy:preparing"
+    if event == "attach":
+      if claim is slot.claim and turn is not None:
+        return SlotAttached(slot.claim, turn), "attached"
+      return slot, ("lost:session_retired" if revoked else "lost:claim_lost")
+    if event == "finish":
+      if claim is slot.claim:
+        return SLOT_VACANT, "finished"
+      return slot, "lost:claim_lost"
+    if event == "retire":
+      return SLOT_VACANT, "revoked"
+    return slot, "refused"
+
+  # SlotAttached
+  if event == "reserve":
+    return slot, ("busy:settling" if turn_has_terminal else "busy:answering")
+  if event == "attach":
+    return slot, "lost:claim_lost"
+  if event == "finish":
+    if claim is slot.claim:
+      if slot.claim.kind in ("chat", "continuation"):
+        return SLOT_VACANT, "finished_replayable"
+      return SLOT_VACANT, "finished"
+    return slot, "lost:claim_lost"
+  if event == "retire":
+    return slot, "attached"
+  return slot, "refused"
+
+
+def _default_close_turn_stream(active_turn: "SessionStream") -> None:
+  """Close a turn's stream on slot finish: terminal if missing, close log, release leases."""
+
+  disconnect_handle = active_turn.client_disconnect_handle
+  if disconnect_handle is not None:
+    disconnect_handle.cancel()
+    active_turn.client_disconnect_handle = None
+  event_log = active_turn.event_log
+  if not log_has_terminal(event_log):
+    if not any(entry.event.get("type") == "interrupted" for entry in event_log.entries):
+      event_log.append({"type": "interrupted", "reason": "turn_cancelled"})
+    event_log.append({
+      "type": "stream_complete",
+      "terminal_disposition": "interrupted",
+      "reason": "turn_cancelled",
+    })
+  if not event_log.closed:
+    event_log.close()
+  lease = active_turn.research_file_activity_lease
+  active_turn.research_file_activity_lease = None
+  if lease is not None:
+    lease.release()
 
 
 def session_owner_user_id(
@@ -184,27 +495,20 @@ class StreamSubscriber:
 
 @dataclass
 class SessionStream:
-  """Live and grace-window state for the current chat turn."""
+  """Live stream state for one turn."""
 
   event_log: EventLog
   runner_task: asyncio.Task[Any] | None
+  turn_id: str = field(default_factory=lambda: f"turn_{uuid.uuid4().hex[:12]}")
   research_file_id: int | None = None
   research_file_activity_lease: Any | None = field(default=None, repr=False)
   runtime_owner: Any | None = field(default=None, repr=False)
   subscribers: Dict[str, StreamSubscriber] = field(default_factory=dict)
   transcript_written_seqs: set[int] = field(default_factory=set)
-  cleanup_handle: asyncio.TimerHandle | None = None
   session: GatewaySession | None = field(default=None, repr=False, compare=False)
   client_disconnect_handle: asyncio.TimerHandle | None = None
-  #: Set once this turn has released everything the next turn needs: the
-  #: teardown that follows the terminal event is not the turn, and the next
-  #: message waits for it instead of being refused as "already running".
+  #: Set once this turn has finished and vacated the session slot.
   settled: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
-  #: Set once this turn holds ``session.active_turn``. The request that
-  #: dispatched the turn owns this object from the start and waits on this
-  #: event, so it never has to guess which turn the session slot holds while
-  #: the previous turn is still tearing down.
-  attached: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
 
   @property
   def is_running(self) -> bool:
@@ -237,6 +541,13 @@ class RequestToolPrefix:
   framing_tool: dict[str, Any] | None = None
 
 
+#: What a session is for. The kind lives in the session store only (`GatewaySession.kind`,
+#: `SessionStore._session_kinds`), never in the bearer. `relay` is the IBKR relay's sign-in: its one
+#: reader is `AuthManager.verify_relay_token`; every other verify entry refuses it.
+SessionKind = Literal["chat", "control", "relay"]
+RELAY_SESSION_NOT_ADMITTED = "relay_session_not_admitted"
+
+
 @dataclass
 class GatewaySession:
   """Mutable per-user runtime state.
@@ -259,7 +570,7 @@ class GatewaySession:
   model_entitled_keys: frozenset[str] = field(default_factory=frozenset)
   enrolled_user_key_providers: frozenset[str] = frozenset()
   unavailable_user_key_providers: frozenset[str] = frozenset()
-  kind: Literal["chat", "control"] = "chat"
+  kind: SessionKind = "chat"
   auth_config: dict[str, Any] | None = field(default=None, repr=False)
   session_token: str | None = field(default=None, repr=False)
   tenant_id: str | None = None
@@ -276,6 +587,9 @@ class GatewaySession:
   #: ``capability_run_overrides``; it outranks saved user and firm presets.
   model_preset: str | None = None
   channel: Optional[str] = None
+  #: The `{case, purpose, agent}` the init context's `run` claims, each field
+  #: defaulted on its own; informational, never part of resume ownership.
+  run_attribution: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_RUN_ATTRIBUTION))
   owner_user_id: str | None = None
   raw_user_id: str | None = None
   user_slug: str | None = None
@@ -284,13 +598,12 @@ class GatewaySession:
   identity_status: str | None = None
   is_public: bool = False
   schema_version: int = DEFAULT_SCHEMA_VERSION
-  stream_active: bool = False
-  active_turn: Optional[SessionStream] = None
-  #: The turn most recently cleared from ``active_turn`` whose log already
-  #: holds its terminal event. A subscriber that lost its stream during the
-  #: quiet tail and reconnects after the grace clear replays from here instead
-  #: of being refused; the next turn's attach replaces it.
-  last_completed_turn: Optional[SessionStream] = None
+  life: SessionLife = SessionLife.LIVE
+  incarnation: int = 0
+  slot: TurnSlot = field(default_factory=lambda: SLOT_VACANT)
+  #: The most recently finished chat or continuation turn. Written only by
+  #: ``finish_turn``; read by reconnect, snapshot, Stop, and recaps.
+  last_replayable_turn: Optional[SessionStream] = None
   #: Admitted batches running on this session's token, keyed
   #: ``(owner_user_id, batch_id)``. Written and cleared only by
   #: ``BatchTaskRegistry`` (admission, cancel, terminal). A batch is a unit of
@@ -299,18 +612,11 @@ class GatewaySession:
   admitted_batches: Set[tuple[str, int]] = field(default_factory=set)
   cached_usage: SessionUsageSummary | None = None
   pending_tools: Dict[str, Dict] = field(default_factory=dict)
-  # The single writer of MCP load state (T3-I12). The loaded-server set, the
-  # deferred-tool set and the dispatcher allowlist are all derived from this
-  # fold by `mcp_activation.derive_live_surface`; none of them is stored, so
-  # none of them can disagree with another.
+  # The single writer of load state (T3-I12): every MCP server load and every
+  # local load and unload, in order. The loaded-server set, the deferred-tool
+  # set, the dispatcher allowlist and `loaded_local_tools` are all derived from
+  # this fold; none of them is stored, so none of them can disagree with another.
   mcp_activation_fold: McpActivationFold = field(default_factory=McpActivationFold)
-  loaded_local_tools: Set[str] = field(default_factory=set)
-  #: Exact research-door ceiling and tool-pack mapping recorded by
-  #: `build_local_tool_handlers` beside the session's `load_tools` handler.
-  #: `None` means no frozen ceiling / no pack catalog, respectively; these
-  #: are declared session state, never inferred with an attribute fallback.
-  research_door_grant_ceiling: frozenset[str] | None = None
-  load_tool_packs: Mapping[str, dict[str, Any]] | None = None
   request_tool_prefix: RequestToolPrefix = field(
     default_factory=RequestToolPrefix,
     init=False,
@@ -367,6 +673,9 @@ class GatewaySession:
     default=None,
     repr=False,
   )
+  autonomous_jobs_store_job_id: str | None = None
+  autonomous_input_continuation: InputContinuation | None = None
+  autonomous_input_continuation_consumed: bool = False
   autonomous_task_id: str | None = None
   autonomous_channel_id: str | None = None
   autonomous_launch_nonce: str | None = None
@@ -380,6 +689,42 @@ class GatewaySession:
     default=None,
     repr=False,
   )
+  # The parent's claim token for the one approved call this child continues.
+  # Read from the launch pipe by the child entry, handed to the executor once
+  # and cleared; never persisted, never in a repr. ``None`` outside such a
+  # child; a call that needs a claim and finds none holds no claim, and the
+  # executor refuses it.
+  autonomous_approval_claim_token: str | None = field(
+    default=None,
+    repr=False,
+    compare=False,
+  )
+  # Built by the run owner's child entry; handed to every runner that child
+  # builds. Absent outside such a child.
+  autonomous_call_row_reporter: CallRowReporter | None = field(
+    default=None,
+    repr=False,
+  )
+  input_answer_waiters: InputAnswerWaiters | None = field(default=None, repr=False, compare=False)
+  # The run's load rows as PartyLoad (control_run_id, load_seq, party, record): the
+  # launch envelope's in envelope order (run chain, oldest run first), then each
+  # load this run reports. ONE append-only list, shared by reference with every
+  # session derived from this one (never rebound), so a session derived before a
+  # load still sees it. Each party's fold takes its own lineage's rows from here,
+  # and a learning fork rebuilt cold applies its recorded cut to them.
+  autonomous_load_rows: list[PartyLoad] = field(
+    default_factory=list,
+    repr=False,
+  )
+  # This run's own control run id: half of a learning fork's launch cut point.
+  autonomous_control_run_id: str | None = None
+  # The run chain this run resumed from, oldest first, ending at this run's own id;
+  # it places a learning fork's cut among the runs, loads or not. Empty outside a run.
+  autonomous_run_chain: tuple[str, ...] = field(default=(), repr=False)
+  # The party keys whose rows this session's fold holds: the root's ("root",), a
+  # registry child's lineage task ids. None when the fold is not a party lineage
+  # (a learning fork holds a snapshot): no cut can name it, so none is recorded.
+  autonomous_load_party_keys: tuple[str, ...] | None = field(default=None, repr=False)
   autonomous_control_event_log: EventLog | None = field(default=None, repr=False)
   autonomous_session_log_authority: AutonomousSessionLogAuthority | None = field(
     default=None,
@@ -402,18 +747,47 @@ class GatewaySession:
   stage_skill_route: dict[str, str] | None = None
   purpose: str | None = None
   #: Who this session is for, minted positively by the door that creates it
-  #: (`caller_kind_for_channel` at chat init; the control plane and the runtime
-  #: child set `agent`). A product door that needs the caller's kind reads it and
-  #: refuses a session no door classified. Distinct from `purpose`, which is the
-  #: turn's context purpose and is rewritten on every /api/chat turn.
+  #: (the person's presence decides, `caller_kind_from_presence`, with or without a credentials
+  #: resolver; at chat init and at the control session door. A dispatched run's session and the
+  #: runtime child set `agent`). A product door
+  #: that needs the caller's kind reads it and refuses a session no door
+  #: classified. Distinct from `purpose`, which is the turn's context purpose
+  #: and is rewritten on every /api/chat turn.
   caller_kind: CallerKind | None = None
+  #: True only when this session was minted in this gateway process from a web subject
+  #: assertion verified for that very init (chat init or control-session mint), or, in a
+  #: placed runtime, from an init that presented its own placement's web door key (only the
+  #: edge holds it, and it presents it after verifying a fresh assertion). False for every
+  #: roster key whatever its channel, the Excel pane's Google dialog (it resolves
+  #: to a roster key), every restored session and every dispatched or child session. Deciding
+  #: an order reads it (`approving_an_order_requires_signed_in_person`).
+  signed_in_person: bool = False
+  #: Risk's optional verified sign-in method. Only the money decider reads it.
+  sign_in_method: Literal["google", "development", "unknown"] | None = None
+  #: Original authentication epoch timestamp (seconds) when the person signed in.
+  signed_in_at: int | None = None
+  #: The live connection this session proved (Form C section 3.3), and its level. Set by the
+  #: door that verifies the connection's own credential; None for every other session, which
+  #: is then a person's only by `signed_in_person`. The store re-checks `connection_id` at
+  #: every vote and setting write, so a revoke ends it on an open session.
+  connection_id: str | None = None
+  connection_level: ConnectionLevel | None = None
   #: Mints the per-turn delegated bearer an agent tool callback presents (the
   #: AuthManager sets it when it issues or verifies this session's token); the
   #: dispatcher injects that bearer into MCP meta instead of the session's own.
-  tool_callback_token_issuer: Callable[[str], str] | None = field(
+  #: Awaited: a placed runtime states the bearer to its edge before returning it.
+  tool_callback_token_issuer: Callable[[str], Coroutine[Any, Any, str]] | None = field(
     default=None, repr=False, compare=False,
   )
   tool_callback_tokens: Dict[str, str] = field(default_factory=dict, repr=False, compare=False)
+  #: turn id -> the expiry last stated to the edge for that turn's callback bearer.
+  tool_callback_binding_expiry: Dict[str, int] = field(default_factory=dict, repr=False, compare=False)
+  #: Keeps the binding of the callback bearer one tool call presents stated while that call
+  #: is in flight (the AuthManager sets it with the issuer); the dispatcher holds it open
+  #: around the call.
+  tool_callback_binding_keeper: Callable[[str], contextlib.AbstractAsyncContextManager[None]] | None = field(
+    default=None, repr=False, compare=False,
+  )
   learn_memory_nudge_turns: int = 0
   learn_skill_nudge_iters: int = 0
   learning_fork_config: LearningForkConfig | None = field(default=None, repr=False)
@@ -421,6 +795,7 @@ class GatewaySession:
     default=None,
     repr=False,
   )
+  learning_fork_tool_answerer: ToolAnswerer | None = field(default=None, repr=False)
   learning_fork_ledger: Any | None = field(default=None, repr=False)
   learning_fork_registry: Any | None = field(default=None, repr=False)
   workflow_output_reader: WorkflowOutputReader | None = field(
@@ -437,17 +812,22 @@ class GatewaySession:
     repr=False,
     compare=False,
   )
-  _commercial_dispatch_owner: object | None = field(default=None, repr=False)
+  commercial_work_starts_by_turn: dict[str, Any] = field(
+    default_factory=dict, repr=False, compare=False,
+  )
   _capability_selections_bound: bool = field(default=False, repr=False)
-  _expired: bool = field(default=False, repr=False)
+  _turn_counter: int = field(default=0, repr=False)
+  _revoked_claims: set[int] = field(default_factory=set, repr=False, compare=False)
+  _slot_vacated: asyncio.Event = field(default_factory=asyncio.Event, repr=False, compare=False)
   _expiry_hooks_complete: bool = field(default=False, repr=False)
+  _expiry_hooks_done: asyncio.Event = field(default_factory=asyncio.Event, repr=False, compare=False)
+  _gone_event: asyncio.Event = field(default_factory=asyncio.Event, repr=False, compare=False)
   _final_expiry_hook_index: int = field(default=0, repr=False)
   _expiry_task: asyncio.Task[None] | None = field(default=None, repr=False)
   _expiry_retry_handle: asyncio.TimerHandle | None = field(
     default=None,
     repr=False,
   )
-  _expiring: bool = False
 
   def __post_init__(self) -> None:
     self.enrolled_user_key_providers = validate_user_key_providers(
@@ -460,19 +840,183 @@ class GatewaySession:
       raise ValueError("user-key provider enrollment cannot be both known and unavailable")
     if self.owner_user_id is not None:
       self.owner_user_id = parse_storage_identity(self.owner_user_id).storage_id
+    if isinstance(self.slot, SlotVacant):
+      self._slot_vacated.set()
 
   @property
-  def turn_in_progress(self) -> bool:
-    """Whether this session holds a chat turn that has not published its terminal."""
+  def active_turn(self) -> SessionStream | None:
+    """The currently attached turn stream, or None when VACANT or RESERVED."""
 
-    turn = self.active_turn
-    return turn is not None and turn.in_progress
+    if isinstance(self.slot, SlotAttached):
+      return self.slot.turn
+    return None
+
+  def turn_phase(self) -> TurnPhase:
+    """Single canonical reader of 'is a turn in flight'."""
+
+    if isinstance(self.slot, SlotVacant):
+      return "idle"
+    if isinstance(self.slot, SlotReserved):
+      return "preparing"
+    return "settling" if log_has_terminal(self.slot.turn.event_log) else "answering"
+
+  def replayable_turn(self) -> SessionStream | None:
+    """Return the attached chat/continuation turn, else the last replayable turn."""
+
+    if isinstance(self.slot, SlotAttached) and self.slot.claim.kind in ("chat", "continuation"):
+      return self.slot.turn
+    return self.last_replayable_turn
+
+  def reserve_turn(self, kind: TurnKind) -> SlotReserveOutcome:
+    """Reserve this session's single writer slot synchronously."""
+
+    candidate = TurnClaim(
+      ref=TurnRef(
+        session_id=self.session_id,
+        incarnation=self.incarnation,
+        turn_no=self._turn_counter + 1,
+      ),
+      kind=kind,
+    )
+    turn_has_terminal = (
+      isinstance(self.slot, SlotAttached)
+      and log_has_terminal(self.slot.turn.event_log)
+    )
+    next_slot, outcome = step_turn_slot(
+      self.slot,
+      self.life,
+      "reserve",
+      new_claim=candidate,
+      turn_has_terminal=turn_has_terminal,
+    )
+    if outcome == "reserved":
+      self._turn_counter += 1
+      self.slot = next_slot
+      self._slot_vacated.clear()
+      return SlotReservedOutcome(claim=candidate)
+    if outcome == "refused:session_retired":
+      return SlotRefused(reason="session_retired")
+    if outcome == "busy:preparing":
+      return SlotBusy(phase="preparing", vacated=self._slot_vacated)
+    if outcome == "busy:settling":
+      return SlotBusy(phase="settling", vacated=self._slot_vacated)
+    return SlotBusy(phase="answering", vacated=self._slot_vacated)
+
+  def attach_turn(self, claim: TurnClaim, turn: SessionStream) -> SlotAttachedOutcome | SlotLost:
+    """Attach a turn stream under a held reservation claim synchronously."""
+
+    revoked = id(claim) in self._revoked_claims
+    next_slot, outcome = step_turn_slot(
+      self.slot,
+      self.life,
+      "attach",
+      claim=claim,
+      turn=turn,
+      revoked=revoked,
+    )
+    if outcome == "attached":
+      self.slot = next_slot
+      turn.session = self
+      return SlotAttachedOutcome()
+    reason = outcome.split(":", 1)[1] if ":" in outcome else "claim_lost"
+    return SlotLost(reason=reason)
+
+  def attach_turn_spending(
+    self,
+    claim: TurnClaim,
+    turn: SessionStream,
+    spend: Callable[[], Any],
+  ) -> SlotAttachOutcome:
+    """Check the claim, execute the one-time spend, and attach only on Consumed."""
+
+    if not (isinstance(self.slot, SlotReserved) and self.slot.claim is claim):
+      reason = "session_retired" if id(claim) in self._revoked_claims else "claim_lost"
+      return SlotLost(reason=reason)
+    outcome = spend()
+    kind = getattr(outcome, "reason", None)
+    if kind == "not_consumed":
+      return SlotSpendRefused(
+        kind="not_consumed",
+        code=str(outcome.code),
+        message=str(outcome.message),
+        status_code=int(outcome.status_code),
+      )
+    if kind == "consumed_not_runnable":
+      return SlotSpendRefused(
+        kind="consumed_not_runnable",
+        code=str(outcome.code),
+        message=str(outcome.message),
+        status_code=int(outcome.status_code),
+      )
+    attached = self.attach_turn(claim, turn)
+    if isinstance(attached, SlotLost):
+      return attached
+    return SlotAttachedOutcome(context=getattr(outcome, "context", None))
+
+  def finish_turn(
+    self,
+    claim: TurnClaim,
+    *,
+    close_stream: Callable[[SessionStream], None] | None = None,
+  ) -> SlotFinishOutcome:
+    """Release a RESERVED or ATTACHED claim synchronously."""
+
+    prev_slot = self.slot
+    next_slot, outcome = step_turn_slot(
+      prev_slot,
+      self.life,
+      "finish",
+      claim=claim,
+    )
+    if outcome.startswith("lost:"):
+      return SlotFinishLost(reason=outcome.split(":", 1)[1])
+    if isinstance(prev_slot, SlotAttached):
+      turn = prev_slot.turn
+      closer = close_stream if close_stream is not None else _default_close_turn_stream
+      recorded_replayable = outcome == "finished_replayable"
+      try:
+        closer(turn)
+      finally:
+        self.slot = next_slot
+        if recorded_replayable:
+          self.last_replayable_turn = turn
+        turn.settled.set()
+        self._slot_vacated.set()
+      return SlotFinished(turn=turn, recorded_replayable=recorded_replayable)
+    self.slot = next_slot
+    self._slot_vacated.set()
+    return SlotFinished(turn=None, recorded_replayable=False)
+
+  def _retire_slot(self) -> None:
+    """Apply session retirement to the slot in the same loop step as LIVE -> RETIRING."""
+
+    prev_slot = self.slot
+    next_slot, outcome = step_turn_slot(prev_slot, self.life, "retire")
+    if outcome == "revoked" and isinstance(prev_slot, SlotReserved):
+      self._revoked_claims.add(id(prev_slot.claim))
+      self.slot = next_slot
+      self._slot_vacated.set()
+
+  async def await_expiry_hooks_done(self) -> None:
+    await self._expiry_hooks_done.wait()
+
+  async def await_gone(self) -> None:
+    await self._gone_event.wait()
 
   @property
   def conversation_session_id(self) -> str:
     """The session id the durable log was created under: the origin's after an init-time resume."""
 
     return self.resumed_from_session_id or self.session_id
+
+  @property
+  def loaded_local_tools(self) -> DerivedToolNames:
+    """The local tools this session has loaded, folded from its load records.
+
+    Read-only: a load or unload is a record appended to `mcp_activation_fold`.
+    """
+
+    return DerivedToolNames(lambda: self.mcp_activation_fold.loaded_local_tools)
 
 
 def child_gateway_session(
@@ -483,9 +1027,10 @@ def child_gateway_session(
   auth_config: Mapping[str, Any],
   user_id: str,
   user_email: str | None,
+  load_party_key: str | None = None,
 ) -> GatewaySession:
-  """Mint a child session from admitted tenancy and materialized child auth."""
-  return GatewaySession(
+  """Mint a child with its own load state and the run's existing reporter."""
+  child = GatewaySession(
     session_id=session_id,
     api_key_hash=parent.api_key_hash,
     created_at=parent.created_at,
@@ -500,9 +1045,22 @@ def child_gateway_session(
     unavailable_user_key_providers=parent.unavailable_user_key_providers,
     auth_config=dict(auth_config),
     channel=parent.channel,
+    run_attribution=dict(parent.run_attribution),
     is_public=parent.is_public,
     tenant_id=tenant.tenant_id if tenant is not None else None,
   )
+  child.mcp_activation_fold = parent.mcp_activation_fold.for_party(
+    load_party_key if load_party_key is not None else session_id,
+  )
+  if parent.autonomous_call_row_reporter is not None:
+    child.autonomous_call_row_reporter = parent.autonomous_call_row_reporter
+  child.autonomous_load_rows = parent.autonomous_load_rows
+  child.autonomous_control_run_id = parent.autonomous_control_run_id
+  child.autonomous_run_chain = parent.autonomous_run_chain
+  child.autonomous_load_party_keys = (
+    load_party_key if load_party_key is not None else session_id,
+  )
+  return child
 
 
 def bind_session_capability_selections(
@@ -529,6 +1087,16 @@ def bind_session_capability_selections(
   session.capability_run_overrides = MappingProxyType(normalized)
   session.model_preset = model_preset
   session._capability_selections_bound = True
+
+
+def service_credential_handle_id(*, tenant_id: str, provider: str) -> str:
+  """The deployment's one credential slot for a provider family.
+
+  A service-principal credential is named by this slot, so a bind frozen under
+  it reauthorizes in any later context that holds the slot's credential.
+  """
+
+  return f"service:{tenant_id}:capability:{provider}"
 
 
 def bind_session_credentials(
@@ -579,6 +1147,10 @@ def bind_session_credentials(
     # material. The capability materializer resolves this exact user's pool.
     handle_id = user_key_handle_id(
       risk_user_id=session.risk_user_id, provider=credential_provider,
+    )
+  if handle_id is None and generation_ref is None and credential_principal == "service":
+    handle_id = service_credential_handle_id(
+      tenant_id=normalized_tenant_id, provider=credential_provider,
     )
   handle = CredentialHandle(
     handle_id=handle_id or generation_ref or f"cred_{uuid.uuid4().hex}",
@@ -633,11 +1205,36 @@ class SessionStore:
     self.ttl = ttl
     self.ttl_resolver = ttl_resolver
     self.sessions: Dict[str, GatewaySession] = {}
-    self._session_kinds: Dict[str, Literal["chat", "control"]] = {}
+    self._session_kinds: Dict[str, SessionKind] = {}
+    self._incarnation_counter: int = 0
     self._on_expiry: OnSessionExpiry | None = None
     self._on_expiry_hooks: list[OnSessionExpiry] = []
     self._on_final_expiry_hooks: list[OnSessionExpiry] = []
     self._expiry_blockers: list[SessionExpiryBlocker] = []
+    self._resume_log_locks: Dict[Path, tuple[asyncio.Lock, int]] = {}
+
+  @contextlib.asynccontextmanager
+  async def hold_log_resume(self, path: Path) -> AsyncGenerator[None, None]:
+    """Serialize resume-check, prior-session expiry wait, and new-session binding for one log."""
+    target = Path(path).resolve(strict=False)
+    entry = self._resume_log_locks.get(target)
+    if entry is None:
+      lock = asyncio.Lock()
+      self._resume_log_locks[target] = (lock, 1)
+    else:
+      lock, waiters = entry
+      self._resume_log_locks[target] = (lock, waiters + 1)
+    try:
+      async with lock:
+        yield
+    finally:
+      cur = self._resume_log_locks.get(target)
+      if cur is not None:
+        cur_lock, cur_waiters = cur
+        if cur_waiters <= 1:
+          self._resume_log_locks.pop(target, None)
+        else:
+          self._resume_log_locks[target] = (cur_lock, cur_waiters - 1)
 
   def set_on_expiry(self, hook: OnSessionExpiry) -> None:
     """Replace the session-expiry cleanup hook.
@@ -676,7 +1273,7 @@ class SessionStore:
     model_entitled_keys: frozenset[str] = frozenset(),
     enrolled_user_key_providers: frozenset[str] = frozenset(),
     unavailable_user_key_providers: frozenset[str] = frozenset(),
-    kind: Literal["chat", "control"] = "chat",
+    kind: SessionKind = "chat",
     auth_config: dict[str, Any] | None = None,
     ttl_seconds: int | None = None,
     schema_version: int = DEFAULT_SCHEMA_VERSION,
@@ -773,6 +1370,9 @@ class SessionStore:
         session_credential_handle,
         allow_service_for_interactive=allow_service_for_interactive,
       )
+    self._incarnation_counter += 1
+    session.incarnation = self._incarnation_counter
+    session.life = SessionLife.LIVE
     self.sessions[session_id] = session
     self._session_kinds[session_id] = kind
     return session
@@ -787,28 +1387,35 @@ class SessionStore:
       or not session.api_key_hash
       or session.expires_at <= session.created_at
       or session.kind not in {"chat", "control"}
-      or session._expired
+      or session.life is not SessionLife.LIVE
     ):
       raise ValueError("registered session is invalid")
     existing = self.sessions.get(session.session_id)
-    if existing is not None and not existing._expired:
-      raise ValueError("session_id is already registered")
+    existing_life = existing.life if existing is not None else None
+    _next_life, outcome = step_session_life(existing_life, "register")
+    if outcome == "refused:id_live":
+      raise SessionRegistrationRefused("id_live", "session_id is already registered")
+    if outcome == "refused:prior_retiring":
+      raise SessionRegistrationRefused("prior_retiring", "prior session under session_id is retiring")
+    self._incarnation_counter += 1
+    session.incarnation = self._incarnation_counter
+    session.life = SessionLife.LIVE
     self.sessions[session.session_id] = session
     self._session_kinds[session.session_id] = session.kind
 
   def get_session(self, session_id: str) -> Optional[GatewaySession]:
     session = self.sessions.get(session_id)
-    if session is None or session._expired:
+    if session is None or session.life is not SessionLife.LIVE:
       return None
     return session
 
   def visible_sessions_snapshot(self) -> tuple[GatewaySession, ...]:
-    """Return sessions that have not been expired."""
+    """Return sessions that are LIVE."""
 
     return tuple(
       session
       for session in tuple(self.sessions.values())
-      if not session._expired
+      if session.life is SessionLife.LIVE
     )
 
   def live_session_bound_to_log(self, path: Path) -> GatewaySession | None:
@@ -834,11 +1441,20 @@ class SessionStore:
         return session
     return None
 
+  def _begin_retirement(self, session: GatewaySession) -> str:
+    next_life, outcome = step_session_life(session.life, "expire")
+    if outcome == "retiring" and next_life is SessionLife.RETIRING:
+      session.life = SessionLife.RETIRING
+      session._retire_slot()
+    return outcome
+
   def expire_session(self, session_id: str) -> None:
     session = self.sessions.get(session_id)
     if session is None:
       return
-    session._expired = True
+    outcome = self._begin_retirement(session)
+    if outcome == "not_found":
+      return
     try:
       loop = asyncio.get_running_loop()
     except RuntimeError:
@@ -848,10 +1464,14 @@ class SessionStore:
         or self._on_final_expiry_hooks
       ):
         return
-      session._expiring = True
-      self.sessions.pop(session_id, None)
-      self._session_kinds.pop(session_id, None)
+      session._expiry_hooks_complete = True
+      session._expiry_hooks_done.set()
+      session.life = SessionLife.GONE
+      if self.sessions.get(session_id) is session:
+        self.sessions.pop(session_id, None)
+        self._session_kinds.pop(session_id, None)
       self._cleanup_session_files(session)
+      session._gone_event.set()
       return
     task = session._expiry_task
     if task is None or task.done():
@@ -865,7 +1485,9 @@ class SessionStore:
     session = self.sessions.get(session_id)
     if session is None:
       return
-    session._expired = True
+    outcome = self._begin_retirement(session)
+    if outcome == "not_found":
+      return
     task = session._expiry_task
     if task is None or task.done():
       task = asyncio.create_task(
@@ -884,16 +1506,21 @@ class SessionStore:
     if not session._expiry_hooks_complete:
       await self._safe_expiry_hooks(session, self._immediate_expiry_hooks())
       session._expiry_hooks_complete = True
+      session._expiry_hooks_done.set()
     if self._expiry_blocked(session):
       self._schedule_expiry_retry(session)
       return
-    session._expiring = True
     if not await self._run_final_expiry_hooks(session):
       self._schedule_expiry_retry(session)
       return
     self._cleanup_session_files(session)
-    self.sessions.pop(session.session_id, None)
-    self._session_kinds.pop(session.session_id, None)
+    next_life, _ = step_session_life(session.life, "retire_complete")
+    if next_life is SessionLife.GONE:
+      session.life = SessionLife.GONE
+    if self.sessions.get(session.session_id) is session:
+      self.sessions.pop(session.session_id, None)
+      self._session_kinds.pop(session.session_id, None)
+    session._gone_event.set()
 
   def _schedule_expiry_retry(self, session: GatewaySession) -> None:
     existing = session._expiry_retry_handle
@@ -946,6 +1573,8 @@ class SessionStore:
     return True
 
   def _expiry_blocked(self, session: GatewaySession) -> bool:
+    if isinstance(session.slot, SlotAttached):
+      return True
     for blocker in tuple(self._expiry_blockers):
       try:
         count = blocker(session)
@@ -969,29 +1598,47 @@ class SessionStore:
 AGENT_TOOL_CALLBACK_PURPOSE = "agent_tool_callback"
 #: The stored purpose of a detached runtime child's session (set at launch).
 AUTONOMOUS_RUNTIME_SESSION_PURPOSE = "autonomous_runtime"
-#: Chat init mints the session's caller kind from its client channel: a human at
-#: a product client, or an agent program operating the user's session (the `mcp`
-#: channel). Classification is positive on both sides; a session with no caller
-#: kind is refused by a door that needs it.
-HUMAN_SESSION_CHANNELS = frozenset({"excel", "web", "cli", "tui", "telegram", "discord"})
-AGENT_CLIENT_SESSION_CHANNELS = frozenset({"mcp"})
+def parse_recorded_caller_kind(event: Mapping[str, object]) -> CallerKind | None:
+  """The caller kind a stored attach event recorded, parsed strictly.
 
-
-def caller_kind_for_channel(channel: str | None) -> CallerKind | None:
-  """The caller kind a chat session minted for `channel` carries; None for a
-  channel no door attributes (`public`), which a caller-kind reader then refuses."""
-  if channel in HUMAN_SESSION_CHANNELS:
+  An absent key (an attach written before caller kinds were recorded) and a null
+  value (the writing session had no caller kind) are both unclassified, which every
+  door that reads the kind refuses; any value but `human` or `agent` is corrupt.
+  """
+  if "caller_kind" not in event:
+    return None
+  value = event["caller_kind"]
+  if value is None:
+    return None
+  if value == "human":
     return "human"
-  if channel in AGENT_CLIENT_SESSION_CHANNELS:
+  if value == "agent":
     return "agent"
-  return None
+  raise ValueError(f"attach caller_kind must be 'human', 'agent' or null, got {value!r}")
+
+
 _TOOL_CALLBACK_TOKEN_TURNS_KEPT = 8
+# How long a placed runtime's edge routes a tool-callback bearer after the runtime last stated
+# it. The runtime restates it once less than half remains: at each dispatch, and on a timer
+# while a tool call presenting it is in flight (an MCP tool call has no deadline), so the
+# binding lasts as long as the work that uses it and lapses this long after the work ends.
+# `session.expires_at` is a client hint the store never enforces, so it is not this lifetime.
+_TOOL_CALLBACK_BINDING_SECONDS = 7200
+_TOOL_CALLBACK_BINDING_RECHECK_SECONDS = _TOOL_CALLBACK_BINDING_SECONDS // 8
+
+log = logging.getLogger(__name__)
 
 
 class AuthManager:
   """Issue and verify JWT session tokens for the gateway HTTP API."""
 
-  def __init__(self, secret: str, valid_keys: Set[str], session_store: SessionStore) -> None:
+  def __init__(
+    self,
+    secret: str,
+    valid_keys: Set[str],
+    session_store: SessionStore,
+    relay_identities: Mapping[str, Mapping[str, Any]] | None = None,
+  ) -> None:
     # Anyone holding the secret can mint a session for any user, and an HS256 key
     # shorter than the hash output is brute-forceable from one issued token (RFC 7518
     # §3.2), so a short secret is an auth hole, not a configuration preference.
@@ -1003,6 +1650,22 @@ class AuthManager:
     self._valid_keys = set(valid_keys)
     self._requires_api_key = bool(self._valid_keys)
     self.session_store = session_store
+    # The relay key set: sha256(key) -> the person's identity row. It is no part of `_valid_keys`, so
+    # no door that validates an API key admits a relay key; `chat_init` asks `relay_identity` first.
+    self._relay_identities: dict[str, dict[str, Any]] = {
+      digest: dict(row) for digest, row in (relay_identities or {}).items()
+    }
+    # A placed runtime's edge routes a bearer only by a hash it bound; the delegated tool
+    # callback bearer is minted here, so its hash is stated to the edge before it is used.
+    self._tool_callback_registrar: Callable[[str, int], None] | None = None
+    # (session id, turn id) -> the statement of that turn's bearer the edge has not answered yet.
+    self._tool_callback_statements: dict[tuple[str, str], asyncio.Future[None]] = {}
+    # session id -> the timer restating that session's own bearer while its run lives elsewhere.
+    self._session_bearer_keepers: dict[str, asyncio.Task[None]] = {}
+
+  def bind_tool_callback_registrar(self, registrar: Callable[[str, int], None] | None) -> None:
+    """Set who learns each tool-callback bearer's (sha256 hex, binding expiry); None: nobody."""
+    self._tool_callback_registrar = registrar
 
   @staticmethod
   def hash_api_key(api_key: str) -> str:
@@ -1015,6 +1678,16 @@ class AuthManager:
     if not authorization or not authorization.startswith("Bearer "):
       raise HTTPException(status_code=401, detail="Missing Authorization header")
     return authorization.split(" ", 1)[1]
+
+  def relay_identity(self, api_key: str) -> dict[str, Any] | None:
+    """The identity row of a relay key, by the key's sha256; None when the key is no relay key.
+
+    An empty or whitespace key is no relay key, whatever the set holds.
+    """
+    if not api_key.strip():
+      return None
+    row = self._relay_identities.get(hashlib.sha256(api_key.encode("utf-8")).hexdigest())
+    return None if row is None else dict(row)
 
   def register_api_key(self, api_key: str) -> None:
     """Admit a credential to the authoritative valid-key set."""
@@ -1043,30 +1716,194 @@ class AuthManager:
     self._bind_tool_callback_issuer(session)
     return token
 
-  def issue_tool_callback_token(self, session: GatewaySession, *, turn_id: str) -> str:
+  async def issue_tool_callback_token(self, session: GatewaySession, *, turn_id: str) -> str:
     """The delegated bearer an agent tool callback presents on `session`'s behalf
     during one turn: the session's identity, role, channel and entitlements with
-    `purpose=agent_tool_callback`, minted once per turn and cached on the session."""
+    `purpose=agent_tool_callback`, minted once per turn and cached on the session.
+
+    A placed runtime's edge has bound the bearer by the time it is returned: a refused
+    statement raises here, so no caller presents a bearer the edge would not route."""
     if type(turn_id) is not str or not turn_id.strip():
       raise ValueError("tool callback token requires a turn id")
-    cached = session.tool_callback_tokens.get(turn_id)
+    tokens = session.tool_callback_tokens
+    token = tokens.get(turn_id)
+    if token is None:
+      payload = {
+        **self._token_payload(session),
+        "purpose": AGENT_TOOL_CALLBACK_PURPOSE,
+        "turn_id": turn_id,
+      }
+      token = jwt.encode(payload, self._secret, algorithm=JWT_ALGORITHM)
+    # Raises when the edge did not bind it; nothing is cached, so the next call retries.
+    await self._state_tool_callback_binding(session, turn_id, token)
+    # A sibling call of this turn may have cached the bearer while this one waited.
+    cached = tokens.get(turn_id)
     if cached is not None:
       return cached
-    payload = {
-      **self._token_payload(session),
-      "purpose": AGENT_TOOL_CALLBACK_PURPOSE,
-      "turn_id": turn_id,
-    }
-    token = jwt.encode(payload, self._secret, algorithm=JWT_ALGORITHM)
-    tokens = session.tool_callback_tokens
     while len(tokens) >= _TOOL_CALLBACK_TOKEN_TURNS_KEPT:
-      del tokens[next(iter(tokens))]
+      evicted = next(iter(tokens))
+      del tokens[evicted]
+      session.tool_callback_binding_expiry.pop(evicted, None)
     tokens[turn_id] = token
     return token
+
+  async def _state_tool_callback_binding(self, session: GatewaySession, turn_id: str, token: str) -> None:
+    """State `token`'s hash to the edge unless more than half its binding is still ahead.
+
+    The registrar is a blocking call to the edge, which also proxies every stream of this
+    runtime: it runs in a worker thread, so the event loop keeps serving while the edge
+    answers. Calls of one turn that arrive while its statement is in flight share that
+    statement and its refusal; session state changes only here, on the loop.
+    """
+    registrar = self._tool_callback_registrar
+    if registrar is None:
+      return
+    statement_key = (session.session_id, turn_id)
+    while (stating := self._tool_callback_statements.get(statement_key)) is not None:
+      await asyncio.wait([stating])
+      if not stating.cancelled():
+        stating.result()
+        return
+      # The call that owned the statement was cancelled before the edge answered.
+    now = int(time.time())
+    if session.tool_callback_binding_expiry.get(turn_id, 0) - now > _TOOL_CALLBACK_BINDING_SECONDS // 2:
+      return
+    expires_at = now + _TOOL_CALLBACK_BINDING_SECONDS
+    stating = asyncio.ensure_future(
+      asyncio.to_thread(registrar, hashlib.sha256(token.encode("utf-8")).hexdigest(), expires_at)
+    )
+    self._tool_callback_statements[statement_key] = stating
+    try:
+      await stating
+    finally:
+      del self._tool_callback_statements[statement_key]
+    session.tool_callback_binding_expiry[turn_id] = expires_at
+
+  @contextlib.asynccontextmanager
+  async def keep_tool_callback_bound(self, session: GatewaySession, token: str) -> AsyncGenerator[None, None]:
+    """Hold `token`'s edge binding stated for as long as one tool call presenting it runs.
+
+    The statement made at dispatch covers a bounded time and the call has no deadline, so a
+    callback late in a long call would otherwise meet an edge that no longer routes it. A
+    token that is not one of `session`'s callback bearers is left alone.
+    """
+    turn_id = next(
+      (turn for turn, kept in session.tool_callback_tokens.items() if kept == token), None,
+    )
+    if self._tool_callback_registrar is None or turn_id is None:
+      yield
+      return
+
+    async def restate() -> None:
+      while True:
+        await asyncio.sleep(_TOOL_CALLBACK_BINDING_RECHECK_SECONDS)
+        try:
+          await self._state_tool_callback_binding(session, turn_id, token)
+        except Exception as exc:
+          # Several rechecks fit in the binding still ahead, so the next one retries.
+          log.warning("tool callback binding was not restated in flight: %s", exc)
+
+    keeper = asyncio.create_task(restate())
+    try:
+      yield
+    finally:
+      keeper.cancel()
+
+  @contextlib.asynccontextmanager
+  async def keep_session_bearer_bound(self, session: GatewaySession) -> AsyncGenerator[None, None]:
+    """Keep `session.session_token`'s edge binding stated while an interactive turn runs.
+
+    Interactive `/chat/init` sessions start with a 60m edge TTL; long-running turns (e.g.,
+    multi-specialist TeamBoard synthesis) can run past 60m while actively executing. Restating
+    the session bearer on the edge's callback-bearer door extends `bearer_expiry` for the same
+    placement and generation so `/chat/subscribe` reconnects never abort with `401: session
+    expired`, while idle sessions still expire on their original TTL.
+    """
+    registrar = self._tool_callback_registrar
+    token = session.session_token
+    if registrar is None or not token:
+      yield
+      return
+    token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+    async def state() -> None:
+      await asyncio.to_thread(registrar, token_hash, int(time.time()) + _TOOL_CALLBACK_BINDING_SECONDS)
+
+    async def restate() -> None:
+      try:
+        await state()
+      except Exception as exc:
+        log.warning("active turn session bearer binding was not restated on start: %s", exc)
+      while True:
+        await asyncio.sleep(_TOOL_CALLBACK_BINDING_RECHECK_SECONDS)
+        try:
+          await state()
+        except Exception as exc:
+          log.warning("active turn session bearer binding was not restated in flight: %s", exc)
+
+    keeper = asyncio.create_task(restate())
+    try:
+      yield
+    finally:
+      keeper.cancel()
+      with contextlib.suppress(asyncio.CancelledError):
+        await keeper
+
+  async def issue_autonomous_session_token(self, session: GatewaySession) -> str:
+    """Register `session` and mint the bearer handed to its autonomous run, bound at the edge.
+
+    The run lives in another process with no issuer of its own, so it and its sub-agents
+    present this bearer on every tool callback; only this process can state it to a placed
+    runtime's edge. It returns once the edge has bound it, so the run starts only with a
+    bearer the edge routes, and keeps it stated until `expire_autonomous_session`. A refused
+    statement raises and leaves no session behind.
+    """
+    self.session_store.register_session(session)
+    try:
+      token = self.issue_token(session)
+      registrar = self._tool_callback_registrar
+      if registrar is not None:
+        token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+        async def state() -> None:
+          await asyncio.to_thread(registrar, token_hash, int(time.time()) + _TOOL_CALLBACK_BINDING_SECONDS)
+
+        await state()
+
+        async def restate() -> None:
+          while True:
+            await asyncio.sleep(_TOOL_CALLBACK_BINDING_RECHECK_SECONDS)
+            try:
+              await state()
+            except Exception as exc:
+              # Several rechecks fit in the binding still ahead, so the next one retries.
+              log.warning("autonomous session bearer binding was not restated: %s", exc)
+
+        self._release_session_bearer(session.session_id)
+        self._session_bearer_keepers[session.session_id] = asyncio.create_task(restate())
+      return token
+    except BaseException:
+      self._release_session_bearer(session.session_id)
+      self.session_store.expire_session(session.session_id)
+      raise
+
+  async def expire_autonomous_session(self, session_id: str) -> None:
+    """The run has ended: its bearer is no longer restated (the edge's binding lapses on its
+    stated expiry) and its session expires, so this runtime refuses the bearer at once."""
+    self._release_session_bearer(session_id)
+    await self.session_store.expire_session_async(session_id)
+
+  def _release_session_bearer(self, session_id: str) -> None:
+    keeper = self._session_bearer_keepers.pop(session_id, None)
+    if keeper is not None:
+      keeper.cancel()
 
   def _bind_tool_callback_issuer(self, session: GatewaySession) -> None:
     session.tool_callback_token_issuer = (
       lambda turn_id: self.issue_tool_callback_token(session, turn_id=turn_id)
+    )
+    session.tool_callback_binding_keeper = (
+      lambda token: self.keep_tool_callback_bound(session, token)
     )
 
   def _token_payload(self, session: GatewaySession) -> dict[str, Any]:
@@ -1131,7 +1968,7 @@ class AuthManager:
       raise HTTPException(status_code=401, detail="Unknown session")
     stored_kind = self.session_store._session_kinds.get(session_id)
     if (
-      stored_kind not in {"chat", "control"}
+      stored_kind not in {"chat", "control", "relay"}
       or session.kind != stored_kind
     ):
       raise HTTPException(status_code=401, detail="Session kind integrity check failed")
@@ -1210,16 +2047,31 @@ class AuthManager:
 
     return payload
 
-  def verify_token_with_payload(self, token: str) -> tuple[GatewaySession, dict[str, Any]]:
+  def _verify(self, token: str, *, admit_relay: bool) -> tuple[GatewaySession, dict[str, Any]]:
     payload = self._decode_token(token)
     session_id = str(payload["session_id"])
     session = self.session_store.get_session(session_id)
     if session is None:
       raise HTTPException(status_code=401, detail="Unknown session")
+    if session.kind == "relay" and not admit_relay:
+      raise HTTPException(status_code=401, detail=RELAY_SESSION_NOT_ADMITTED)
     if payload.get("purpose") != AGENT_TOOL_CALLBACK_PURPOSE:
       session.session_token = token
     self._bind_tool_callback_issuer(session)
     return session, payload
+
+  def verify_token_with_payload(self, token: str) -> tuple[GatewaySession, dict[str, Any]]:
+    """The one default verify core: a session of kind `relay` is refused here, for every door."""
+    return self._verify(token, admit_relay=False)
+
+  def verify_relay_token(self, token: str) -> GatewaySession:
+    """The one admit: every session `verify_token` accepts, plus a `relay` session.
+
+    Its one caller is `api/auth.py`'s `verify_relay_request_session`, which the IBKR relay's two
+    routes reach through `_authenticate_ibkr_request`.
+    """
+    session, _payload = self._verify(token, admit_relay=True)
+    return session
 
   def verify_token_caller_kind(self, token: str) -> tuple[GatewaySession, CallerKind | None]:
     """The session plus who presents it, classified positively on both sides:
@@ -1239,12 +2091,20 @@ class AuthManager:
 
 __all__ = [
   "AGENT_TOOL_CALLBACK_PURPOSE",
+  "DEFAULT_RUN_ATTRIBUTION",
+  "PresentRunMustBeMapping",
+  "init_context_run_attribution",
+  "normalize_run_attribution",
+  "run_attribution_spend_attrs",
+  "run_context_from_env",
+  "RUN_ATTRIBUTION_ENV",
   "AUTONOMOUS_RUNTIME_SESSION_PURPOSE",
   "CallerKind",
-  "HUMAN_SESSION_CHANNELS",
-  "caller_kind_for_channel",
+  "parse_recorded_caller_kind",
   "AuthManager",
   "GatewaySession",
+  "RELAY_SESSION_NOT_ADMITTED",
+  "SessionKind",
   "SessionStore",
   "bind_session_capability_selections",
   "session_owner_user_id",

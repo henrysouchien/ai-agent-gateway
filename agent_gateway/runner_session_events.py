@@ -9,10 +9,12 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Literal
 
 from agent_workflow_contracts import AgentCompletionEnvelope
 
+from .code_execution._tool_defs import CODE_EXECUTION_TOOL_NAMES
 from .events import AgentCompletionEvent, event_to_dict
 from .event_adapter import TerminalDisposition
 from .skill_completion_wal import TopLevelSkillCompletionEffectPlan
 from .skill_lifecycle import TopLevelSkillLifecycleMetadata
+from .session import normalize_run_attribution
 from .tool_dispatch_classification import OUTCOME_OK
 from .workflow_output_attachment import WorkflowOutputAttachment
 
@@ -47,12 +49,19 @@ def build_attach_event(
   user_id: str | None,
   channel: str | None,
   api_key_hash: str | None,
+  run: Mapping[str, str] | None = None,
+  caller_kind: str | None,
+  control_run_id: str | None = None,
 ) -> Dict[str, Any]:
   """Build the attach event; its owner fields are the log's ownership record.
 
   `user_id`, `channel` and `api_key_hash` come from the writer's gateway
   session. Init-time session resume admits a log only when the first attach
-  carries all three and they equal the resolving caller.
+  carries all three and they equal the resolving caller. `run` is the session's
+  `{case, purpose, agent}` attribution: informational, never read by resume.
+  `control_run_id` is the autonomous run this writer attaches as: on the stream
+  an owner's runs share, it names whose rows follow until the next writer's
+  attach (`context_builder.rows_outside_run_chain`).
   """
 
   return {
@@ -64,6 +73,9 @@ def build_attach_event(
     "user_id": user_id,
     "channel": channel,
     "api_key_hash": api_key_hash,
+    "run": normalize_run_attribution(run),
+    "caller_kind": caller_kind,
+    **({"control_run_id": control_run_id} if control_run_id is not None else {}),
   }
 
 
@@ -118,6 +130,17 @@ def release_write_lease(write_lease_file: Any, *, clear_write_lease_file: Callab
 
 ANALYST_CONTENT_UNSET = object()
 
+# Who wrote a ``user_message`` event's text: ``client`` for text a client sent
+# (the person, an operator steer, a job's prompt), ``runner`` for a turn the
+# runner itself adds (the continuation nudges). Rows written before this field
+# carry no ``origin``.
+UserMessageOrigin = Literal["client", "runner"]
+USER_MESSAGE_ORIGIN_CLIENT: UserMessageOrigin = "client"
+USER_MESSAGE_ORIGIN_RUNNER: UserMessageOrigin = "runner"
+USER_MESSAGE_ORIGINS: frozenset[str] = frozenset({
+  USER_MESSAGE_ORIGIN_CLIENT, USER_MESSAGE_ORIGIN_RUNNER,
+})
+
 
 def build_user_message_event(
   *,
@@ -127,7 +150,10 @@ def build_user_message_event(
   selected_content: tuple[dict[str, object], ...],
   analyst_content: Any = ANALYST_CONTENT_UNSET,
   operator_messages: list[dict[str, Any]] | tuple[dict[str, Any], ...] | None = None,
+  origin: UserMessageOrigin = USER_MESSAGE_ORIGIN_CLIENT,
 ) -> Dict[str, Any]:
+  if origin not in USER_MESSAGE_ORIGINS:
+    raise ValueError(f"unknown user_message origin: {origin!r}")
   if analyst_content is ANALYST_CONTENT_UNSET:
     analyst_content = content
   if not isinstance(analyst_content, (str, list)):
@@ -137,6 +163,7 @@ def build_user_message_event(
     "content": content,
     "analyst_content": analyst_content,
     "client_kind": client_kind,
+    "origin": origin,
     "received_at": received_at,
     "selected_content": list(selected_content),
   }
@@ -322,6 +349,16 @@ def build_tool_call_start_event(
   }
 
 
+def _code_execution_cell_failed(tool_name: str, result: Any) -> bool:
+  if tool_name not in CODE_EXECUTION_TOOL_NAMES or not isinstance(result, Mapping):
+    return False
+  return_code = result.get("return_code")
+  if isinstance(return_code, int) and not isinstance(return_code, bool) and return_code != 0:
+    return True
+  cell_error = result.get("error")
+  return isinstance(cell_error, Mapping) and bool(cell_error)
+
+
 def build_tool_call_complete_event(
   *,
   tool_call_id: str,
@@ -351,7 +388,10 @@ def build_tool_call_complete_event(
     "error": error,
     "duration_ms": duration_ms,
     "server": server,
-    "is_error": settled_dispatch["outcome"] != OUTCOME_OK,
+    "is_error": (
+      settled_dispatch["outcome"] != OUTCOME_OK
+      or _code_execution_cell_failed(tool_name, result)
+    ),
   }
   if semantic_error is not None:
     payload["semantic_error"] = dict(semantic_error)
@@ -650,6 +690,64 @@ def error_with_provider_projection(error: str, exc: BaseException) -> str:
     return error
   projected_error = _ErrorWithProviderProjection(error)
   projected_error._provider_error_projection = projection
+  return projected_error
+
+
+PROVIDER_FAILURE_CODE = "provider_failure"
+
+
+def provider_error_status(exc: BaseException) -> int | None:
+  """The HTTP status a provider failure carries, on the error or on its response."""
+  status = getattr(exc, "status_code", None)
+  if status is None:
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+  return status if isinstance(status, int) and not isinstance(status, bool) else None
+
+
+def provider_failure_error(
+  exc: BaseException,
+  *,
+  model_label: str,
+  transient: bool,
+  attempts: int,
+  work_retained: bool,
+) -> str:
+  """The terminal error of a turn that a model provider's failure ended.
+
+  The text is the one sentence a person reads. ``code``, ``transient``,
+  ``attempts``, ``status_code`` and ``work_retained`` ride the ``error`` event
+  as the typed fields a client renders or branches on. The provider's own text
+  is not in it: the caller logs that. ``work_retained`` is whether the session
+  keeps the steps completed before the failure, so a later message continues
+  from them; only then does the sentence say so.
+  """
+  status = provider_error_status(exc)
+  status_text = f" (HTTP {status})" if status is not None else ""
+  tries = "1 attempt" if attempts == 1 else f"{attempts} attempts"
+  if transient:
+    sentence = (
+      f"The model provider for {model_label} failed with a temporary error{status_text}, "
+      f"and this turn stopped after {tries}."
+    )
+  else:
+    sentence = (
+      f"The model provider for {model_label} returned an error it does not report as "
+      f"temporary{status_text}, and this turn stopped after {tries}."
+    )
+  if work_retained:
+    sentence += (
+      " The steps completed before it are saved in this session: "
+      "send a message to continue from them."
+    )
+  projected_error = _ErrorWithProviderProjection(sentence)
+  projected_error._provider_error_projection = {
+    **_provider_error_event_fields(error_with_provider_projection("", exc)),
+    "code": PROVIDER_FAILURE_CODE,
+    "transient": transient,
+    "attempts": attempts,
+    "work_retained": work_retained,
+    **({"status_code": status} if status is not None else {}),
+  }
   return projected_error
 
 

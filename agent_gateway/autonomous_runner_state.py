@@ -16,9 +16,12 @@ from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Literal, SupportsIndex, TYPE_CHECKING, TypedDict
+from typing import Any, Literal, Mapping, SupportsIndex, TYPE_CHECKING, TypedDict, cast
+
+from pydantic import ValidationError
 
 from agent_workflow_contracts import ResolvedAuthority
+from agent_workflow_contracts.ids import JobId, parse_job_id, parse_decision_id
 from agent_workflow_contracts.models import AdmittedContextWire, SelectionProvenance
 from .autonomous_event_channel import (
   AutonomousEventAcknowledgement,
@@ -30,12 +33,49 @@ from .autonomous_approval_channel import (
   AutonomousApprovalChannelParent,
 )
 from .autonomous_launch_envelope import AutonomousControlAuthority
+from .agent_session_log_layout import AutonomousSessionLogAuthority
+from .launch_facts import LaunchFacts
+from .autonomous_run_store import (
+  AutonomousRunStore,
+  AutonomousRunStoreSchemaError,
+  StoredRun,
+  StoredRunOwnerError,
+  parse_run_identity,
+  stored_run_owner,
+)
 from .autonomous_claim_broker import AutonomousClaimBroker
+from hank_model_transport.user_runtime_credentials import TookOver
 from model_authority.bind import CapabilityBind
 from model_authority.capabilities import SESSION_DRIVER_CAPABILITY
 from .control_run_lifecycle import read_persisted_autonomous_state
 from .event_log import TERMINAL_EVENT_TYPES
+from .completion_reads import (
+  ChildCompletion,
+  GroupObservation,
+  EdgeClock,
+  HandedEpochFacts,
+  LifetimeBound,
+  ProcessReap,
+  ShutdownWindowExpiry,
+  TerminalBasis,
+  TerminalWriter,
+  parse_child_completion,
+  parse_stored_group_observation,
+  parse_stored_process_reap,
+  parse_stored_shutdown_window_expiry,
+  parse_stored_terminal_basis,
+  parse_stored_terminal_writer,
+)
 from .role_validation import require_exact_role
+from .tool_availability import (
+  ToolAnswer,
+  ToolAnswerRecordError,
+  ToolRulesDocument,
+  ToolRulesError,
+  parse_tool_answer_record,
+  parse_tool_rules_document,
+  tool_answer_record,
+)
 from .skill_limits import (
   AutonomousSkillAdmissionPolicy,
   SkillExecutionLimits,
@@ -45,7 +85,6 @@ from .skill_limits import (
 
 _AUTONOMOUS_TASK_ID_RE = re.compile(r"^bg_\d+$")
 _AUTONOMOUS_RUN_FILE_RE = re.compile(r"^bg_(\d+)\..+")
-_AUTONOMOUS_MANIFEST_FILE_RE = re.compile(r"^bg_(\d+)\.task\.json$")
 
 
 class AutonomousRunStateClassification(TypedDict):
@@ -122,6 +161,13 @@ AUTONOMOUS_RUN_STATE_CLASSIFICATION: MappingProxyType[
     "rehydrated_active": False,
     "terminal": True,
   },
+  # The child stopped on the operator's pause and acknowledged its paused
+  # terminal; the owner's resume continues it in a successor.
+  "paused": {
+    "active_process": False,
+    "rehydrated_active": False,
+    "terminal": True,
+  },
 })
 
 
@@ -139,13 +185,24 @@ _ACTIVE_AUTONOMOUS_PROCESS_STATES = _autonomous_states_where("active_process")
 _REHYDRATED_ACTIVE_STATES = _autonomous_states_where("rehydrated_active")
 AUTONOMOUS_TERMINAL_STATES = _autonomous_states_where("terminal")
 _REHYDRATION_INTERRUPTED_ERROR = "gateway restarted while run was active"
-_REHYDRATE_EVENTS_SIZE_CAP_BYTES = 5 * 1024 * 1024
-_REHYDRATE_EVENTS_TAIL_LINES = 2000
+_REHYDRATION_OWNER_LEASE_ABSENT_ERROR = (
+  "gateway restarted while run was active; its owner lease is not on this host, "
+  "so whether its process ended is not known"
+)
+_REHYDRATION_OWNER_LEASE_UNREADABLE_ERROR = (
+  "gateway restarted while run was active; its owner lease could not be read on this host, "
+  "so whether its process ended is not known"
+)
+_REHYDRATE_EVENTS_SIZE_CAP_BYTES = 32 * 1024 * 1024
+_REHYDRATE_EVENTS_TAIL_LINES = 10_000
 _TASK_MANIFEST_VERSION = 8
 _TOOL_SURFACE_FIELDS = (
   "active_servers",
   "allowed_mcp_tools_by_server",
   "allowed_tools",
+  # What the run holds but is not first shown (the sealed on-demand part of
+  # `allowed_tools`); absent when nothing is on demand.
+  "on_demand_tools",
   "visible_tool_names",
   "visible_tool_count",
 )
@@ -210,7 +267,9 @@ def _fold_tool_surface(
   no names are invented or half-adopted. A later declaration that adds a
   server, a tool, a name, a dropped ceiling, or a higher count, or drops names,
   is written. One that changes nothing leaves `prior` unchanged, including
-  list order and a single declaration's verbatim count.
+  list order and a single declaration's verbatim count. `on_demand_tools` (what
+  the run holds but is not first shown) is the sorted union of the declarations
+  that carry it; a declaration without it has nothing on demand.
   """
 
   prior_servers = _tool_surface_names(prior.get("active_servers"))
@@ -248,6 +307,9 @@ def _fold_tool_surface(
   ceiling_dropped = prior_has_ceiling and not incoming_has_ceiling
   names_dropped = prior_has_names and not incoming_has_names
   count_grew = merged_count is not None and merged_count != prior_count
+  prior_on_demand = _tool_surface_names(prior.get("on_demand_tools"))
+  on_demand = prior_on_demand | _tool_surface_names(incoming.get("on_demand_tools"))
+  on_demand_grew = on_demand != prior_on_demand
   if not (
     servers_grew
     or by_server_grew
@@ -256,6 +318,7 @@ def _fold_tool_surface(
     or ceiling_dropped
     or names_dropped
     or count_grew
+    or on_demand_grew
   ):
     return prior
   folded: dict[str, Any] = {}
@@ -276,6 +339,10 @@ def _fold_tool_surface(
     folded["allowed_tools"] = (
       sorted(tools) if tools_grew else prior.get("allowed_tools", sorted(tools))
     )
+  if on_demand or "on_demand_tools" in prior:
+    folded["on_demand_tools"] = (
+      sorted(on_demand) if on_demand_grew else prior.get("on_demand_tools", sorted(on_demand))
+    )
   if both_have_names:
     folded["visible_tool_names"] = (
       sorted(names) if names_grew else prior.get("visible_tool_names", sorted(names))
@@ -287,8 +354,51 @@ def _fold_tool_surface(
 
 
 
-def _skip_warned_key(manifest_path: Path, message: str, mtime_ns: int) -> str:
-  return f"{message}\0{manifest_path}\0{mtime_ns}"
+@dataclass(frozen=True)
+class _RunRowSource:
+  """Where a stored run came from, for its skip warnings.
+
+  ``label`` starts with the registry's log dir so the per-dir skip sidecar keeps
+  it; ``stamp`` is the row's last write, so a rewritten row can warn again.
+  ``task_id`` and ``control_run_id`` are the row's own key columns.
+  """
+
+  label: str
+  stamp: int
+  task_id: str
+  control_run_id: str
+  writer_epoch: int | None = None
+  took_over: TookOver | None = None
+
+
+def _is_recorded_owner(recorded_owner_user_id: str | None, owner_user_id: str) -> bool:
+  """The one ownership rule of a run record: only its recorded owner holds it."""
+  owner = (recorded_owner_user_id or "").strip()
+  return owner != "" and owner == owner_user_id
+
+
+@dataclass(frozen=True)
+class DeclinedRun:
+  """A stored run row that rehydrate declined to register, and why.
+
+  The row stays in the store as written; the registry holds no run for it. It
+  names the row's task id and control run id, the recorded owner (empty when the
+  row names none, which owns it by nobody) and ``reason``, the text the skip
+  warning logs: a defect of the row's own manifest, never a condition of the
+  moment.
+  """
+
+  task_id: str
+  control_run_id: str
+  owner_user_id: str
+  reason: str
+
+  def is_owned_by(self, owner_user_id: str) -> bool:
+    return _is_recorded_owner(self.owner_user_id, owner_user_id)
+
+
+def _skip_warned_key(source: _RunRowSource, message: str) -> str:
+  return f"{message}\0{source.label}\0{source.stamp}"
 
 
 def _skip_warned_key_belongs_to_dir(key: str, dir_key: str) -> bool:
@@ -319,6 +429,16 @@ def is_root_terminal_event(event: Any) -> bool:
   )
 
 
+MAX_DIAGNOSTIC_REASON_LEN = 20_000
+
+
+def bound_diagnostic_reason_text(text: str) -> str:
+  cleaned = text.replace("\x00", "\\x00").strip()
+  if len(cleaned) <= MAX_DIAGNOSTIC_REASON_LEN:
+    return cleaned
+  return f"{cleaned[:MAX_DIAGNOSTIC_REASON_LEN - 3].rstrip()}..."
+
+
 def _terminal_cause_text(
   event: dict[str, Any],
   fields: tuple[str, str],
@@ -329,11 +449,11 @@ def _terminal_cause_text(
     value = event.get(field)
     if not value:
       continue
-    text = str(value)
-    if any(text in part for part in parts):
+    text = str(value).replace("\x00", "\\x00").strip()
+    if not text or any(text in part for part in parts):
       continue
     parts.append(text)
-  return ": ".join(parts) or None
+  return bound_diagnostic_reason_text(": ".join(parts)) or None
 
 
 def _runtime_module() -> Any:
@@ -379,21 +499,51 @@ class _SpillCleanupLease:
       os.close(self.directory_fd)
 
 
+class AutonomousOwnerLeaseError(RuntimeError):
+  """The owner lease check could not answer whether the lease is held."""
+
+
+class AutonomousOwnerLeaseAbsent(AutonomousOwnerLeaseError):
+  """No file is at the lease path, or a parent of the path is not a directory."""
+
+
+class AutonomousOwnerLeaseReplaced(AutonomousOwnerLeaseError):
+  """Another file is at the lease path: a symlink or a directory, or a file whose identity, mode, owner or link count is not the recorded lease's."""
+
+
+class AutonomousOwnerLeaseUnreadable(AutonomousOwnerLeaseError):
+  """The lease file could not be opened, or its lock could not be inspected."""
+
+
 def autonomous_owner_lease_is_released(
   path: Path,
   *,
   expected_device: int,
   expected_inode: int,
 ) -> bool:
-  """Return whether the exact sentinel-held run ownership lease is free."""
+  """Return whether the exact sentinel-held run ownership lease is free.
+
+  Raises ``AutonomousOwnerLeaseAbsent``, ``AutonomousOwnerLeaseReplaced`` or
+  ``AutonomousOwnerLeaseUnreadable`` when it cannot answer.
+  """
   flags = os.O_RDWR | getattr(os, "O_CLOEXEC", 0)
   if hasattr(os, "O_NOFOLLOW"):
     flags |= os.O_NOFOLLOW
   try:
     fd = os.open(path, flags)
   except OSError as exc:
-    raise RuntimeError(
-      "autonomous owner lease is unavailable"
+    # A parent that is not a directory means no file is at the path; a symlink (refused by
+    # O_NOFOLLOW) or a directory at the path is another file there.
+    if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+      raise AutonomousOwnerLeaseAbsent(
+        "autonomous owner lease is absent"
+      ) from exc
+    if exc.errno in (errno.ELOOP, errno.EISDIR):
+      raise AutonomousOwnerLeaseReplaced(
+        "autonomous owner lease identity changed"
+      ) from exc
+    raise AutonomousOwnerLeaseUnreadable(
+      "autonomous owner lease could not be opened"
     ) from exc
   try:
     held = os.fstat(fd)
@@ -412,7 +562,7 @@ def autonomous_owner_lease_is_released(
       or (visible.st_dev, visible.st_ino)
       != (expected_device, expected_inode)
     ):
-      raise RuntimeError(
+      raise AutonomousOwnerLeaseReplaced(
         "autonomous owner lease identity changed"
       )
     try:
@@ -420,7 +570,7 @@ def autonomous_owner_lease_is_released(
     except OSError as exc:
       if exc.errno in {errno.EACCES, errno.EAGAIN}:
         return False
-      raise RuntimeError(
+      raise AutonomousOwnerLeaseUnreadable(
         "autonomous owner lease could not be inspected"
       ) from exc
     return True
@@ -531,6 +681,7 @@ class AutonomousTask:
   events_device: int | None = None
   events_inode: int | None = None
   events_evidence_status: str = "missing"
+  events_truncation_metadata: dict[str, Any] | None = None
   manifest_version: int = _TASK_MANIFEST_VERSION
   research_file_id: int | None = None
   dispatch_start_decision_id: int | None = None
@@ -538,6 +689,10 @@ class AutonomousTask:
   owner_run_limit: int | None = None
   credential_handoff_bytes: int | None = None
   state: str = "running"
+  # True once the run has committed its transition out of `starting` (or was
+  # rehydrated from a post-`starting` manifest). A merely reserved `starting`
+  # successor row is not a launched successor.
+  launch_committed: bool = True
   # The last child process's exit status. `state` (and `terminal_reason`) carry the run's
   # outcome: a run cancelled while parked on approval is `killed` with the parked process's
   # clean `0` here, so a consumer that reads `exit_code` alone misreads it as success.
@@ -555,11 +710,50 @@ class AutonomousTask:
   event_channel_acknowledgement: AutonomousEventAcknowledgement | None = None
   event_channel_ack_started: bool = False
   cancellation_requested: bool = False
+  shutdown_requested: bool = False
+  # A cancel's shutdown window is open: the owner has requested shutdown and
+  # still receives and acknowledges the child's root terminal. Cleared only
+  # when the window closes unanswered, before the channel is interrupted.
+  cancel_window_open: bool = False
   process_group_pid: int | None = None
   process_group_id: int | None = None
+  # This host's boot identity when the group was claimed (`host_boot_id`); a
+  # group id names a group only within the boot that made it.
+  host_boot_id: str | None = None
+  # SIGKILL was delivered to the owned process group while it was verified live,
+  # by whichever owner path sent it. Set only by `_signal_owned_process_group`.
+  process_group_kill_delivered: bool = False
   owner_lifeline_fd: int | None = None
   completed_at: float | None = None
   terminal_manifest_committed: bool = False
+  # Who wrote the terminal record, stored with it. None until a terminal
+  # record is written, and on every record written before commits named their
+  # writer (the receipt then names the reaper only where the record holds its
+  # reap).
+  terminal_writer: TerminalWriter | None = None
+  # A successor stores the handed epoch separately from the run's original
+  # writer epoch, and its fence separately from a group observation.
+  terminal_writer_epoch: int | None = None
+  terminal_basis: TerminalBasis | None = None
+  predecessor_bound: LifetimeBound | None = None
+  # The edge clock the successor held when it wrote the record, stored beside
+  # the bound; None when none was handed and on older records.
+  edge_clock: EdgeClock | None = None
+  # The rehydrating owner's observation that the recorded process group is
+  # gone (a probe answered "no such process", or the host's boot differs from
+  # the one the group was claimed in); None when it made none. The run's facts
+  # rest on it with the terminal record committed.
+  group_observation: GroupObservation | None = None
+  successor_placement: Literal["local", "agentcore"] | None = None
+  successor_took_over: Literal["first", "termination_proven", "expired"] | None = None
+  predecessor_stopped_generation: int | None = None
+  # This process inserted the run's row (its first write); only then may an
+  # uncommitted start delete it.
+  run_row_inserted: bool = False
+  # The writer epoch and how it was won, stamped on the run's row at its first
+  # write (None: no epoch was handed) and read back from the row at rehydrate.
+  writer_epoch: int | None = None
+  took_over: TookOver | None = None
   approval_delivery_quarantined: bool = False
   log_handle: Any | None = None
   slot_reserved: bool = False
@@ -571,6 +765,15 @@ class AutonomousTask:
   risk_user_id: int = 0
   user_aliases: list[str] = field(default_factory=list)
   identity_status: str = "legacy_user_id_fallback"
+  # The launching session's enrolled capabilities: launch-only, sealed into the child's
+  # session authority and never written to the manifest (a control resume takes the
+  # resuming session's current ones; `continue_approval` passes this run's own).
+  capabilities: frozenset[str] = frozenset()
+  # The launching control session's run attribution: launch-only, sealed into
+  # the signed launch envelope (never the child environment, never AGENT_NAME),
+  # never written to the manifest. A control resume takes the resuming
+  # session's; continue_approval passes this run's own.
+  run_attribution: dict[str, str] | None = None
   role: str = field(kw_only=True)
   operator_message_lock: Any = field(default_factory=lambda: _runtime_attr("asyncio", asyncio).Lock())
   event_record_lock: Any = field(default_factory=lambda: _runtime_attr("asyncio", asyncio).Lock())
@@ -579,10 +782,17 @@ class AutonomousTask:
   launch_ready: Any = field(default_factory=lambda: _runtime_attr("asyncio", asyncio).Event())
   resumed_from: str | None = None
   resumed_as: list[str] = field(default_factory=list)
+  # The job this run was admitted for, signed into its launch and persisted:
+  # a successor inherits its predecessor's. None for a run no job launched.
+  job_id: JobId | None = None
+  # The launcher's instruction for a skill run, signed into its workload and
+  # persisted: a successor inherits its predecessor's. None when none was given.
+  objective: str | None = None
   schedule_id: str | None = None
   schedule_name: str | None = None
   tool_result_spill_dir: Path | None = None
   capability_bind: CapabilityBind | None = None
+  commercial_billing_mode: Literal["unmetered", "byok", "metered"] | None = None
   admitted_context: AdmittedContextWire | None = None
   # This run's provenance, including roots with no admitted context.
   selection_provenance: SelectionProvenance | None = None
@@ -592,22 +802,86 @@ class AutonomousTask:
   approval_channel: AutonomousApprovalChannelParent | None = None
   tool_surface: dict[str, Any] | None = None
   approval_continuation: dict[str, Any] | None = None
+  approval_continuations: dict[str, dict[str, Any]] = field(
+    default_factory=dict,
+    init=False,
+  )
   # The one approval decision this run was launched to continue. Set once at
   # launch, never rewritten: a re-delivered decision finds its successor here
   # whatever state that successor has since reached.
   resumed_approval_id: str | None = None
+  resumed_input_decision_id: str | None = None
+  launch_input_continuation: dict[str, Any] | None = None
+  session_log_authority: AutonomousSessionLogAuthority | None = None
   # The signed pre-authorized call this launch carries. The parent holds it in
   # memory only; it is never persisted to the manifest.
   launch_approval_continuation: dict[str, Any] | None = None
+  # The claim that continuation names, as the plain bearer token. Memory only,
+  # like the continuation: never persisted, never in a repr, and written to
+  # the child's credential pipe alone. The continuation holds only its digest.
+  launch_approval_claim_token: str | None = field(default=None, repr=False)
   # The parent-owned approval settings snapshot taken at first launch and
   # copied by every successor. Unlike the continuation it is persisted: a
   # resume after a restart reads it back. None marks a run that predates the pin.
   launch_approval_settings: dict[str, Any] | None = None
+  # The tool rules the launch carried: the document its entry parsed with the
+  # tool-availability owner, copied by every successor and persisted as that
+  # document's canonical JSON. None: the launch carried none, and the manifest
+  # omits the key.
+  launch_tool_rules: ToolRulesDocument | None = None
+  # The tool-availability answer the run was started on: an admission's, or an
+  # unadmitted root's asked at the run owner's start. What the run was shown,
+  # has on demand, and was refused with each reason. Copied by a successor
+  # unless a plain resume asked afresh, and persisted as its admission record
+  # (``tool_availability.tool_answer_record``). An unadmitted root's is also
+  # signed into its launch workload. None: no answer was recorded (a run
+  # started before answers were recorded), and the manifest omits the key.
+  launch_tool_answer: ToolAnswer | None = None
   # Claims this broker served. Written into the task manifest when the
   # broker closes; unset until that close.
   claims_served: int | None = None
+  # The child's own runner facts, taken from its root terminal and set only
+  # once the event channel ACK covers that terminal; persisted with the
+  # terminal manifest. None for a run that never delivered an acknowledged
+  # terminal.
+  child_completion: ChildCompletion | None = None
+  # The owner's own record of a cancel whose shutdown window closed with no
+  # acknowledged child terminal; persisted with the terminal manifest. None
+  # for every other run.
+  shutdown_window_expiry: ShutdownWindowExpiry | None = None
+  # The reaper's own observation of the owned process, made as it settles the
+  # run; persisted with the terminal manifest. None until a reaper settles the
+  # run, and on manifests written before the field existed.
+  process_reap: ProcessReap | None = None
+  # The owner's recorded pause, set once by ``AutonomousRegistry.pause`` when
+  # its inbox record is appended. The reaper settles ``paused`` only when this
+  # is set; a SIGUSR1 stop leaves it unset and reads ``interrupted``.
+  pause_requested_at_ns: int | None = None
+  # Dispatch refs this launch was admitted on. Absent on a run that predates
+  # the field, and on a launch that carried none. A resume reads them back.
+  launch_facts: dict[str, Any] | None = None
 
   def __post_init__(self) -> None:
+    if self.resumed_input_decision_id is not None:
+      parse_decision_id(self.resumed_input_decision_id)
+      if self.resumed_approval_id is not None:
+        raise ValueError("one continuation kind per successor")
+    if self.launch_input_continuation is not None and self.launch_approval_continuation is not None:
+      raise ValueError("one continuation kind per successor")
+    if self.approval_continuation is not None:
+      validated_single = _validate_single_approval_continuation(
+        self.approval_continuation
+      )
+      if _is_complete_parked_continuation(validated_single):
+        entry = _validate_parked_continuation_entry(
+          validated_single,
+          expected_approval_id=validated_single["approval_id"],
+        )
+        object.__setattr__(
+          self,
+          "approval_continuations",
+          {entry["approval_id"]: entry},
+        )
     if self.mode not in {"once", "task", "skill", "pack"}:
       raise ValueError("autonomous task mode must be once, task, skill, or pack")
     if (
@@ -712,6 +986,8 @@ class AutonomousTask:
     if self.owner_user_id is None:
       self.owner_user_id = self.user_id
     self.role = require_exact_role(self.role)
+    if self.commercial_billing_mode not in ("unmetered", "byok", "metered", None):
+      raise ValueError("autonomous task commercial_billing_mode is invalid")
     if self.raw_user_id is None:
       self.raw_user_id = self.user_id
     if not self.user_aliases:
@@ -751,19 +1027,199 @@ class AutonomousTask:
       )
     ):
       raise ValueError("autonomous task terminal_reason is invalid")
-    if self.terminal_reason is not None and (
-      self.state != "interrupted"
-      or self.exit_code != 0
-      or self.error is not None
-    ):
-      raise ValueError(
-        "autonomous task terminal_reason requires a clean interrupted settlement"
-      )
+    if self.terminal_reason is not None:
+      if self.state != "interrupted":
+        raise ValueError(
+          "autonomous task terminal_reason requires an interrupted settlement"
+        )
+      if self.exit_code == 0 and self.error is not None:
+        raise ValueError(
+          "autonomous task terminal_reason with clean exit cannot carry an error"
+        )
+      if self.exit_code != 0 and self.error is None:
+        raise ValueError(
+          "autonomous task terminal_reason without clean exit must record the exit gap"
+        )
 
   @property
   def elapsed_sec(self) -> int:
     end_time = self.completed_at if self.completed_at is not None else _time_time()
     return max(0, int(end_time - self.started_at))
+
+  def is_owned_by(self, owner_user_id: str) -> bool:
+    """The run's one ownership rule: only its recorded owner holds it."""
+    return _is_recorded_owner(self.owner_user_id, owner_user_id)
+
+  def __setattr__(self, name: str, value: Any) -> None:
+    if name == "approval_continuation" and value is not None:
+      value = _validate_single_approval_continuation(value)
+    object.__setattr__(self, name, value)
+    if name == "approval_continuation" and "approval_continuations" in self.__dict__:
+      if value is None:
+        object.__setattr__(self, "approval_continuations", {})
+      elif _is_complete_parked_continuation(value):
+        entry = _validate_parked_continuation_entry(
+          value,
+          expected_approval_id=value["approval_id"],
+        )
+        object.__setattr__(
+          self,
+          "approval_continuations",
+          {entry["approval_id"]: entry},
+        )
+      else:
+        object.__setattr__(self, "approval_continuations", {})
+
+  def put_approval_continuation(self, continuation: dict[str, Any]) -> None:
+    entry = _validate_parked_continuation_entry(continuation)
+    approval_id = entry["approval_id"]
+    updated = dict(self.approval_continuations)
+    updated[approval_id] = entry
+    object.__setattr__(self, "approval_continuations", updated)
+    object.__setattr__(self, "approval_continuation", entry)
+
+  def set_approval_continuations(
+    self,
+    continuations: Mapping[str, dict[str, Any]],
+  ) -> None:
+    if not isinstance(continuations, Mapping):
+      raise ValueError("autonomous approval_continuations must be a mapping")
+    updated: dict[str, dict[str, Any]] = {}
+    for key, value in continuations.items():
+      if type(key) is not str or not key or key != key.strip():
+        raise ValueError(
+          "autonomous approval_continuations key must be a canonical non-empty string"
+        )
+      updated[key] = _validate_parked_continuation_entry(
+        value,
+        expected_approval_id=key,
+      )
+    object.__setattr__(self, "approval_continuations", updated)
+    object.__setattr__(
+      self,
+      "approval_continuation",
+      next(reversed(updated.values())) if updated else None,
+    )
+
+
+_PARKED_CONTINUATION_REQUIRED_STR_FIELDS = frozenset({
+  "approval_id",
+  "job_id",
+  "tool_call_id",
+  "nonce",
+  "tenant_storage_id",
+  "session_log_path",
+})
+_PARKED_CONTINUATION_OPTIONAL_STR_FIELDS = frozenset({"owner_job_id"})
+_PARKED_CONTINUATION_ALLOWED_FIELDS = (
+  _PARKED_CONTINUATION_REQUIRED_STR_FIELDS
+  | _PARKED_CONTINUATION_OPTIONAL_STR_FIELDS
+  | frozenset({"pack_cursor"})
+)
+
+
+def _require_continuation_str(value: object, *, field_name: str) -> str:
+  if type(value) is not str or not value or value != value.strip():
+    raise ValueError(
+      f"autonomous approval continuation {field_name} must be a canonical non-empty string"
+    )
+  return value
+
+
+def _is_complete_parked_continuation(value: Mapping[str, Any]) -> bool:
+  return (
+    _PARKED_CONTINUATION_REQUIRED_STR_FIELDS <= set(value)
+    and set(value) <= _PARKED_CONTINUATION_ALLOWED_FIELDS
+  )
+
+
+def _validate_single_approval_continuation(value: object) -> dict[str, Any]:
+  if not isinstance(value, dict):
+    raise ValueError("autonomous task approval_continuation must be an object or null")
+  _require_continuation_str(value.get("approval_id"), field_name="approval_id")
+  for field_name in (
+    _PARKED_CONTINUATION_REQUIRED_STR_FIELDS
+    | _PARKED_CONTINUATION_OPTIONAL_STR_FIELDS
+  ):
+    if field_name in value:
+      _require_continuation_str(value[field_name], field_name=field_name)
+  if "pack_cursor" in value and value["pack_cursor"] is not None:
+    if not isinstance(value["pack_cursor"], Mapping):
+      raise ValueError(
+        "autonomous approval continuation pack_cursor must be an object or null"
+      )
+  return value
+
+
+def _validate_parked_continuation_entry(
+  value: object,
+  *,
+  expected_approval_id: str | None = None,
+) -> dict[str, Any]:
+  if not isinstance(value, dict):
+    raise ValueError("autonomous approval continuation entry must be an object")
+  extra = set(value) - _PARKED_CONTINUATION_ALLOWED_FIELDS
+  if extra:
+    raise ValueError(
+      f"autonomous approval continuation entry has unexpected fields: {sorted(extra)!r}"
+    )
+  normalized: dict[str, Any] = {}
+  for field_name in _PARKED_CONTINUATION_REQUIRED_STR_FIELDS:
+    if field_name not in value:
+      raise ValueError(
+        f"autonomous approval continuation entry missing {field_name}"
+      )
+    normalized[field_name] = _require_continuation_str(
+      value[field_name], field_name=field_name,
+    )
+  if (
+    expected_approval_id is not None
+    and normalized["approval_id"] != expected_approval_id
+  ):
+    raise ValueError(
+      "autonomous approval continuation entry approval_id does not match map key"
+    )
+  if "owner_job_id" in value:
+    normalized["owner_job_id"] = _require_continuation_str(
+      value["owner_job_id"], field_name="owner_job_id",
+    )
+  raw_pack_cursor = value.get("pack_cursor")
+  if raw_pack_cursor is not None and not isinstance(raw_pack_cursor, Mapping):
+    raise ValueError(
+      "autonomous approval continuation entry pack_cursor must be an object or null"
+    )
+  normalized["pack_cursor"] = (
+    dict(raw_pack_cursor) if raw_pack_cursor is not None else None
+  )
+  return normalized
+
+
+def task_approval_continuations(record: Any) -> dict[str, dict[str, Any]]:
+  """Project all open parked approval continuations held on ``record``."""
+
+  raw_map = getattr(record, "approval_continuations", None)
+  if isinstance(raw_map, dict) and raw_map:
+    return {
+      key: value
+      for key, value in raw_map.items()
+      if type(key) is str and key and isinstance(value, dict)
+    }
+  single = getattr(record, "approval_continuation", None)
+  if isinstance(single, dict):
+    approval_id = single.get("approval_id")
+    if type(approval_id) is str and approval_id:
+      return {approval_id: single}
+  return {}
+
+
+def autonomous_child_channel(record: Any) -> str:
+  """The concrete channel an autonomous run's child authority and approval rows carry.
+
+  The run's optional ``record.channel`` is an operator restriction where ``None``
+  means unrestricted; the child's signed session authority and every approval row
+  written or compared for the run carry ``record.channel or "cli"``.
+  """
+  return str(getattr(record, "channel", None) or "cli").strip() or "cli"
 
 
 def release_claim_broker(record: AutonomousTask) -> None:
@@ -776,6 +1232,20 @@ def release_claim_broker(record: AutonomousTask) -> None:
   finally:
     record.claims_served = broker.claims_served
     record.claim_broker = None
+
+
+def _manifest_objective(value: object) -> str | None:
+  """A persisted objective: null or the canonical text the launch signed."""
+  if value is None:
+    return None
+  if (
+    not isinstance(value, str)
+    or not value
+    or value != value.strip()
+    or "\x00" in value
+  ):
+    raise ValueError("autonomous manifest objective must be null or canonical text")
+  return value
 
 
 def _positive_int(value: Any) -> int | None:
@@ -791,25 +1261,13 @@ def _positive_int(value: Any) -> int | None:
   return None
 
 
-def _normalize_identity_str(value: Any) -> str | None:
-  if isinstance(value, bool):
-    return None
-  cleaned = str(value or "").strip()
-  return cleaned or None
-
-
 def _normalize_identity_aliases(*values: Any) -> list[str]:
   aliases: list[str] = []
   for value in values:
-    if isinstance(value, (list, tuple)):
-      for item in value:
-        normalized_item = _normalize_identity_str(item)
-        if normalized_item is not None and normalized_item not in aliases:
-          aliases.append(normalized_item)
-      continue
-    normalized = _normalize_identity_str(value)
-    if normalized is not None and normalized not in aliases:
-      aliases.append(normalized)
+    for item in (value if isinstance(value, (list, tuple)) else (value,)):
+      normalized = parse_run_identity(item, field="user_aliases")
+      if normalized is not None and normalized not in aliases:
+        aliases.append(normalized)
   return aliases
 
 
@@ -852,14 +1310,13 @@ def _fallback_identity_payload(
   user_email: str | None,
   identity_status: str,
   risk_user_id: Any = None,
-  owner_user_id: Any = None,
   raw_user_id: Any = None,
   user_slug: Any = None,
   user_aliases: Any = None,
 ) -> dict[str, Any]:
-  normalized_owner = _normalize_identity_str(owner_user_id) or _normalize_identity_str(user_id) or ""
-  normalized_raw = _normalize_identity_str(raw_user_id) or _normalize_identity_str(user_id)
-  normalized_slug = _normalize_identity_str(user_slug)
+  normalized_owner = parse_run_identity(user_id, field="user_id") or ""
+  normalized_raw = parse_run_identity(raw_user_id, field="raw_user_id") or parse_run_identity(user_id, field="user_id")
+  normalized_slug = parse_run_identity(user_slug, field="user_slug")
   normalized_risk = _positive_int(risk_user_id) or _positive_int(normalized_owner) or 0
   aliases = _normalize_identity_aliases(
     normalized_owner,
@@ -878,18 +1335,17 @@ def _fallback_identity_payload(
   }
 
 
-def _manifest_identity_payload(manifest: dict[str, Any], *, user_id: str, user_email: str | None) -> dict[str, Any]:
-  owner_user_id = _normalize_identity_str(manifest.get("owner_user_id")) or user_id
+def _manifest_identity_payload(manifest: dict[str, Any], *, run_id: str, user_email: str | None) -> dict[str, Any]:
+  owner_user_id = stored_run_owner(run_id, manifest)
   return _fallback_identity_payload(
     user_id=owner_user_id,
     user_email=user_email,
     identity_status=(
-      _normalize_identity_str(manifest.get("identity_status"))
+      parse_run_identity(manifest.get("identity_status"), field="identity_status")
       or "manifest_v5"
     ),
     risk_user_id=manifest.get("risk_user_id"),
-    owner_user_id=owner_user_id,
-    raw_user_id=manifest.get("raw_user_id") or user_id,
+    raw_user_id=manifest.get("raw_user_id"),
     user_slug=manifest.get("user_slug"),
     user_aliases=manifest.get("user_aliases"),
   )
@@ -900,6 +1356,12 @@ class AutonomousRegistryStateMixin:
     _log_dir: Path
     _seq: int
     _tasks: dict[str, AutonomousTask]
+    _declined_runs: dict[str, DeclinedRun]
+    _run_store: AutonomousRunStore
+    _handed_epoch: HandedEpochFacts | None
+    _host_boot_id: str | None
+
+    def _observe_recorded_group(self, record: AutonomousTask) -> GroupObservation | None: ...
 
   def _resolve_initial_skill_admission_policy(
     self,
@@ -977,50 +1439,98 @@ class AutonomousRegistryStateMixin:
         pass
       _LOGGER.warning("Failed to write autonomous manifest skip-warned set: %s", path, exc_info=True)
 
-  def _warn_once(self, manifest_path: Path, message: str) -> None:
-    """Log a manifest-skip once per path+mtime, not once per registry instance.
+  def _warn_once(self, source: _RunRowSource, message: str) -> None:
+    """Log a run-row skip once per row write, not once per registry instance.
 
     Rehydrate only runs from ``AutonomousRegistry.__init__``, so an
-    instance-local dedup set cannot implement a once-per-path contract.
-    Standing skip conditions (retired v6 manifests, unsupported versions)
-    must survive both a new registry in the same process and a later
-    process start. The durable sidecar is keyed by path and mtime so a
-    rewritten file can warn again. Re-logging every construction produced
+    instance-local dedup set cannot implement a once-per-row contract.
+    Standing skip conditions (unsupported versions, invalid fields) must
+    survive both a new registry in the same process and a later process
+    start. The durable sidecar is keyed by the row and its last write so a
+    rewritten row can warn again. Re-logging every construction produced
     a 353 MB error log and, later, a 67 MB ``chat.jsonl`` flood.
     """
 
     seen = self._load_skip_warned()
-    try:
-      mtime_ns = manifest_path.stat().st_mtime_ns
-    except OSError:
-      mtime_ns = 0
-    key = _skip_warned_key(manifest_path, message, mtime_ns)
+    key = _skip_warned_key(source, message)
     if key in seen:
       return
     seen.add(key)
     self._persist_skip_warned(seen)
-    _LOGGER.warning(message, manifest_path)
+    _LOGGER.warning(message, source.label)
+
+  def _row_source(self, stored: StoredRun) -> _RunRowSource:
+    return _RunRowSource(
+      label=f"{self._log_dir}/{stored.task_id} (row in {self._run_store.path})",
+      stamp=int(stored.updated_at * 1_000_000_000),
+      task_id=stored.task_id,
+      control_run_id=stored.control_run_id,
+      writer_epoch=stored.writer_epoch,
+      took_over=cast(TookOver | None, stored.took_over),
+    )
+
+  def _decline(
+    self,
+    source: _RunRowSource,
+    manifest: dict[str, Any],
+    reason: str,
+    *,
+    exc_info: bool = False,
+  ) -> DeclinedRun:
+    """Name a row this registry will not register: log its skip and return it as declined.
+
+    ``reason`` is the one text of the decline; the warning reads ``Skipping
+    <reason>: <row>``. A decline that carries an exception logs it every time;
+    the others warn once per row write (``_warn_once``).
+    """
+    if exc_info:
+      _LOGGER.warning("Skipping %s: %s", reason, source.label, exc_info=True)
+    else:
+      self._warn_once(source, f"Skipping {reason}: %s")
+    # The owner is the one parse of a stored run's owner (``stored_run_owner``), so a
+    # declined row and a registered one name the same user. A malformed slug or alias
+    # still names the owner; an absent or malformed owner cannot be named, and the row
+    # is owned by nobody (its ``user_id`` included).
+    try:
+      owner_user_id = stored_run_owner(source.control_run_id, manifest)
+    except StoredRunOwnerError:
+      owner_user_id = ""
+    return DeclinedRun(
+      task_id=source.task_id,
+      control_run_id=source.control_run_id,
+      owner_user_id=owner_user_id,
+      reason=reason,
+    )
 
   def _initial_task_seq(self) -> int:
-    if not self._log_dir.exists():
-      return 0
+    """The next run's sequence: past every stored row, every local run file and the cursor.
+
+    Rows carry the sequence across a new root, where the local files and the
+    cursor are absent; the local scan keeps a new run off the names of the files
+    a run left here.
+    """
     max_existing = -1
-    try:
-      for path in self._log_dir.iterdir():
-        if not path.is_file():
-          continue
-        match = _runtime_attr("_AUTONOMOUS_RUN_FILE_RE", _AUTONOMOUS_RUN_FILE_RE).match(path.name)
-        if match is None:
-          continue
-        max_existing = max(max_existing, int(match.group(1)))
-    except OSError:
-      _LOGGER.warning(
-        "Failed to scan autonomous log directory for existing run ids: %s",
-        self._log_dir,
-        exc_info=True,
-      )
-      return 0
-    return max(max_existing + 1, self._read_sequence_cursor())
+    if self._log_dir.exists():
+      try:
+        for path in self._log_dir.iterdir():
+          if not path.is_file():
+            continue
+          match = _runtime_attr("_AUTONOMOUS_RUN_FILE_RE", _AUTONOMOUS_RUN_FILE_RE).match(path.name)
+          if match is None:
+            continue
+          max_existing = max(max_existing, int(match.group(1)))
+      except OSError:
+        _LOGGER.warning(
+          "Failed to scan autonomous log directory for existing run ids: %s",
+          self._log_dir,
+          exc_info=True,
+        )
+    stored_max = self._run_store.max_seq()
+    return max(
+      max_existing + 1,
+      self._read_sequence_cursor(),
+      0 if stored_max is None else stored_max + 1,
+    )
 
   def _sequence_cursor_path(self) -> Path:
     return self._log_dir / _runtime_attr("_RUN_SEQUENCE_CURSOR_FILE", _RUN_SEQUENCE_CURSOR_FILE)
@@ -1155,14 +1665,11 @@ class AutonomousRegistryStateMixin:
       return False
     try:
       if require_starting_manifest:
-        try:
-          manifest = json.loads(self._manifest_path(task_id).read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-          return False
+        stored = self._run_store.row(task_id)
         if (
-          not isinstance(manifest, dict)
-          or manifest.get("manifest_version") != _TASK_MANIFEST_VERSION
-          or manifest.get("state") != "starting"
+          stored is None
+          or stored.payload.get("manifest_version") != _TASK_MANIFEST_VERSION
+          or stored.state != "starting"
         ):
           return False
       if not lease.is_current():
@@ -1177,21 +1684,14 @@ class AutonomousRegistryStateMixin:
 
   def _cleanup_uncommitted_spill_starts(self) -> None:
     self._spill_start_cleanup_skipped: set[str] = set()
-    for manifest_path in self._manifest_paths():
-      try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-      except (OSError, json.JSONDecodeError):
-        continue
+    for stored in self._run_store.rows():
       if (
-        not isinstance(manifest, dict)
-        or manifest.get("manifest_version") != _TASK_MANIFEST_VERSION
-        or manifest.get("state") != "starting"
+        stored.payload.get("manifest_version") != _TASK_MANIFEST_VERSION
+        or stored.state != "starting"
       ):
         continue
-      task_id = self._coerce_manifest_str(manifest, "task_id")
-      if not task_id or _runtime_attr("_AUTONOMOUS_TASK_ID_RE", _AUTONOMOUS_TASK_ID_RE).fullmatch(task_id) is None:
-        continue
-      raw_path = manifest.get("tool_result_spill_dir")
+      task_id = stored.task_id
+      raw_path = stored.payload.get("tool_result_spill_dir")
       spill_dir = self._registered_tool_result_spill_dir(task_id, raw_path, require_exists=False)
       if spill_dir is None or not spill_dir.exists():
         continue
@@ -1202,12 +1702,9 @@ class AutonomousRegistryStateMixin:
       ):
         self._spill_start_cleanup_skipped.add(task_id)
 
-  def _manifest_path(self, task_id: str) -> Path:
-    return self._log_dir / f"{task_id}.task.json"
-
   def _manifest_payload(self, record: AutonomousTask) -> dict[str, Any]:
-    owner_user_id = _normalize_identity_str(record.owner_user_id) or record.user_id
-    raw_user_id = _normalize_identity_str(record.raw_user_id) or record.user_id
+    owner_user_id = parse_run_identity(record.owner_user_id, field="owner_user_id") or record.user_id
+    raw_user_id = parse_run_identity(record.raw_user_id, field="raw_user_id") or record.user_id
     payload = {
       "manifest_version": record.manifest_version,
       "task_id": record.task_id,
@@ -1248,10 +1745,13 @@ class AutonomousRegistryStateMixin:
       "credential_handoff_bytes": record.credential_handoff_bytes,
       "claims_served": record.claims_served,
       "dispatch_scope": _normalize_dispatch_scope(record.dispatch_scope),
+      "launch_facts": record.launch_facts,
+      # The Landlock version is the kernel's and the placement's (G6 Part A): the child's
+      # receipt names it as landlock-v<abi>; the parent expects only the family.
       "containment_expectation": {
         "platform": sys.platform,
         "expected_backend": (
-          "landlock-v6"
+          "landlock"
           if sys.platform == "linux"
           else "darwin-degraded"
         ),
@@ -1271,6 +1771,29 @@ class AutonomousRegistryStateMixin:
       "owner_lease_path": str(record.owner_lease_path),
       "owner_lease_device": record.owner_lease_device,
       "owner_lease_inode": record.owner_lease_inode,
+      # The owned process group, claimed at spawn (the leader is the sentinel,
+      # pid == pgid), and the host boot it was claimed in; null until then.
+      # Stored so an owner after a restart can name the group it would probe;
+      # nothing reads it back into an act yet.
+      "process_group_id": record.process_group_id,
+      "process_group_pid": record.process_group_pid,
+      "host_boot_id": record.host_boot_id,
+      # Who wrote the terminal record, and the rehydrating owner's observation
+      # that the group above is gone; null until written and made.
+      "terminal_writer": record.terminal_writer,
+      "terminal_writer_epoch": record.terminal_writer_epoch,
+      "terminal_basis": record.terminal_basis,
+      "predecessor_bound": (
+        record.predecessor_bound.model_dump(mode="json")
+        if record.predecessor_bound is not None else None
+      ),
+      "edge_clock": (
+        record.edge_clock.model_dump(mode="json") if record.edge_clock is not None else None
+      ),
+      "group_observation": record.group_observation,
+      "successor_placement": record.successor_placement,
+      "successor_took_over": record.successor_took_over,
+      "predecessor_stopped_generation": record.predecessor_stopped_generation,
       "control_authority": record.control_authority.receipt(),
       "started_at": record.started_at,
       "state": record.state,
@@ -1278,17 +1801,51 @@ class AutonomousRegistryStateMixin:
       "error": record.error,
       "terminal_reason": record.terminal_reason,
       "completed_at": record.completed_at,
+      "child_completion": (
+        record.child_completion.model_dump(mode="json")
+        if record.child_completion is not None
+        else None
+      ),
+      "shutdown_window_expiry": (
+        record.shutdown_window_expiry.model_dump(mode="json")
+        if record.shutdown_window_expiry is not None
+        else None
+      ),
+      "process_reap": (
+        record.process_reap.model_dump(mode="json")
+        if record.process_reap is not None
+        else None
+      ),
+      "pause_requested_at_ns": record.pause_requested_at_ns,
       "resumed_from": record.resumed_from,
       "resumed_as": list(record.resumed_as),
+      "job_id": record.job_id,
+      "objective": record.objective,
       "approval_continuation": record.approval_continuation,
       "launch_approval_settings": record.launch_approval_settings,
+      "commercial_billing_mode": record.commercial_billing_mode,
       "resumed_approval_id": record.resumed_approval_id,
+      "resumed_input_decision_id": record.resumed_input_decision_id,
+      "launch_session_log_authority": (
+        record.session_log_authority.receipt() if record.session_log_authority is not None else None
+      ),
       "schedule_id": record.schedule_id,
       "schedule_name": record.schedule_name,
       "tool_result_spill_dir": (
         str(record.tool_result_spill_dir) if record.tool_result_spill_dir is not None else None
       ),
     }
+    # Omitted when the launch carried none, so such a run's row keeps its bytes.
+    if record.launch_tool_rules is not None:
+      payload["launch_tool_rules"] = record.launch_tool_rules.to_json()
+    if record.launch_tool_answer is not None:
+      payload["launch_tool_answer"] = tool_answer_record(record.launch_tool_answer)
+    if record.approval_continuations:
+      payload["approval_continuations"] = dict(record.approval_continuations)
+    if record.shutdown_requested:
+      payload["shutdown_requested"] = True
+    if record.cancellation_requested:
+      payload["cancellation_requested"] = True
     # The durable bind is written unconditionally: a manifest without the
     # capability_bind field is not a decodable v7 record, and gating the write
     # on a test-patchable version compare could silently persist bind-less
@@ -1326,175 +1883,76 @@ class AutonomousRegistryStateMixin:
       lambda: self._write_task_manifest(record),
     )
 
-  def _write_task_manifest(self, record: AutonomousTask, *, checked: bool = False) -> bool:
-    manifest_path = self._manifest_path(record.task_id)
-    tmp_path = manifest_path.with_name(f"{manifest_path.name}.{secrets.token_hex(8)}.tmp")
-    tmp_created = False
-    tmp_fd = -1
-    directory_fd = -1
+  def _insert_task_manifest(self, record: AutonomousTask) -> bool:
+    """Commit a new run's first row; False when it was not written.
+
+    The INSERT refuses a task or control run id that already has a row, so a new
+    run can never overwrite another run's record.
+    """
     try:
-      manifest_path.parent.mkdir(parents=True, exist_ok=True)
-      directory_fd = os.open(
-        manifest_path.parent,
-        os.O_RDONLY
-        | getattr(os, "O_DIRECTORY", 0)
-        | getattr(os, "O_CLOEXEC", 0),
-      )
-      tmp_fd = os.open(
-        tmp_path,
-        os.O_WRONLY
-        | os.O_CREAT
-        | os.O_EXCL
-        | getattr(os, "O_CLOEXEC", 0)
-        | getattr(os, "O_NOFOLLOW", 0),
-        0o600,
-      )
-      tmp_created = True
-      os.fchmod(tmp_fd, 0o600)
-      tmp_stat = os.fstat(tmp_fd)
-      if (
-        not stat.S_ISREG(tmp_stat.st_mode)
-        or stat.S_IMODE(tmp_stat.st_mode) != 0o600
-        or tmp_stat.st_nlink != 1
-        or tmp_stat.st_uid != os.geteuid()
+      if self._run_store.insert(
+        self._manifest_payload(record),
+        writer_epoch=record.writer_epoch,
+        took_over=record.took_over,
       ):
-        raise RuntimeError("autonomous task manifest temporary file is unsafe")
-      encoded = (
-        json.dumps(self._manifest_payload(record), sort_keys=True) + "\n"
-      ).encode("utf-8")
-      offset = 0
-      while offset < len(encoded):
-        written = os.write(tmp_fd, encoded[offset:])
-        if written <= 0:
-          raise RuntimeError("autonomous task manifest write was incomplete")
-        offset += written
-      os.fsync(tmp_fd)
-      os.close(tmp_fd)
-      tmp_fd = -1
-      _os_replace(tmp_path, manifest_path)
-      tmp_created = False
-      os.fsync(directory_fd)
-      return True
-    except Exception:
-      if tmp_fd >= 0:
-        try:
-          os.close(tmp_fd)
-        except OSError:
-          pass
-      if tmp_created:
-        try:
-          tmp_path.unlink()
-        except OSError:
-          pass
+        record.run_row_inserted = True
+        return True
       _LOGGER.warning(
-        "Failed to write autonomous task manifest for %s",
+        "Autonomous run row for %s was refused: its task or control run id already has a row",
+        record.task_id,
+      )
+    except Exception:
+      _LOGGER.warning(
+        "Failed to write autonomous run row for %s",
         record.task_id,
         exc_info=True,
       )
-      if checked:
-        return False
-      return False
-    finally:
-      if directory_fd >= 0:
-        try:
-          os.close(directory_fd)
-        except OSError:
-          pass
+    return False
+
+  def _write_task_manifest(self, record: AutonomousTask, *, checked: bool = False) -> bool:
+    """Commit the run's manifest to its row; False when it was not written.
+
+    ``checked`` callers act on False; the rest log it. Never raises.
+    """
+    try:
+      if self._run_store.update(self._manifest_payload(record)):
+        return True
+      _LOGGER.warning(
+        "Autonomous run row for %s was not written: no live row holds this run",
+        record.task_id,
+      )
+    except Exception:
+      _LOGGER.warning(
+        "Failed to write autonomous run row for %s",
+        record.task_id,
+        exc_info=True,
+      )
+    return False
 
   def _delete_task_manifest(self, task_id: str) -> bool:
-    manifest_path = self._manifest_path(task_id)
-    directory_fd = -1
     try:
-      directory_fd = os.open(
-        manifest_path.parent,
-        os.O_RDONLY
-        | getattr(os, "O_DIRECTORY", 0)
-        | getattr(os, "O_CLOEXEC", 0),
-      )
-      try:
-        os.unlink(
-          manifest_path.name,
-          dir_fd=directory_fd,
-        )
-      except FileNotFoundError:
-        # Still synchronize the directory. A caller may be retrying after an
-        # earlier unlink succeeded but its directory fsync failed.
-        pass
-      os.fsync(directory_fd)
+      self._run_store.delete(task_id)
       return True
     except Exception:
       _LOGGER.warning(
-        "Failed to durably delete autonomous task manifest for %s",
+        "Failed to delete autonomous run row for %s",
         task_id,
         exc_info=True,
       )
       return False
-    finally:
-      if directory_fd >= 0:
-        try:
-          os.close(directory_fd)
-        except OSError:
-          pass
 
   def _quarantine_task_manifest(self, task_id: str) -> bool:
-    manifest_path = self._manifest_path(task_id)
-    quarantine_path = manifest_path.with_name(
-      f".{manifest_path.name}.{secrets.token_hex(8)}.quarantined"
-    )
-    directory_fd = -1
+    """Take a fenced run's row out of rehydrate's reads; True when no live row remains."""
     try:
-      directory_fd = os.open(
-        manifest_path.parent,
-        os.O_RDONLY
-        | getattr(os, "O_DIRECTORY", 0)
-        | getattr(os, "O_CLOEXEC", 0),
-      )
-      try:
-        os.replace(
-          manifest_path.name,
-          quarantine_path.name,
-          src_dir_fd=directory_fd,
-          dst_dir_fd=directory_fd,
-        )
-      except FileNotFoundError:
-        # As with deletion, a retry after a failed directory fsync must still
-        # synchronize the already-completed namespace change.
-        pass
-      os.fsync(directory_fd)
-      return True
+      self._run_store.quarantine(task_id)
+      return self._run_store.row(task_id) is None
     except Exception:
       _LOGGER.critical(
-        "Failed to quarantine autonomous task manifest for fenced run %s",
+        "Failed to quarantine autonomous run row for fenced run %s",
         task_id,
         exc_info=True,
       )
       return False
-    finally:
-      if directory_fd >= 0:
-        try:
-          os.close(directory_fd)
-        except OSError:
-          pass
-
-  def _manifest_paths(self) -> list[Path]:
-    if not self._log_dir.exists():
-      return []
-    try:
-      return sorted(
-        (
-          path
-          for path in self._log_dir.iterdir()
-          if path.is_file() and _runtime_attr("_AUTONOMOUS_MANIFEST_FILE_RE", _AUTONOMOUS_MANIFEST_FILE_RE).match(path.name)
-        ),
-        key=lambda path: path.name,
-      )
-    except OSError:
-      _LOGGER.warning(
-        "Failed to scan autonomous log directory for manifests: %s",
-        self._log_dir,
-        exc_info=True,
-      )
-      return []
 
   def _path_from_manifest(
     self,
@@ -1589,26 +2047,55 @@ class AutonomousRegistryStateMixin:
           events_path,
         )
         return [], "unreadable"
-      oversized = file_stat.st_size > _runtime_attr(
-        "_REHYDRATE_EVENTS_SIZE_CAP_BYTES",
-        _REHYDRATE_EVENTS_SIZE_CAP_BYTES,
+      size_cap_bytes = int(
+        _runtime_attr(
+          "_REHYDRATE_EVENTS_SIZE_CAP_BYTES",
+          _REHYDRATE_EVENTS_SIZE_CAP_BYTES,
+        )
       )
+      tail_lines_cap = int(
+        _runtime_attr(
+          "_REHYDRATE_EVENTS_TAIL_LINES",
+          _REHYDRATE_EVENTS_TAIL_LINES,
+        )
+      )
+      oversized = file_stat.st_size > size_cap_bytes
+      total_lines = 0
       with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as handle:
         fd = -1
         if oversized:
-          _LOGGER.warning(
-            "Autonomous events file exceeds rehydrate cap; loading tail only: %s",
-            events_path,
-          )
-          recent = deque(
-            maxlen=_runtime_attr(
-              "_REHYDRATE_EVENTS_TAIL_LINES",
-              _REHYDRATE_EVENTS_TAIL_LINES,
-            )
-          )
+          recent = deque(maxlen=tail_lines_cap)
           for line in handle:
+            total_lines += 1
             recent.append(line)
           lines = list(recent)
+          dropped_lines = max(0, total_lines - len(lines))
+          truncation_meta: dict[str, Any] = {
+            "status": "tail_truncated",
+            "events_path": str(events_path),
+            "file_size_bytes": file_stat.st_size,
+            "size_cap_bytes": size_cap_bytes,
+            "tail_lines_cap": tail_lines_cap,
+            "total_lines": total_lines,
+            "retained_lines": len(lines),
+            "dropped_lines": dropped_lines,
+          }
+          truncation_store = getattr(self, "_rehydrate_truncation_by_path", None)
+          if truncation_store is None:
+            truncation_store = {}
+            setattr(self, "_rehydrate_truncation_by_path", truncation_store)
+          truncation_store[str(events_path)] = truncation_meta
+          _LOGGER.warning(
+            "Autonomous events file exceeds rehydrate cap; loading tail only | "
+            "path=%s file_size_bytes=%d size_cap_bytes=%d total_lines=%d "
+            "retained_lines=%d dropped_lines=%d",
+            events_path,
+            file_stat.st_size,
+            size_cap_bytes,
+            total_lines,
+            len(lines),
+            dropped_lines,
+          )
         else:
           lines = handle.readlines()
       events, skipped = self._parse_event_lines(lines, path=events_path)
@@ -1631,6 +2118,8 @@ class AutonomousRegistryStateMixin:
   @staticmethod
   def _terminal_event_outcome(
     events: list[dict[str, Any]] | None,
+    *,
+    pause_requested: bool,
   ) -> tuple[str | None, str | None, str | None]:
     for event in events or []:
       if not is_root_terminal_event(event):
@@ -1672,6 +2161,14 @@ class AutonomousRegistryStateMixin:
             None,
           )
         return "completed", None, None
+      if (
+        disposition == "interrupted"
+        and terminal_reason is None
+        and event.get("reason") == "operator_pause"
+        and pause_requested
+      ):
+        # The owner recorded the pause; the runner stopped at a safe boundary.
+        return "paused", None, None
       if disposition == "interrupted":
         # The enum reason is the record's typed field; any other reason the
         # child ended on is the run's stated cause and rides `error`.
@@ -1705,8 +2202,19 @@ class AutonomousRegistryStateMixin:
     fallback (manifest state, or an abandoned run) decides.
     """
     if outcome == "interrupted":
+      if terminal_reason is not None and exit_code != 0:
+        return (
+          "interrupted",
+          existing_error
+          or (
+            "interrupted stream without a committed process exit"
+            if exit_code is None
+            else f"Process exited with code {exit_code}"
+          ),
+          terminal_reason,
+        )
       return "interrupted", terminal_error, terminal_reason
-    if outcome in {"completed", "awaiting_approval"}:
+    if outcome in {"completed", "awaiting_approval", "paused"}:
       if exit_code == 0:
         return outcome, None, None
       return (
@@ -1729,7 +2237,8 @@ class AutonomousRegistryStateMixin:
 
     prior = (record.state, record.error, record.terminal_reason)
     outcome, terminal_error, terminal_reason = self._terminal_event_outcome(
-      record.event_channel_projected_events
+      record.event_channel_projected_events,
+      pause_requested=record.pause_requested_at_ns is not None,
     )
     settlement = self._terminal_settlement(
       outcome,
@@ -1748,7 +2257,15 @@ class AutonomousRegistryStateMixin:
     else:
       record.state, record.error, record.terminal_reason = settlement
     if record.state == "awaiting_approval":
-      record.completed_at = None
+      if record.cancellation_requested:
+        record.state = "killed"
+        record.error = record.error or (
+          "Process terminated during gateway shutdown"
+          if record.shutdown_requested
+          else "Process terminated by user"
+        )
+      else:
+        record.completed_at = None
     return prior != (record.state, record.error, record.terminal_reason)
 
   def _coerce_manifest_str(self, manifest: dict[str, Any], field_name: str) -> str | None:
@@ -1799,9 +2316,9 @@ class AutonomousRegistryStateMixin:
     self,
     manifest: dict[str, Any],
     *,
-    manifest_path: Path,
+    source: _RunRowSource,
     rehydrate_time: float,
-  ) -> AutonomousTask | None:
+  ) -> AutonomousTask | DeclinedRun:
     manifest_version = manifest.get("manifest_version")
     current_manifest_version = _runtime_attr(
       "_TASK_MANIFEST_VERSION",
@@ -1812,18 +2329,15 @@ class AutonomousRegistryStateMixin:
       or not isinstance(manifest_version, int)
       or manifest_version != current_manifest_version
     ):
-      self._warn_once(manifest_path, "Skipping autonomous manifest with unsupported version: %s")
-      return None
+      return self._decline(source, manifest, "autonomous manifest with unsupported version")
     retired_binding_fields = {
       "execution_transport",
       "capability_credential_handle_id",
     }.intersection(manifest)
     if retired_binding_fields:
-      self._warn_once(
-        manifest_path,
-        "Skipping autonomous manifest with retired parallel binding fields: %s",
+      return self._decline(
+        source, manifest, "autonomous manifest with retired parallel binding fields",
       )
-      return None
 
     task_id = self._coerce_manifest_str(manifest, "task_id")
     control_run_id = self._coerce_manifest_str(manifest, "control_run_id")
@@ -1838,20 +2352,12 @@ class AutonomousRegistryStateMixin:
       or not profile
       or not mode
     ):
-      self._warn_once(manifest_path, "Skipping autonomous manifest missing required fields: %s")
-      return None
-    if manifest_path != self._manifest_path(task_id):
-      self._warn_once(
-        manifest_path,
-        "Skipping autonomous manifest whose filename does not match task_id: %s",
-      )
-      return None
+      return self._decline(source, manifest, "autonomous manifest missing required fields")
     if "pack" not in manifest or "deliver" not in manifest:
-      self._warn_once(manifest_path, "Skipping v7 autonomous manifest missing pack/deliver fields: %s")
-      return None
-    canonical_events_path = manifest_path.with_name(
-      f"{task_id}.events.jsonl"
-    )
+      return self._decline(source, manifest, "v7 autonomous manifest missing pack/deliver fields")
+    # A run's local scratch is named by its task id in this registry's log dir;
+    # paths a row recorded on another root are only compared against these.
+    canonical_events_path = self._log_dir / f"{task_id}.events.jsonl"
     events_path_status: str | None = None
     raw_events_path = manifest.get("events_path")
     if "events_path" in manifest and raw_events_path is not None:
@@ -1866,10 +2372,11 @@ class AutonomousRegistryStateMixin:
         else:
           if supplied_events_path != resolved_canonical_events_path:
             events_path_status = "path_mismatch"
+    events_truncation_metadata: dict[str, Any] | None = None
     if events_path_status == "path_mismatch":
       _LOGGER.warning(
         "Autonomous manifest events_path does not match the canonical path: %s",
-        manifest_path,
+        source.label,
       )
       events: list[dict[str, Any]] = []
       events_evidence_status = "path_mismatch"
@@ -1877,6 +2384,25 @@ class AutonomousRegistryStateMixin:
       events, events_evidence_status = self._load_rehydrated_events(
         canonical_events_path
       )
+      truncation_store = getattr(self, "_rehydrate_truncation_by_path", None)
+      if isinstance(truncation_store, dict):
+        events_truncation_metadata = truncation_store.pop(str(canonical_events_path), None)
+      if events_evidence_status == "tail_truncated":
+        if events_truncation_metadata is None:
+          events_truncation_metadata = {
+            "status": "tail_truncated",
+            "events_path": str(canonical_events_path),
+            "retained_lines": len(events),
+          }
+        _LOGGER.warning(
+          "Rehydrated autonomous run with tail-truncated event history | "
+          "task_id=%s control_run_id=%s events_path=%s retained_events=%d metadata=%s",
+          task_id,
+          control_run_id,
+          canonical_events_path,
+          len(events),
+          events_truncation_metadata,
+        )
     session_id = self._coerce_manifest_str(manifest, "session_id")
     channel_id = self._coerce_manifest_str(manifest, "channel_id")
     owner_lease_path = self._path_from_manifest(
@@ -1890,12 +2416,9 @@ class AutonomousRegistryStateMixin:
         manifest.get("control_authority")
       )
     except (TypeError, ValueError):
-      _LOGGER.warning(
-        "Skipping v7 autonomous manifest with invalid control authority: %s",
-        manifest_path,
-        exc_info=True,
+      return self._decline(
+        source, manifest, "v7 autonomous manifest with invalid control authority", exc_info=True,
       )
-      return None
     if (
       session_id is None
       or channel_id is None
@@ -1909,8 +2432,9 @@ class AutonomousRegistryStateMixin:
       or not isinstance(owner_lease_inode, int)
       or owner_lease_inode <= 0
     ):
-      self._warn_once(manifest_path, "Skipping v7 autonomous manifest with invalid session/channel/owner authority: %s")
-      return None
+      return self._decline(
+        source, manifest, "v7 autonomous manifest with invalid session/channel/owner authority",
+      )
     raw_pack = manifest.get("pack")
     deliver = manifest.get("deliver")
     if (
@@ -1942,8 +2466,7 @@ class AutonomousRegistryStateMixin:
         )
       )
     ):
-      self._warn_once(manifest_path, "Skipping autonomous manifest with invalid pack/deliver contract: %s")
-      return None
+      return self._decline(source, manifest, "autonomous manifest with invalid pack/deliver contract")
 
     raw_manifest_state = read_persisted_autonomous_state(
       self._coerce_manifest_str(manifest, "state") or "running"
@@ -1964,15 +2487,33 @@ class AutonomousRegistryStateMixin:
       terminal_reason is not None
       and terminal_reason not in _AUTONOMOUS_TERMINAL_REASONS
     ):
-      self._warn_once(manifest_path, "Skipping autonomous manifest with invalid terminal_reason: %s")
-      return None
+      return self._decline(source, manifest, "autonomous manifest with invalid terminal_reason")
     terminal_states = _runtime_attr(
       "AUTONOMOUS_TERMINAL_STATES",
       AUTONOMOUS_TERMINAL_STATES,
     )
     rehydrated_active_states = _runtime_attr("_REHYDRATED_ACTIVE_STATES", _REHYDRATED_ACTIVE_STATES)
+    # Null until the owner records a pause (and on manifests written before
+    # the field existed). Anything other than an exact positive int is a
+    # corrupt manifest, skipped like the other malformed owner fields.
+    raw_pause_requested_at_ns = manifest.get("pause_requested_at_ns")
+    if raw_pause_requested_at_ns is None:
+      record_pause_requested_at_ns = None
+    elif (
+      type(raw_pause_requested_at_ns) is int
+      and raw_pause_requested_at_ns > 0
+    ):
+      record_pause_requested_at_ns = raw_pause_requested_at_ns
+    else:
+      return self._decline(
+        source, manifest, "autonomous manifest with invalid pause_requested_at_ns",
+      )
+
     terminal_outcome, terminal_error, event_terminal_reason = (
-      self._terminal_event_outcome(events)
+      self._terminal_event_outcome(
+        events,
+        pause_requested=record_pause_requested_at_ns is not None,
+      )
     )
     preserved_states = {"killed", "blocked", "interrupted", "continued", "awaiting_approval"}
     is_active_or_unknown = (
@@ -2017,22 +2558,23 @@ class AutonomousRegistryStateMixin:
     resumed_as = manifest.get("resumed_as")
     user_email = manifest.get("user_email")
     user_email = user_email if isinstance(user_email, str) else None
-    identity = _manifest_identity_payload(manifest, user_id=user_id, user_email=user_email)
+    try:
+      identity = _manifest_identity_payload(manifest, run_id=control_run_id, user_email=user_email)
+    except AutonomousRunStoreSchemaError as exc:
+      # One row with a malformed identity is that run's defect: it is declined
+      # and named, never a reason to stop the registry (765c399e8e).
+      return self._decline(source, manifest, f"autonomous manifest with invalid identity ({exc})")
     started_at = manifest.get("started_at")
     raw_capability_bind = manifest.get("capability_bind")
     capability_bind: CapabilityBind | None = None
     if raw_capability_bind is None:
-      self._warn_once(manifest_path, "Skipping v7 autonomous manifest without a capability bind: %s")
-      return None
+      return self._decline(source, manifest, "v7 autonomous manifest without a capability bind")
     try:
       capability_bind = CapabilityBind.from_json(raw_capability_bind)
     except (TypeError, ValueError):
-      _LOGGER.warning(
-        "Skipping autonomous manifest with invalid capability bind: %s",
-        manifest_path,
-        exc_info=True,
+      return self._decline(
+        source, manifest, "autonomous manifest with invalid capability bind", exc_info=True,
       )
-      return None
     raw_admitted_context = manifest.get("admitted_context")
     raw_tool_authority = manifest.get("tool_authority")
     raw_selection_provenance = manifest.get("selection_provenance")
@@ -2051,69 +2593,53 @@ class AutonomousRegistryStateMixin:
         else admitted_context.selection_provenance if admitted_context is not None else None
       )
     except (TypeError, ValueError):
-      self._warn_once(manifest_path, "Skipping autonomous manifest with invalid admitted authority: %s")
-      return None
+      return self._decline(source, manifest, "autonomous manifest with invalid admitted authority")
     if capability_bind.run_mode not in {"autonomous", "cron"}:
-      self._warn_once(manifest_path, "Skipping autonomous manifest with non-autonomous capability bind: %s")
-      return None
-
-    missing_skill_resume_allowed = "skill_resume_allowed" not in manifest
-    if missing_skill_resume_allowed:
-      # A validation-only value lets the complete existing task/owner
-      # invariants run before legacy source is consulted. It is never exposed
-      # or persisted: a valid record is frozen below before admission.
-      skill_resume_allowed = False
-    else:
-      skill_resume_allowed = manifest.get("skill_resume_allowed")
-      if type(skill_resume_allowed) is not bool:
-        self._warn_once(
-          manifest_path,
-          "Skipping autonomous manifest with invalid skill_resume_allowed: %s",
-        )
-        return None
-      if mode != "skill" and skill_resume_allowed:
-        self._warn_once(
-          manifest_path,
-          "Skipping non-skill autonomous manifest with skill resume enabled: %s",
-        )
-        return None
-
-    missing_admitted_skill_execution_limits = (
-      "admitted_skill_execution_limits" not in manifest
-    )
-    if missing_admitted_skill_execution_limits:
-      # This validation-only value is replaced before exposure or persistence
-      # after all task/owner invariants have passed.
-      admitted_skill_execution_limits = (
-        SkillExecutionLimits()
-        if mode == "skill"
-        else None
+      return self._decline(
+        source, manifest, "autonomous manifest with non-autonomous capability bind",
       )
+
+    # Every current-version manifest has carried both skill admission facts
+    # since they were added (the payload writes them unconditionally); a row
+    # without either is malformed, skipped like the other invalid fields.
+    if (
+      "skill_resume_allowed" not in manifest
+      or "admitted_skill_execution_limits" not in manifest
+    ):
+      return self._decline(
+        source, manifest, "autonomous manifest without its skill admission facts",
+      )
+    skill_resume_allowed = manifest.get("skill_resume_allowed")
+    if type(skill_resume_allowed) is not bool:
+      return self._decline(
+        source, manifest, "autonomous manifest with invalid skill_resume_allowed",
+      )
+    if mode != "skill" and skill_resume_allowed:
+      return self._decline(
+        source, manifest, "non-skill autonomous manifest with skill resume enabled",
+      )
+
+    raw_admitted_limits = manifest.get("admitted_skill_execution_limits")
+    admitted_skill_execution_limits: SkillExecutionLimits | None
+    if mode == "skill":
+      try:
+        admitted_skill_execution_limits = (
+          skill_execution_limits_from_mapping(
+            raw_admitted_limits
+          )
+        )
+      except (TypeError, ValueError):
+        return self._decline(
+          source, manifest,
+          "autonomous manifest with invalid admitted skill execution limits",
+        )
     else:
-      raw_admitted_limits = manifest.get("admitted_skill_execution_limits")
-      if mode == "skill":
-        try:
-          admitted_skill_execution_limits = (
-            skill_execution_limits_from_mapping(
-              raw_admitted_limits
-            )
-          )
-        except (TypeError, ValueError):
-          self._warn_once(
-            manifest_path,
-            "Skipping autonomous manifest with invalid admitted skill "
-            "execution limits: %s",
-          )
-          return None
-      else:
-        if raw_admitted_limits is not None:
-          self._warn_once(
-            manifest_path,
-            "Skipping non-skill autonomous manifest with admitted skill "
-            "execution limits: %s",
-          )
-          return None
-        admitted_skill_execution_limits = None
+      if raw_admitted_limits is not None:
+        return self._decline(
+          source, manifest,
+          "non-skill autonomous manifest with admitted skill execution limits",
+        )
+      admitted_skill_execution_limits = None
 
     record_user_id = str(identity["owner_user_id"])
     if mode == "once":
@@ -2139,12 +2665,12 @@ class AutonomousRegistryStateMixin:
     record_log_path = self._path_from_manifest(
       manifest,
       "log_path",
-      fallback=manifest_path.with_name(f"{task_id}.log"),
-    ) or manifest_path.with_name(f"{task_id}.log")
+      fallback=self._log_dir / f"{task_id}.log",
+    ) or self._log_dir / f"{task_id}.log"
     record_operator_inbox_path = self._path_from_manifest(
       manifest,
       "operator_inbox_path",
-      fallback=manifest_path.with_name(
+      fallback=self._log_dir / (
         f"{task_id}.operator-messages.jsonl"
       ),
     )
@@ -2166,11 +2692,9 @@ class AutonomousRegistryStateMixin:
       type(record_dispatch_start_decision_id) is not int
       or record_dispatch_start_decision_id < 0
     ):
-      self._warn_once(
-        manifest_path,
-        "Skipping autonomous manifest with invalid dispatch_start_decision_id: %s",
+      return self._decline(
+        source, manifest, "autonomous manifest with invalid dispatch_start_decision_id",
       )
-      return None
     record_autonomous_in_flight_at_start = _positive_int(
       manifest.get("autonomous_in_flight_at_start")
     )
@@ -2191,15 +2715,178 @@ class AutonomousRegistryStateMixin:
     if record_claims_served is not None and (
       type(record_claims_served) is not int or record_claims_served < 0
     ):
-      self._warn_once(
-        manifest_path,
-        "Skipping autonomous manifest with invalid claims_served: %s",
+      return self._decline(source, manifest, "autonomous manifest with invalid claims_served")
+    # Parsed here, at the manifest's entry: null when the run never took an
+    # acknowledged report (and on manifests written before the field
+    # existed); a stored report that fails the model stays a named malformed
+    # status, never facts.
+    raw_child_completion = manifest.get("child_completion")
+    record_child_completion = (
+      parse_child_completion(raw_child_completion)
+      if raw_child_completion is not None
+      else None
+    )
+    # The owner wrote this fact itself: null on every run whose cancel window
+    # was answered or never opened (and on manifests written before the
+    # field existed); any value that fails the model is a corrupt manifest,
+    # skipped like the other malformed owner fields above. A schema-1 expiry
+    # also carried the reaper's observation; it loads as that ProcessReap.
+    raw_shutdown_window_expiry = manifest.get("shutdown_window_expiry")
+    try:
+      record_shutdown_window_expiry, expiry_process_reap = (
+        parse_stored_shutdown_window_expiry(raw_shutdown_window_expiry)
+        if raw_shutdown_window_expiry is not None
+        else (None, None)
       )
-      return None
+    except ValidationError:
+      return self._decline(
+        source, manifest, "autonomous manifest with invalid shutdown_window_expiry",
+      )
+    # The reaper wrote this observation itself: null on a run no reaper has
+    # settled (and on manifests written before the field existed); any value
+    # that fails the model, or one beside a schema-1 expiry's, is a corrupt
+    # manifest.
+    raw_process_reap = manifest.get("process_reap")
+    try:
+      record_process_reap = (
+        expiry_process_reap
+        if raw_process_reap is None
+        else parse_stored_process_reap(raw_process_reap)
+      )
+    except ValidationError:
+      return self._decline(source, manifest, "autonomous manifest with invalid process_reap")
+    if raw_process_reap is not None and expiry_process_reap is not None:
+      return self._decline(source, manifest, "autonomous manifest with two reap observations")
+    record_successor_placement: Literal["local", "agentcore"] | None = None
+    raw_successor_placement = manifest.get("successor_placement")
+    if raw_successor_placement is not None:
+      if raw_successor_placement == "local":
+        record_successor_placement = "local"
+      elif raw_successor_placement == "agentcore":
+        record_successor_placement = "agentcore"
+      else:
+        return self._decline(source, manifest, "autonomous manifest with invalid successor_placement")
+    record_successor_took_over: Literal["first", "termination_proven", "expired"] | None = None
+    raw_successor_took_over = manifest.get("successor_took_over")
+    if raw_successor_took_over is not None:
+      if raw_successor_took_over == "first":
+        record_successor_took_over = "first"
+      elif raw_successor_took_over == "termination_proven":
+        record_successor_took_over = "termination_proven"
+      elif raw_successor_took_over == "expired":
+        record_successor_took_over = "expired"
+      else:
+        return self._decline(source, manifest, "autonomous manifest with invalid successor_took_over")
+    record_predecessor_stopped_generation: int | None = None
+    raw_stopped_generation = manifest.get("predecessor_stopped_generation")
+    if raw_stopped_generation is not None:
+      if type(raw_stopped_generation) is not int or raw_stopped_generation < 1:
+        return self._decline(source, manifest, "autonomous manifest with invalid predecessor_stopped_generation")
+      record_predecessor_stopped_generation = raw_stopped_generation
+    # Null on a run whose terminal record names no writer (none is written
+    # yet, or it was written before commits named their writer) and on a run
+    # no owner observed gone; any other value is a corrupt manifest, skipped
+    # like the other malformed owner fields above.
+    try:
+      record_terminal_writer = parse_stored_terminal_writer(manifest.get("terminal_writer"))
+      record_group_observation = parse_stored_group_observation(manifest.get("group_observation"))
+      record_terminal_basis = parse_stored_terminal_basis(manifest.get("terminal_basis"))
+      raw_terminal_writer_epoch = manifest.get("terminal_writer_epoch")
+      if raw_terminal_writer_epoch is None:
+        record_terminal_writer_epoch = None
+      elif type(raw_terminal_writer_epoch) is int and raw_terminal_writer_epoch > 0:
+        record_terminal_writer_epoch = raw_terminal_writer_epoch
+      else:
+        raise ValueError("not a terminal writer epoch")
+      raw_predecessor_bound = manifest.get("predecessor_bound")
+      record_predecessor_bound = (
+        LifetimeBound.model_validate(raw_predecessor_bound) if raw_predecessor_bound is not None else None
+      )
+      raw_edge_clock = manifest.get("edge_clock")
+      record_edge_clock = EdgeClock.model_validate(raw_edge_clock) if raw_edge_clock is not None else None
+      if record_terminal_writer == "successor":
+        if (
+          record_terminal_writer_epoch is None
+          or source.writer_epoch is None
+          or source.writer_epoch >= record_terminal_writer_epoch
+          or record_terminal_basis != "fenced_by_epoch"
+          or record_group_observation is not None
+        ):
+          raise ValueError("a successor record requires its later epoch and handed fence, not an observation")
+      elif (
+        record_terminal_writer_epoch is not None
+        or record_terminal_basis is not None
+        or record_predecessor_bound is not None
+        or record_edge_clock is not None
+      ):
+        raise ValueError("handed terminal facts require a successor writer")
+    except ValueError:
+      return self._decline(
+        source, manifest, "autonomous manifest with invalid terminal writer, basis, epoch, bound or group observation",
+      )
+    # A row an earlier rehydrate rewrote `interrupted` with no observation
+    # names no writer, holds no reap and carries the rehydration error. Nothing
+    # shows an owner committed it as a terminal record, so it loads
+    # uncommitted: its stored state alone must not make the receipt appear at
+    # the next restart with no new fact. Its record is still owed, so the lease
+    # check and observation below treat it like a row found active.
+    unobserved_rehydrate_rewrite = (
+      raw_manifest_state == "interrupted"
+      and record_terminal_writer is None
+      and record_process_reap is None
+      and error == _runtime_attr("_REHYDRATION_INTERRUPTED_ERROR", _REHYDRATION_INTERRUPTED_ERROR)
+    )
+    # The terminal commit also writes a parked run's awaiting_approval outcome.
     record_terminal_manifest_committed = (
       not was_interrupted
-      and raw_state in terminal_states
+      and not unobserved_rehydrate_rewrite
+      and (raw_state in terminal_states or raw_state == "awaiting_approval")
     )
+    # Null on a run no job launched (and on manifests written before the
+    # field existed); a value off the job grammar is a corrupt manifest.
+    raw_job_id = manifest.get("job_id")
+    try:
+      record_job_id = parse_job_id(raw_job_id) if raw_job_id is not None else None
+    except ValueError:
+      return self._decline(source, manifest, "autonomous manifest with invalid job_id")
+    # Null when the launch carried no objective (and on manifests written
+    # before the field existed); anything but canonical text is corrupt.
+    try:
+      record_objective = _manifest_objective(manifest.get("objective"))
+    except ValueError:
+      return self._decline(source, manifest, "autonomous manifest with invalid objective")
+    try:
+      record_launch_facts = LaunchFacts.from_receipt(manifest.get("launch_facts")).ref_receipt()
+    except (TypeError, ValueError):
+      return self._decline(source, manifest, "autonomous manifest with invalid launch_facts")
+    # Absent when the launch carried none (and on manifests written before the
+    # field existed); a stored document that does not parse is corrupt.
+    raw_launch_tool_rules = manifest.get("launch_tool_rules")
+    try:
+      record_launch_tool_rules = (
+        parse_tool_rules_document(raw_launch_tool_rules, source=f"{source.label} launch_tool_rules")
+        if raw_launch_tool_rules is not None
+        else None
+      )
+    except ToolRulesError:
+      return self._decline(
+        source, manifest, "autonomous manifest with invalid launch_tool_rules",
+      )
+    # The answer the launch was admitted on: absent for a run no admitted
+    # context carried one; a stored one that does not parse is corrupt.
+    raw_launch_tool_answer = manifest.get("launch_tool_answer")
+    try:
+      record_launch_tool_answer = (
+        parse_tool_answer_record(
+          raw_launch_tool_answer, source=f"{source.label} launch_tool_answer",
+        )
+        if raw_launch_tool_answer is not None
+        else None
+      )
+    except ToolAnswerRecordError:
+      return self._decline(
+        source, manifest, "autonomous manifest with invalid launch_tool_answer",
+      )
     record_owner_user_id = str(identity["owner_user_id"])
     record_raw_user_id = identity["raw_user_id"]
     record_user_slug = identity["user_slug"]
@@ -2229,6 +2916,42 @@ class AutonomousRegistryStateMixin:
       )
     )
     record_tool_surface = _tool_surface_from_mapping(manifest)
+    # The owned process group the run's leader was claimed into: null until
+    # the spawn (and on manifests written before the field existed), else the
+    # leader pid and its equal group id, the claim's own invariant.
+    raw_process_group_id = manifest.get("process_group_id")
+    raw_process_group_pid = manifest.get("process_group_pid")
+    if raw_process_group_id is None and raw_process_group_pid is None:
+      record_process_group_id: int | None = None
+    elif (
+      type(raw_process_group_id) is int
+      and raw_process_group_id > 0
+      and type(raw_process_group_pid) is int
+      and raw_process_group_pid == raw_process_group_id
+    ):
+      record_process_group_id = raw_process_group_id
+    else:
+      return self._decline(source, manifest, "autonomous manifest with invalid process group")
+    raw_host_boot_id = manifest.get("host_boot_id")
+    if raw_host_boot_id is not None and (
+      type(raw_host_boot_id) is not str or not raw_host_boot_id
+    ):
+      return self._decline(source, manifest, "autonomous manifest with invalid host_boot_id")
+    raw_shutdown_requested = manifest.get("shutdown_requested", False)
+    if type(raw_shutdown_requested) is not bool:
+      return self._decline(
+        source, manifest, "autonomous manifest with invalid shutdown_requested",
+      )
+    raw_cancellation_requested = manifest.get("cancellation_requested", False)
+    if type(raw_cancellation_requested) is not bool:
+      return self._decline(
+        source, manifest, "autonomous manifest with invalid cancellation_requested",
+      )
+    commercial_billing_mode = manifest.get("commercial_billing_mode")
+    if commercial_billing_mode not in ("unmetered", "byok", "metered", None):
+      return self._decline(
+        source, manifest, "autonomous manifest with invalid commercial_billing_mode",
+      )
     try:
       record_role = require_exact_role(manifest.get("role"))
       record = AutonomousTask(
@@ -2256,9 +2979,12 @@ class AutonomousRegistryStateMixin:
         events_device=None,
         events_inode=None,
         events_evidence_status=events_evidence_status,
+        events_truncation_metadata=events_truncation_metadata,
         operator_inbox_path=record_operator_inbox_path,
         approval_decisions_path=record_approval_decisions_path,
         control_authority=control_authority,
+        shutdown_requested=raw_shutdown_requested,
+        cancellation_requested=raw_cancellation_requested,
         owner_lease_path=owner_lease_path,
         owner_lease_device=owner_lease_device,
         owner_lease_inode=owner_lease_inode,
@@ -2272,7 +2998,11 @@ class AutonomousRegistryStateMixin:
         owner_run_limit=record_owner_run_limit,
         credential_handoff_bytes=record_credential_handoff_bytes,
         claims_served=record_claims_served,
+        child_completion=record_child_completion,
+        shutdown_window_expiry=record_shutdown_window_expiry,
+        process_reap=record_process_reap,
         state=raw_state,
+        launch_committed=raw_manifest_state != "starting",
         exit_code=exit_code,
         error=error,
         terminal_reason=terminal_reason,
@@ -2291,10 +3021,24 @@ class AutonomousRegistryStateMixin:
         identity_status=record_identity_status,
         resumed_from=record_resumed_from,
         resumed_as=record_resumed_as,
+        job_id=record_job_id,
+        objective=record_objective,
+        launch_facts=record_launch_facts,
+        pause_requested_at_ns=record_pause_requested_at_ns,
         approval_continuation=manifest.get("approval_continuation"),
         launch_approval_settings=manifest.get("launch_approval_settings"),
+        commercial_billing_mode=commercial_billing_mode,
+        launch_tool_rules=record_launch_tool_rules,
+        launch_tool_answer=record_launch_tool_answer,
         resumed_approval_id=self._coerce_manifest_str(
           manifest, "resumed_approval_id",
+        ),
+        resumed_input_decision_id=self._coerce_manifest_str(
+          manifest, "resumed_input_decision_id",
+        ),
+        session_log_authority=(
+          AutonomousSessionLogAuthority.from_receipt(manifest["launch_session_log_authority"])
+          if manifest.get("launch_session_log_authority") is not None else None
         ),
         schedule_id=record_schedule_id,
         schedule_name=record_schedule_name,
@@ -2304,101 +3048,181 @@ class AutonomousRegistryStateMixin:
         tool_authority=tool_authority,
         tool_result_spill_dir=record_tool_result_spill_dir,
         tool_surface=record_tool_surface,
+        process_group_pid=record_process_group_id,
+        process_group_id=record_process_group_id,
+        host_boot_id=raw_host_boot_id,
+        writer_epoch=source.writer_epoch,
+        took_over=source.took_over,
+        terminal_writer=record_terminal_writer,
+        terminal_writer_epoch=record_terminal_writer_epoch,
+        terminal_basis=record_terminal_basis,
+        predecessor_bound=record_predecessor_bound,
+        edge_clock=record_edge_clock,
+        group_observation=record_group_observation,
+        successor_placement=record_successor_placement,
+        successor_took_over=record_successor_took_over,
+        predecessor_stopped_generation=record_predecessor_stopped_generation,
       )
     except (TypeError, ValueError):
-      _LOGGER.warning(
-        "Skipping autonomous manifest with invalid task invariants: %s",
-        manifest_path,
-        exc_info=True,
+      return self._decline(
+        source, manifest, "autonomous manifest with invalid task invariants", exc_info=True,
       )
-      return None
+    if (
+      "approval_continuations" in manifest
+      and manifest["approval_continuations"] is not None
+    ):
+      raw_continuations = manifest["approval_continuations"]
+      if not isinstance(raw_continuations, dict):
+        return self._decline(
+          source, manifest, "autonomous manifest with invalid approval_continuations",
+        )
+      try:
+        record.set_approval_continuations(raw_continuations)
+      except (TypeError, ValueError):
+        return self._decline(
+          source,
+          manifest,
+          "autonomous manifest with invalid approval_continuations",
+          exc_info=True,
+        )
     self._attach_manifest_tracking(record)
-    try:
-      owner_lease_released = True
-      if (
-        was_interrupted
-        or missing_skill_resume_allowed
-        or missing_admitted_skill_execution_limits
-      ):
-        owner_lease_released = autonomous_owner_lease_is_released(
+    # An interrupted run's owner lease says whether its sentinel still holds it
+    # on this host. Released: the run reads interrupted and the owner observes
+    # its process group (`_commit_observed_interruption`); only an observation
+    # writes the terminal record.
+    # Held: the prior owner's cleanup is active; the run reads interrupted
+    # and its row is left as written. Absent, another file at its path (a
+    # new root, or the lease file is gone), or a lease that could not be read:
+    # the run is named, reads interrupted with nothing stated about its process
+    # or children, and its row is left as the prior owner wrote it; resume
+    # refuses on the same lease (`_require_resume_admission`).
+    lease_released = True
+    # A row an earlier rehydrate rewrote `interrupted` with no observation
+    # still owes its terminal record: it is observed like a row found active.
+    owes_observed_record = was_interrupted or unobserved_rehydrate_rewrite
+    handed = self._handed_epoch
+    if (
+      owes_observed_record
+      and handed is not None and handed.fence
+      and record.writer_epoch is not None and record.writer_epoch < handed.writer_epoch
+    ):
+      # The prior disk's lease and process group are not on this host. Only
+      # the handed fence supports this terminal record; the read decides
+      # whether the stored instance lifetime bound has since passed.
+      self._commit_successor_interruption(record, source, handed)
+      return record
+    if owes_observed_record:
+      try:
+        lease_released = autonomous_owner_lease_is_released(
           record.owner_lease_path,
           expected_device=record.owner_lease_device,
           expected_inode=record.owner_lease_inode,
         )
-      owner_cleanup_active = was_interrupted and not owner_lease_released
-    except RuntimeError:
-      _LOGGER.warning(
-        "Skipping autonomous manifest with invalid owner lease: %s",
-        manifest_path,
-        exc_info=True,
-      )
-      return None
-    missing_skill_admission_sibling = (
-      missing_skill_resume_allowed
-      or missing_admitted_skill_execution_limits
-    )
-    if missing_skill_admission_sibling:
-      if not owner_lease_released:
-        raise RuntimeError(
-          "cannot migrate autonomous skill admission policy while the prior owner is active"
+      except AutonomousOwnerLeaseUnreadable as exc:
+        lease_released = False
+        record.error = _REHYDRATION_OWNER_LEASE_UNREADABLE_ERROR
+        cause = exc.__cause__
+        reason = (
+          errno.errorcode.get(cause.errno, "unknown errno")
+          if isinstance(cause, OSError) and cause.errno is not None
+          else "unknown errno"
         )
-      resolved_policy = self._resolve_initial_skill_admission_policy(
-        mode=record.mode,
-        skill=record.skill,
-      )
-      if record.mode == "skill":
-        if resolved_policy is None:
-          raise RuntimeError("skill admission policy resolution was unavailable")
-        if missing_skill_resume_allowed:
-          record.skill_resume_allowed = resolved_policy.skill_resume_allowed
-        if missing_admitted_skill_execution_limits:
-          record.admitted_skill_execution_limits = resolved_policy.execution_limits
+        self._warn_once(
+          source,
+          f"Autonomous run rehydrated interrupted: its owner lease could not be read on this host ({reason}): %s",
+        )
+      except (AutonomousOwnerLeaseAbsent, AutonomousOwnerLeaseReplaced):
+        lease_released = False
+        record.error = _REHYDRATION_OWNER_LEASE_ABSENT_ERROR
+        self._warn_once(
+          source,
+          "Autonomous run rehydrated interrupted: its owner lease is not on this host: %s",
+        )
+    if lease_released and (record.state != raw_manifest_state or unobserved_rehydrate_rewrite):
+      if owes_observed_record:
+        self._commit_observed_interruption(record, source)
       else:
-        if missing_skill_resume_allowed:
-          record.skill_resume_allowed = False
-        if missing_admitted_skill_execution_limits:
-          record.admitted_skill_execution_limits = None
-    if missing_skill_admission_sibling and not self._write_task_manifest(
-      record,
-      checked=True,
-    ):
-      raise RuntimeError(
-        "failed to persist autonomous skill admission compatibility facts"
-      )
-    if (
-      (was_interrupted and not owner_cleanup_active)
-      or record.state != raw_manifest_state and not owner_cleanup_active
-    ):
-      if not missing_skill_admission_sibling:
-        self._write_task_manifest(record)
+        # The child's own terminal events settled the run: the rehydrating
+        # owner writes that record, and names itself.
+        record.terminal_writer = "owner_rehydrate"
+        if not self._write_task_manifest(record):
+          record.terminal_writer = None
+          record.terminal_manifest_committed = False
+          self._warn_once(
+            source,
+            "Autonomous run rehydrated with its terminal events settled, but its terminal record was not written, so its receipt reads missing: %s",
+          )
     return record
+
+  def _commit_successor_interruption(
+    self, record: AutonomousTask, source: _RunRowSource, handed: HandedEpochFacts,
+  ) -> None:
+    """Write an earlier epoch's interrupted record on the handed write fence."""
+    record.terminal_writer = "successor"
+    record.terminal_writer_epoch = handed.writer_epoch
+    record.terminal_basis = "fenced_by_epoch"
+    record.predecessor_bound = handed.predecessor_bound
+    record.edge_clock = handed.edge_clock
+    record.group_observation = None
+    record.terminal_manifest_committed = self._write_task_manifest(record)
+    if not record.terminal_manifest_committed:
+      record.terminal_writer = None
+      record.terminal_writer_epoch = None
+      record.terminal_basis = None
+      record.predecessor_bound = None
+      record.edge_clock = None
+      self._warn_once(
+        source,
+        "Autonomous run rehydrated interrupted under a handed fence, but its terminal record was not written, so its receipt reads missing: %s",
+      )
+
+  def _commit_observed_interruption(self, record: AutonomousTask, source: _RunRowSource) -> None:
+    """Write an interrupted run's terminal record, only on an observation.
+
+    The run's lease is released: its sentinel no longer holds it on this host.
+    That does not say its process group is gone, so the owner observes it
+    (``_observe_recorded_group``: the recorded host boot differs, or a bounded
+    probe of the recorded group answers "no such process"). On an observation
+    the record is committed, naming this owner as its writer and the
+    observation as the basis of the run's facts. With none (the group is alive,
+    the probe cannot be made, no group was recorded) nothing is written: the
+    run reads interrupted with no terminal record and its row is left as the
+    prior owner wrote it, so a later restart observes again.
+    """
+    observation = self._observe_recorded_group(record)
+    if observation is None:
+      self._warn_once(
+        source,
+        "Autonomous run rehydrated interrupted: nothing observed its process group gone, so no terminal record was written: %s",
+      )
+      return
+    record.terminal_writer = "owner_rehydrate"
+    record.group_observation = observation
+    if self._handed_epoch is not None:
+      record.successor_placement = self._handed_epoch.placement
+      record.successor_took_over = self._handed_epoch.took_over
+      record.predecessor_stopped_generation = self._handed_epoch.predecessor_stopped_generation
+    record.terminal_manifest_committed = True
+    if not self._write_task_manifest(record):
+      record.terminal_writer = None
+      record.group_observation = None
+      record.terminal_manifest_committed = False
 
   def rehydrate(self) -> None:
     rehydrate_time = _time_time()
-    for manifest_path in self._manifest_paths():
-      try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-      except (OSError, json.JSONDecodeError):
-        _LOGGER.warning("Skipping unreadable autonomous task manifest: %s", manifest_path, exc_info=True)
+    for stored in self._run_store.rows():
+      if stored.task_id in getattr(self, "_spill_start_cleanup_skipped", set()):
         continue
-      if not isinstance(manifest, dict):
-        _LOGGER.warning("Skipping malformed autonomous task manifest: %s", manifest_path)
-        continue
-      task_id = self._coerce_manifest_str(manifest, "task_id")
-      if task_id and task_id in getattr(self, "_spill_start_cleanup_skipped", set()):
-        continue
-
-      record = self._task_from_manifest(
-        manifest,
-        manifest_path=manifest_path,
+      result = self._task_from_manifest(
+        stored.payload,
+        source=self._row_source(stored),
         rehydrate_time=rehydrate_time,
       )
-      if record is None:
+      if isinstance(result, DeclinedRun):
+        self._declined_runs[result.control_run_id] = result
         continue
-      if record.task_id in self._tasks:
-        _LOGGER.warning("Skipping duplicate autonomous task manifest for %s", record.task_id)
-        continue
-      self._tasks[record.task_id] = record
+      result.launch_ready.set()
+      self._tasks[result.task_id] = result
 
 
 __all__ = [
@@ -2406,4 +3230,5 @@ __all__ = [
   "AUTONOMOUS_TERMINAL_STATES",
   "AutonomousRegistryStateMixin",
   "AutonomousTask",
+  "DeclinedRun",
 ]

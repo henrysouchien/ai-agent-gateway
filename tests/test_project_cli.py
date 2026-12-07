@@ -14,6 +14,8 @@ import yaml
 
 from agent_gateway import cli as agent_cli
 from agent_gateway import project
+from agent_gateway.admission import AgentTypeRequired, ToolAnswererRequired, ToolQuestion
+from agent_gateway.tool_availability import ToolAnswer
 from hank_model_transport.providers import anthropic_quota, xai_oauth
 from hank_model_transport.providers.anthropic_oauth import (
   AnthropicOAuthRecord,
@@ -30,18 +32,16 @@ def test_agent_init_writes_working_project(tmp_path: Path) -> None:
   root = tmp_path / "demo"
   payload = yaml.safe_load((root / "agent.yaml").read_text(encoding="utf-8"))
   assert payload["name"] == "demo-agent"
+  assert payload["agent_type"] == "example"
   assert "provider" not in payload
   assert "model" not in payload
-  assert payload["skills_dir"] == "skills"
-  assert payload["skill_state_file"] == "skill_state.json"
+  assert "skills_dir" not in payload
+  assert "skill_state_file" not in payload
   assert (root / "agent.py").read_text(encoding="utf-8") == (
     "from agent_gateway.project import create_agent_from_yaml\n\n"
     "app = create_agent_from_yaml(\"agent.yaml\")\n"
   )
-  skill = (root / "skills" / "general.md").read_text(encoding="utf-8")
-  assert "agent_callable: true" in skill
-  assert "persist_state: true" in skill
-  assert (root / "skills" / "general.md").exists()
+  assert not (root / "skills").exists()
   assert "Created agent project" in stdout.getvalue()
 
 
@@ -64,6 +64,7 @@ def test_create_agent_from_yaml_forwards_resolved_config(
     yaml.safe_dump(
       {
         "name": "demo",
+        "agent_type": "example",
         "system_prompt": "Use tools carefully.",
         "model_key": "openai.gpt-5-6",
         "effort": "high",
@@ -83,13 +84,16 @@ def test_create_agent_from_yaml_forwards_resolved_config(
   calls: list[dict[str, Any]] = []
   sentinel = object()
 
+  def tool_answerer(question: ToolQuestion) -> ToolAnswer:
+    raise AssertionError("Construction must forward, not call, the answerer")
+
   def fake_create_agent(system_prompt: str, **kwargs: Any) -> object:
     calls.append({"system_prompt": system_prompt, **kwargs})
     return sentinel
 
   monkeypatch.setattr(project, "create_agent", fake_create_agent)
 
-  app = project.create_agent_from_yaml(config_path)
+  app = project.create_agent_from_yaml(config_path, tool_answerer=tool_answerer)
 
   assert app is sentinel
   assert calls == [
@@ -99,12 +103,113 @@ def test_create_agent_from_yaml_forwards_resolved_config(
       "effort": "high",
       "mcp_servers": {"fs": {"command": "npx", "args": ["-y", "server", "."]}},
       "skills_dir": tmp_path / "skills",
+      "tool_answerer": tool_answerer,
+      "agent_type": "example",
       "skill_state_file": tmp_path / "skill_state.json",
       "outputs_dir": tmp_path / "artifacts",
       "code_execution": True,
       "prefix": "/v2",
     }
   ]
+
+
+def test_create_agent_from_yaml_skills_require_tool_answerer(tmp_path: Path) -> None:
+  config_path = tmp_path / "agent.yaml"
+  project.save_agent_project_payload({"name": "demo", "skills_dir": "skills"}, config_path)
+
+  with pytest.raises(ToolAnswererRequired):
+    project.create_agent_from_yaml(config_path)
+
+
+def test_create_agent_from_yaml_skills_require_explicit_agent_type(tmp_path: Path) -> None:
+  config_path = tmp_path / "agent.yaml"
+  project.save_agent_project_payload({"name": "demo", "skills_dir": "skills"}, config_path)
+
+  def tool_answerer(question: ToolQuestion) -> ToolAnswer:
+    raise AssertionError("Missing agent_type must refuse before calling the answerer")
+
+  with pytest.raises(AgentTypeRequired):
+    project.create_agent_from_yaml(config_path, tool_answerer=tool_answerer)
+
+
+def test_create_app_from_env_forwards_tool_answerer(
+  monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+  config_path = tmp_path / "agent.yaml"
+  monkeypatch.setenv(project.PROJECT_CONFIG_ENV, str(config_path))
+  sentinel = object()
+  calls: list[tuple[Any, Any]] = []
+
+  def tool_answerer(question: ToolQuestion) -> ToolAnswer:
+    raise AssertionError("Construction must forward, not call, the answerer")
+
+  def fake_create_agent_from_yaml(path: Any, *, tool_answerer: Any = None) -> Any:
+    calls.append((path, tool_answerer))
+    return sentinel
+
+  monkeypatch.setattr(project, "create_agent_from_yaml", fake_create_agent_from_yaml)
+  assert project.create_app_from_env(tool_answerer=tool_answerer) is sentinel
+  assert calls == [(str(config_path), tool_answerer)]
+
+
+def test_configured_tool_answerer_factory_and_injection(
+  monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+  (tmp_path / "project_tools.py").write_text(
+    "def answer(question):\n  return question\n\n"
+    "def create_answerer():\n  return answer\n",
+    encoding="utf-8",
+  )
+  config_path = tmp_path / "agent.yaml"
+  project.save_agent_project_payload({
+    "name": "demo", "agent_type": "example", "skills_dir": "skills",
+    "tool_answerer": "project_tools:create_answerer",
+  }, config_path)
+  monkeypatch.setenv(project.PROJECT_CONFIG_ENV, str(config_path))
+  captured: list[Any] = []
+  monkeypatch.setattr(project, "create_agent", lambda *args, **kwargs: captured.append(kwargs["tool_answerer"]))
+  project.create_app_from_env()
+  assert captured[0]("question") == "question"
+  injected = lambda question: question
+  project.create_agent_from_yaml(config_path, tool_answerer=injected)
+  assert captured[1] is injected
+
+
+@pytest.mark.parametrize("example_name", ["10-daily-briefing", "11-research-report"])
+def test_example_agent_run_loads_configured_factory(
+  monkeypatch: pytest.MonkeyPatch, example_name: str
+) -> None:
+  root = Path(__file__).resolve().parents[1] / "examples" / example_name
+  captured: list[Any] = []
+  monkeypatch.setattr(project, "create_agent", lambda *args, **kwargs: captured.append(kwargs))
+
+  def run(app: str, **kwargs: Any) -> None:
+    assert app == "agent_gateway.project:create_app_from_env"
+    assert kwargs["factory"]
+    project.create_app_from_env()
+
+  assert agent_cli.main(
+    ["run", "--config", str(root / "agent.yaml")],
+    stdout=io.StringIO(), uvicorn_run=run,
+  ) == 0
+  assert len(captured) == 1
+  assert callable(captured[0]["tool_answerer"])
+  assert captured[0]["skills_dir"] == root / "skills"
+
+
+def test_agent_run_skills_without_factory_refuses(tmp_path: Path) -> None:
+  config_path = tmp_path / "agent.yaml"
+  project.save_agent_project_payload({
+    "name": "demo", "agent_type": "example", "skills_dir": "skills",
+  }, config_path)
+
+  def run(app: str, **kwargs: Any) -> None:
+    project.create_app_from_env()
+
+  with pytest.raises(ToolAnswererRequired):
+    agent_cli.main(
+      ["run", "--config", str(config_path)], stdout=io.StringIO(), uvicorn_run=run,
+    )
 
 
 def test_agent_add_mcp_and_stable_model_update_config(tmp_path: Path) -> None:
@@ -380,7 +485,9 @@ def test_project_config_scaffold_round_trips_through_loader(tmp_path: Path) -> N
 
   config = project.load_agent_project_config(config_path)
 
-  path_keys = {"skills_dir", "skill_state_file", "outputs_dir"}
+  assert config.skills_dir is None
+  assert config.skill_state_file is None
+  path_keys = {"outputs_dir"}
   for key in path_keys:
     assert getattr(config, key) == tmp_path / payload[key], key
   for key in set(payload) - path_keys:
@@ -646,3 +753,30 @@ def test_anthropic_auth_list_usage_is_rejected_for_other_providers(tmp_path: Pat
 
   assert code != 0
   assert "--usage" in err
+
+
+@pytest.mark.parametrize(
+  ("spec", "module_source", "cause"),
+  [
+    ("no_separator", None, "module:callable"),
+    ("missing_mod_xyz:make", None, "cannot be imported"),
+    ("answerer_mod_a:absent", "x = 1\n", "cannot be imported"),
+    ("answerer_mod_b:make", "make = 3\n", "not callable"),
+    ("answerer_mod_c:make", "def make():\n  raise RuntimeError('boom')\n", "boom"),
+  ],
+)
+def test_tool_answerer_loader_errors_are_typed_and_name_the_key(
+  tmp_path: Path, spec: str, module_source: str | None, cause: str,
+) -> None:
+  config_path = tmp_path / "agent.yaml"
+  config_path.write_text(
+    yaml.safe_dump({"name": "demo", "tool_answerer": spec}), encoding="utf-8",
+  )
+  if module_source is not None:
+    (tmp_path / f"{spec.split(':')[0]}.py").write_text(module_source, encoding="utf-8")
+
+  with pytest.raises(project.ToolAnswererConfigError) as raised:
+    project.create_agent_from_yaml(config_path)
+
+  assert "tool_answerer" in str(raised.value)
+  assert cause in str(raised.value)

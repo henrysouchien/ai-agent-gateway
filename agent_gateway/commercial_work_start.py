@@ -33,11 +33,43 @@ from .commercial_work_authorization import (
 )
 from .work_authorization_consumption import (
   WorkAuthorizationAlreadyAttached,
+  WorkAuthorizationConsumedNotRunnable,
   WorkAuthorizationConsumptionConflict,
   WorkAuthorizationConsumptionError,
   WorkAuthorizationConsumptionRecord,
   WorkAuthorizationConsumptionStore,
 )
+
+
+@dataclass(frozen=True)
+class NotConsumed:
+  """The paid authorization was refused before any consumption row committed."""
+
+  code: str
+  message: str
+  status_code: int
+  reason: str = "not_consumed"
+
+
+@dataclass(frozen=True)
+class ConsumedNotRunnable:
+  """The consumption row committed, then proved unrunnable; never retry as unpaid."""
+
+  code: str
+  message: str
+  status_code: int
+  record: WorkAuthorizationConsumptionRecord | None = None
+  reason: str = "consumed_not_runnable"
+
+
+@dataclass(frozen=True)
+class Consumed:
+  """The paid authorization was durably consumed and is runnable."""
+
+  context: CommercialWorkStartContext | None
+
+
+ConsumeOutcome = NotConsumed | ConsumedNotRunnable | Consumed
 
 
 def require_commercial_child_account(
@@ -377,58 +409,83 @@ class CommercialWorkStartGate:
       _gate_binding=verified_claim._gate_binding,
     )
 
-  def consume(
+  def consume_outcome(
     self,
     pending: PendingCommercialWorkStart | None,
-  ) -> CommercialWorkStartContext | None:
+  ) -> ConsumeOutcome:
     if pending is None:
-      return None
+      return Consumed(None)
     if not self.enabled or pending._gate_binding is not self._binding:
-      raise CommercialWorkStartError(
-        "commercial_work_authority_invalid",
-        "Commercial work-start authority is not bound to this request gate.",
+      return NotConsumed(
+        code="commercial_work_authority_invalid",
+        message="Commercial work-start authority is not bound to this request gate.",
         status_code=403,
       )
     store = self._consumption_store
     if store is None:
-      raise CommercialWorkStartError(
-        "commercial_work_start_unavailable",
-        "Commercial work-start consumption is unavailable.",
+      return NotConsumed(
+        code="commercial_work_start_unavailable",
+        message="Commercial work-start consumption is unavailable.",
         status_code=503,
       )
     if self._pre_consume is not None:
       try:
         self._pre_consume(pending)
-      except Exception as exc:
-        raise CommercialWorkStartError(
-          "commercial_work_start_unavailable",
-          "Commercial work-start durability preflight failed.",
+      except Exception:
+        return NotConsumed(
+          code="commercial_work_start_unavailable",
+          message="Commercial work-start durability preflight failed.",
           status_code=503,
-        ) from exc
+        )
     try:
       record = store.attach_once(pending.authorization)
-    except WorkAuthorizationAlreadyAttached as exc:
-      raise CommercialWorkStartError(
-        "commercial_work_authority_already_consumed",
-        "Commercial work-start authority has already been consumed.",
+    except WorkAuthorizationAlreadyAttached:
+      return NotConsumed(
+        code="commercial_work_authority_already_consumed",
+        message="Commercial work-start authority has already been consumed.",
         status_code=409,
-      ) from exc
-    except WorkAuthorizationConsumptionConflict as exc:
-      raise CommercialWorkStartError(
-        "commercial_work_authority_conflict",
-        "Commercial work-start authority conflicts with durable evidence.",
+      )
+    except WorkAuthorizationConsumptionConflict:
+      return NotConsumed(
+        code="commercial_work_authority_conflict",
+        message="Commercial work-start authority conflicts with durable evidence.",
         status_code=409,
-      ) from exc
-    except WorkAuthorizationConsumptionError as exc:
-      raise CommercialWorkStartError(
-        "commercial_work_start_unavailable",
-        "Commercial work-start authority could not be durably consumed.",
+      )
+    except WorkAuthorizationConsumedNotRunnable as exc:
+      return ConsumedNotRunnable(
+        code="commercial_work_authority_consumed_not_runnable",
+        message=(
+          str(exc)
+          or "Commercial work-start authority was consumed and cannot be retried as unpaid."
+        ),
+        status_code=409,
+        record=exc.record,
+      )
+    except WorkAuthorizationConsumptionError:
+      return NotConsumed(
+        code="commercial_work_start_unavailable",
+        message="Commercial work-start authority could not be durably consumed.",
         status_code=503,
-      ) from exc
-    return CommercialWorkStartContext(
-      claim=pending.claim,
-      authorization=pending.authorization,
-      consumption=record,
+      )
+    return Consumed(
+      CommercialWorkStartContext(
+        claim=pending.claim,
+        authorization=pending.authorization,
+        consumption=record,
+      )
+    )
+
+  def consume(
+    self,
+    pending: PendingCommercialWorkStart | None,
+  ) -> CommercialWorkStartContext | None:
+    outcome = self.consume_outcome(pending)
+    if isinstance(outcome, Consumed):
+      return outcome.context
+    raise CommercialWorkStartError(
+      outcome.code,
+      outcome.message,
+      status_code=outcome.status_code,
     )
 
   def recheck_irreversible(self, context: CommercialWorkStartContext) -> None:
@@ -457,8 +514,12 @@ class CommercialWorkStartGate:
 
 __all__ = [
   "CommercialWorkStartGate",
+  "ConsumeOutcome",
+  "Consumed",
+  "ConsumedNotRunnable",
   "MeteredSeat",
   "MeteredSeatMinter",
+  "NotConsumed",
   "require_commercial_child_account",
   "commercial_budget_stop_fields",
 ]

@@ -12,6 +12,7 @@ from typing import Any, Literal, Mapping, overload
 
 from agent_workflow_contracts.research_file_contract import is_research_file_id
 from agent_workflow_contracts import ResolvedAuthority
+from agent_workflow_contracts.ids import JobId, parse_job_id
 from agent_workflow_contracts.models import AdmittedContextWire, SelectionProvenance
 
 from model_authority.bind import CapabilityBind
@@ -23,8 +24,15 @@ from .agent_session_log_layout import (
   SESSION_LOG_LAYOUT_V2,
   derive_v2_agent_session_log_paths,
 )
+from .autonomous_credential_handoff import ApprovalLaunchClaim
 from .role_validation import require_exact_role
-from .session import AUTONOMOUS_RUNTIME_SESSION_PURPOSE, GatewaySession
+from .mcp_activation import LoadRecord, require_load_party
+from .session_capabilities import normalize_session_capabilities
+from .session import (
+  AUTONOMOUS_RUNTIME_SESSION_PURPOSE,
+  GatewaySession,
+  normalize_run_attribution,
+)
 from .skill_limits import (
   SkillExecutionLimits,
   skill_execution_limits_from_mapping,
@@ -65,8 +73,17 @@ _ENVELOPE_FIELDS = frozenset({
   "control_authority",
   "session_authority",
   "signature",
+  "run_attribution",
+  "job_id",
+  "activation_load_records",
+  "activation_run_chain",
 })
-_OPTIONAL_ENVELOPE_FIELDS = frozenset({"selection_provenance"})
+# ``job_id`` is written only for a run admitted for a job: every other launch's
+# signed bytes are exactly what they were before the field existed.
+_OPTIONAL_ENVELOPE_FIELDS = frozenset({
+  "selection_provenance", "run_attribution", "job_id", "activation_load_records",
+  "activation_run_chain",
+})
 _WORKLOAD_FIELDS = frozenset({
   "profile",
   "mode",
@@ -78,10 +95,23 @@ _WORKLOAD_FIELDS = frozenset({
   "research_file_id",
   "dev_mode",
   "deliver",
+  "objective",
   "admitted_skill_execution_limits",
   "session_log_authority",
   "approval_continuation",
+  "input_continuation",
   "approval_settings",
+  "tool_answer",
+})
+# ``objective`` and ``tool_answer`` are written only when present: every other
+# workload's signed bytes are exactly what they were before the field.
+_OPTIONAL_WORKLOAD_FIELDS = frozenset({
+  "objective",
+  "admitted_skill_execution_limits",
+  "approval_continuation",
+  "input_continuation",
+  "approval_settings",
+  "tool_answer",
 })
 _CONTROL_AUTHORITY_FIELDS = frozenset({
   "control_mode",
@@ -91,6 +121,7 @@ _CONTROL_AUTHORITY_FIELDS = frozenset({
   "operator_inbox_path",
   "operator_inbox_device",
   "operator_inbox_inode",
+  "parent_only_store_paths",
 })
 _SESSION_AUTHORITY_FIELDS = frozenset({
   "ordinary_authority",
@@ -106,6 +137,7 @@ _ORDINARY_AUTHORITY_FIELDS = frozenset({
   "user_email",
   "risk_user_id",
   "role",
+  "capabilities",
   "kind",
   "channel",
   "purpose",
@@ -405,6 +437,9 @@ class AutonomousLaunchWorkload:
   research_file_id: int | None
   dev_mode: bool
   deliver: bool
+  # The launcher's instruction for a skill run, rendered in its first message.
+  # An executable CLI argument, so workload comparison includes it.
+  objective: str | None = None
   # Host-only launch bindings are not executable CLI arguments, so workload
   # comparison ignores them. The envelope signature authenticates them.
   admitted_skill_execution_limits: SkillExecutionLimits | None = field(
@@ -419,8 +454,21 @@ class AutonomousLaunchWorkload:
     default=None,
     compare=False,
   )
+  input_continuation: dict[str, Any] | None = field(default=None, compare=False)
   approval_settings: dict[str, Any] | None = field(
     default=None,
+    compare=False,
+  )
+  # An unadmitted root's tool-availability answer (``tool_answer_record``),
+  # asked at the run owner's start. Not a CLI argument, so not compared.
+  tool_answer: dict[str, Any] | None = field(
+    default=None,
+    compare=False,
+  )
+  # The claim ``approval_continuation`` names, parsed once from it.
+  approval_claim: ApprovalLaunchClaim | None = field(
+    default=None,
+    init=False,
     compare=False,
   )
 
@@ -479,6 +527,12 @@ class AutonomousLaunchWorkload:
       optional=True,
       free_text=True,
     )
+    objective = _canonical_workload_text(
+      self.objective,
+      field_name="objective",
+      optional=True,
+      free_text=True,
+    )
     ticker = _canonical_workload_text(
       self.ticker,
       field_name="ticker",
@@ -486,44 +540,60 @@ class AutonomousLaunchWorkload:
     )
     research_file_id = _workload_research_file_id(self.research_file_id)
 
+    offending: list[str] = []
     if self.mode == "run_once":
-      invalid = (
-        task is not None
-        or skill is not None
-        or pack is not None
-        or context is not None
-        or ticker is not None
-        or research_file_id is not None
-        or self.dev_mode
-      )
+      for name, present in (
+        ("task", task is not None),
+        ("skill", skill is not None),
+        ("pack", pack is not None),
+        ("context", context is not None),
+        ("objective", objective is not None),
+        ("ticker", ticker is not None),
+        ("research_file_id", research_file_id is not None),
+        ("dev_mode", bool(self.dev_mode)),
+      ):
+        if present:
+          offending.append(name)
     elif self.mode == "task":
-      invalid = (
-        task is None
-        or skill is not None
-        or pack is not None
-        or context is not None
-        or ticker is not None
-        or self.dev_mode
-      )
+      if task is None:
+        offending.append("task (required)")
+      for name, present in (
+        ("skill", skill is not None),
+        ("pack", pack is not None),
+        ("context", context is not None),
+        ("objective", objective is not None),
+        ("ticker", ticker is not None),
+        ("dev_mode", bool(self.dev_mode)),
+      ):
+        if present:
+          offending.append(name)
     elif self.mode == "pack":
-      invalid = (
-        task is not None
-        or skill is not None
-        or pack is None
-        or context is not None
-        or ticker is not None
-        or research_file_id is not None
-        or self.dev_mode
-      )
+      if pack is None:
+        offending.append("pack (required)")
+      for name, present in (
+        ("task", task is not None),
+        ("skill", skill is not None),
+        ("context", context is not None),
+        ("objective", objective is not None),
+        ("ticker", ticker is not None),
+        ("research_file_id", research_file_id is not None),
+        ("dev_mode", bool(self.dev_mode)),
+      ):
+        if present:
+          offending.append(name)
     else:
-      invalid = (
-        task is not None
-        or skill is None
-        or pack is not None
-      )
-    if invalid:
+      if skill is None:
+        offending.append("skill (required)")
+      for name, present in (
+        ("task", task is not None),
+        ("pack", pack is not None),
+      ):
+        if present:
+          offending.append(name)
+    if offending:
       raise ValueError(
-        "autonomous launch workload fields are incompatible with its mode"
+        "autonomous launch workload fields are incompatible with its mode "
+        f"(mode={self.mode!r}; offending fields: {', '.join(offending)})"
       )
 
     object.__setattr__(self, "profile", profile)
@@ -531,8 +601,27 @@ class AutonomousLaunchWorkload:
     object.__setattr__(self, "skill", skill)
     object.__setattr__(self, "pack", pack)
     object.__setattr__(self, "context", context)
+    object.__setattr__(self, "objective", objective)
     object.__setattr__(self, "ticker", ticker)
     object.__setattr__(self, "research_file_id", research_file_id)
+    if self.input_continuation is not None:
+      from .control_plane.runs_models import AutonomousInputAnswer
+      if self.approval_continuation is not None:
+        raise ValueError("one continuation kind per successor")
+      continuation = self.input_continuation
+      if set(continuation) != {"decision_id", "tool_call_id", "answer", "session_log_path"}:
+        raise ValueError("invalid input continuation fields")
+      AutonomousInputAnswer.model_validate({
+        key: continuation[key] for key in ("decision_id", "tool_call_id", "answer")
+      })
+      if type(continuation["session_log_path"]) is not str:
+        raise ValueError("invalid input continuation session log")
+    if self.approval_continuation is not None:
+      object.__setattr__(
+        self,
+        "approval_claim",
+        ApprovalLaunchClaim.parse(self.approval_continuation),
+      )
 
   @classmethod
   def from_receipt(
@@ -543,12 +632,12 @@ class AutonomousLaunchWorkload:
       value,
       field_name="workload",
       fields=_WORKLOAD_FIELDS,
-      optional_fields=frozenset({
-        "admitted_skill_execution_limits",
-        "approval_continuation",
-        "approval_settings",
-      }),
+      optional_fields=_OPTIONAL_WORKLOAD_FIELDS,
     )
+    if "objective" in payload and payload["objective"] is None:
+      raise ValueError(
+        "autonomous launch workload objective is written only when present"
+      )
     try:
       session_log_authority = AutonomousSessionLogAuthority.from_receipt(
         payload["session_log_authority"]
@@ -590,6 +679,7 @@ class AutonomousLaunchWorkload:
       "research_file_id": self.research_file_id,
       "dev_mode": self.dev_mode,
       "deliver": self.deliver,
+      **({"objective": self.objective} if self.objective is not None else {}),
       "admitted_skill_execution_limits": (
         skill_execution_limits_to_mapping(
           self.admitted_skill_execution_limits
@@ -604,7 +694,9 @@ class AutonomousLaunchWorkload:
         else None
       ),
       "approval_continuation": self.approval_continuation,
+      "input_continuation": self.input_continuation,
       "approval_settings": self.approval_settings,
+      **({"tool_answer": self.tool_answer} if self.tool_answer is not None else {}),
     }
 
 
@@ -694,8 +786,28 @@ class AutonomousControlAuthority:
   operator_inbox_path: str | None
   operator_inbox_device: int | None
   operator_inbox_inode: int | None
+  # The run owner's databases (jobs store, run store) the parent opened, resolved once from its
+  # own configuration. The child's containment holds them as parent-only authority and reads
+  # no environment for them; empty where the run has no such stores (in-process control).
+  parent_only_store_paths: tuple[str, ...] = ()
 
   def __post_init__(self) -> None:
+    if type(self.parent_only_store_paths) is list:
+      object.__setattr__(
+        self, "parent_only_store_paths", tuple(self.parent_only_store_paths)
+      )
+    if type(self.parent_only_store_paths) is not tuple:
+      raise ValueError(
+        "autonomous control authority parent_only_store_paths must be a list of paths"
+      )
+    for store_path in self.parent_only_store_paths:
+      _canonical_control_path(
+        store_path, field_name="parent_only_store_paths",
+      )
+    if len(self.parent_only_store_paths) != len(set(self.parent_only_store_paths)):
+      raise ValueError(
+        "autonomous control authority parent_only_store_paths must be distinct"
+      )
     if (
       type(self.control_mode) is not str
       or self.control_mode not in {"file", "projected", "memory"}
@@ -848,10 +960,17 @@ class AutonomousControlAuthority:
       value,
       field_name="control_authority",
       fields=_CONTROL_AUTHORITY_FIELDS,
+      # A manifest written before the stores were handed carries none: it launches no child.
+      optional_fields=frozenset({"parent_only_store_paths"}),
     )
     return cls(**payload)
 
-  def receipt(self) -> dict[str, str | int | None]:
+  def receipt(self) -> dict[str, str | int | list[str] | None]:
+    stores = (
+      {"parent_only_store_paths": list(self.parent_only_store_paths)}
+      if self.parent_only_store_paths
+      else {}
+    )
     return {
       "control_mode": self.control_mode,
       "admission_ledger_path": self.admission_ledger_path,
@@ -860,6 +979,7 @@ class AutonomousControlAuthority:
       "operator_inbox_path": self.operator_inbox_path,
       "operator_inbox_device": self.operator_inbox_device,
       "operator_inbox_inode": self.operator_inbox_inode,
+      **stores,
     }
 
 
@@ -876,6 +996,9 @@ class OrdinaryAutonomousSessionAuthority:
   user_email: str | None
   risk_user_id: int
   role: str
+  #: The enrolled capabilities the launching session held, sorted: the facts parent
+  #: admission decided from, sealed so the child's own dispatch decides from the same ones.
+  capabilities: tuple[str, ...]
   kind: Literal["chat"]
   channel: str
   purpose: str
@@ -911,6 +1034,15 @@ class OrdinaryAutonomousSessionAuthority:
         "ordinary autonomous session authority requires its owner actor"
       )
     require_exact_role(self.role)
+    if (
+      type(self.capabilities) is not tuple
+      or self.capabilities
+      != tuple(sorted(normalize_session_capabilities(self.capabilities)))
+    ):
+      raise ValueError(
+        "ordinary autonomous session authority capabilities must be "
+        "sorted unique supported names"
+      )
     if self.kind != "chat":
       raise ValueError(
         "ordinary autonomous session authority requires chat identity"
@@ -1018,10 +1150,16 @@ class OrdinaryAutonomousSessionAuthority:
       raise ValueError(
         "ordinary autonomous session authority aliases must be a JSON array"
       )
+    capabilities = payload["capabilities"]
+    if not isinstance(capabilities, list):
+      raise ValueError(
+        "ordinary autonomous session authority capabilities must be a JSON array"
+      )
     return cls(
       **{
         **payload,
         "user_aliases": tuple(aliases),
+        "capabilities": tuple(capabilities),
         "credential_handle": _credential_handle_from_receipt(
           payload["credential_handle"]
         ),
@@ -1039,6 +1177,7 @@ class OrdinaryAutonomousSessionAuthority:
       "user_email": self.user_email,
       "risk_user_id": self.risk_user_id,
       "role": self.role,
+      "capabilities": list(self.capabilities),
       "kind": self.kind,
       "channel": self.channel,
       "purpose": self.purpose,
@@ -1119,7 +1258,11 @@ class AutonomousSessionAuthority:
       ),
     }
 
-  def to_gateway_session(self) -> GatewaySession:
+  def to_gateway_session(
+    self,
+    *,
+    run_attribution: Mapping[str, Any] | None = None,
+  ) -> GatewaySession:
     authority = self.ordinary_authority
     if type(authority) is not OrdinaryAutonomousSessionAuthority:
       raise RuntimeError(
@@ -1134,6 +1277,7 @@ class AutonomousSessionAuthority:
       user_email=authority.user_email,
       risk_user_id=authority.risk_user_id,
       role=require_exact_role(authority.role),
+      capabilities=frozenset(authority.capabilities),
       kind=authority.kind,
       auth_config={"provider": authority.auth_provider},
       tenant_id=authority.tenant_id,
@@ -1159,12 +1303,18 @@ class AutonomousSessionAuthority:
       if self.dispatch_scope is not None
       else None
     )
+    if run_attribution is not None:
+      session.run_attribution = normalize_run_attribution(run_attribution)
     return session
 
 
 @dataclass(frozen=True, slots=True)
 class AutonomousLaunchEnvelope:
-  """Verified, secret-free autonomous launch authorization."""
+  """Verified launch authority, including ordered predecessor loads for replay.
+
+  New runs carry no loads. The child restores these signed records before
+  binding its reporter, so replay never writes the predecessor's loads again.
+  """
 
   audience: str
   version: int
@@ -1182,6 +1332,34 @@ class AutonomousLaunchEnvelope:
   signature: str
   admitted: tuple[AdmittedContextWire, ResolvedAuthority] | None = None
   selection_provenance: SelectionProvenance | None = None
+  run_attribution: dict[str, str] | None = None
+  # The job this run was admitted for; None for a run no job launched.
+  job_id: JobId | None = None
+  activation_load_records: tuple[dict[str, Any], ...] = ()
+  # The predecessor runs the load rows come from, oldest first; empty for a first run.
+  activation_run_chain: tuple[str, ...] = ()
+
+  def __post_init__(self) -> None:
+    if self.run_attribution is not None:
+      object.__setattr__(
+        self,
+        "run_attribution",
+        normalize_run_attribution(self.run_attribution),
+      )
+
+  @property
+  def run_job_id(self) -> str:
+    """The job identity this run executes as, on both sides of the launch.
+
+    An approval continuation executes as the job that parked the call; a run
+    admitted for a job executes as that job; any other run is its own task.
+    The child's job context and the parent's approval bindings read this.
+    """
+    continuation = self.workload.approval_continuation
+    if continuation is not None:
+      from .autonomous_credential_handoff import continuation_owner_job_id
+      return continuation_owner_job_id(continuation)
+    return self.task_id if self.job_id is None else self.job_id
 
   def payload(self) -> dict[str, Any]:
     return {
@@ -1208,8 +1386,69 @@ class AutonomousLaunchEnvelope:
       "workload": self.workload.receipt(),
       "control_authority": self.control_authority.receipt(),
       "session_authority": self.session_authority.receipt(),
+      "run_attribution": self.run_attribution,
+      **({"job_id": self.job_id} if self.job_id is not None else {}),
+      **({"activation_load_records": list(self.activation_load_records)} if self.activation_load_records else {}),
+      **({"activation_run_chain": list(self.activation_run_chain)} if self.activation_run_chain else {}),
       "signature": self.signature,
     }
+
+
+def _activation_run_chain(value: object) -> tuple[str, ...]:
+  """The resumed run's predecessor runs, oldest first: the chain its load rows come from.
+
+  A learning fork's cut names a run, and only this chain places that run among
+  the others (A38 D7), including a run that loaded nothing. Each id is canonical
+  text and none repeats; anything else refuses the envelope.
+  """
+
+  if type(value) is not list and type(value) is not tuple:
+    raise ValueError("activation_run_chain must be a JSON array")
+  chain = tuple(
+    _required_text(run_id, field_name="activation run chain control_run_id")
+    for run_id in value
+  )
+  if len(set(chain)) != len(chain):
+    raise ValueError("activation_run_chain must not repeat a run")
+  return chain
+
+
+_ACTIVATION_LOAD_ELEMENT_KEYS = frozenset({"party", "control_run_id", "load_seq", "record"})
+
+
+def _activation_load_records(value: object) -> tuple[dict[str, Any], ...]:
+  """The run's load rows, each ``{"party", "control_run_id", "load_seq", "record"}``.
+
+  A resumed child's folds split these by party, and a learning fork rebuilt cold
+  applies its launch cut point (a run and a ``load_seq``) to them (A38 D7); an
+  element that is not exactly those four keys, whose party is not a string of 1
+  to 256 characters, whose run id is not canonical text, whose ``load_seq`` is
+  not a positive integer or whose record does not parse as a ``LoadRecord``
+  refuses the envelope.
+  """
+
+  if type(value) is not list and type(value) is not tuple:
+    raise ValueError("activation_load_records must be a JSON array")
+  normalized: list[dict[str, Any]] = []
+  for element in value:
+    if type(element) is not dict or set(element) != _ACTIVATION_LOAD_ELEMENT_KEYS:
+      raise ValueError(
+        "an activation load record must be exactly {party, control_run_id, load_seq, record}"
+      )
+    party = element["party"]
+    require_load_party(party)
+    load_seq = element["load_seq"]
+    if type(load_seq) is not int or load_seq < 1:
+      raise ValueError("an activation load record's load_seq must be a positive integer")
+    normalized.append({
+      "party": party,
+      "control_run_id": _required_text(
+        element["control_run_id"], field_name="activation load record control_run_id",
+      ),
+      "load_seq": load_seq,
+      "record": LoadRecord.from_json(element["record"]).to_json(),
+    })
+  return tuple(normalized)
 
 
 def _canonical_json(value: Any) -> str:
@@ -1435,6 +1674,8 @@ def _validate_session_log_authority_bindings(
       "session-log authority identity is invalid"
     ) from exc
   if authority.layout != SESSION_LOG_LAYOUT_V2:
+    if workload.input_continuation is not None:
+      raise ValueError("input continuation requires v2 session-log authority")
     return
   if (
     authority.root_path != str(root)
@@ -1445,6 +1686,11 @@ def _validate_session_log_authority_bindings(
     raise ValueError(
       "session-log authority does not match authenticated workload identity"
     )
+  continuation = workload.input_continuation
+  if continuation is not None:
+    source_path = Path(continuation["session_log_path"])
+    if authority.layout != SESSION_LOG_LAYOUT_V2 or source_path.parent != root:
+      raise ValueError("input continuation outside admitted session-log root")
 
 
 def sign_autonomous_launch_envelope(
@@ -1461,6 +1707,10 @@ def sign_autonomous_launch_envelope(
   admitted_context: AdmittedContextWire | None = None,
   tool_authority: ResolvedAuthority | None = None,
   selection_provenance: SelectionProvenance | None = None,
+  run_attribution: Mapping[str, Any] | None = None,
+  job_id: JobId | None = None,
+  activation_load_records: tuple[dict[str, Any], ...] = (),
+  activation_run_chain: tuple[str, ...] = (),
   ttl_seconds: int = AUTONOMOUS_CAPABILITY_ENVELOPE_TTL_SECONDS,
   now_ns: int | None = None,
   nonce: str | None = None,
@@ -1576,6 +1826,15 @@ def sign_autonomous_launch_envelope(
     "workload": workload.receipt(),
     "control_authority": control_authority.receipt(),
     "session_authority": session_authority.receipt(),
+    "run_attribution": (
+      normalize_run_attribution(run_attribution)
+      if run_attribution is not None else None
+    ),
+    **({"job_id": job_id} if job_id is not None else {}),
+    **({"activation_load_records": list(_activation_load_records(activation_load_records))}
+       if activation_load_records else {}),
+    **({"activation_run_chain": list(_activation_run_chain(activation_run_chain))}
+       if activation_run_chain else {}),
   }
   envelope_json = _canonical_json({
     **unsigned_payload,
@@ -1806,6 +2065,10 @@ def _decode_autonomous_launch_envelope(
     signature=signature,
     admitted=admitted,
     selection_provenance=selection_provenance,
+    run_attribution=raw.get("run_attribution"),
+    job_id=parse_job_id(raw["job_id"]) if "job_id" in raw else None,
+    activation_load_records=_activation_load_records(raw.get("activation_load_records", [])),
+    activation_run_chain=_activation_run_chain(raw.get("activation_run_chain", [])),
   )
 
 

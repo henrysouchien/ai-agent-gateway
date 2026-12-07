@@ -38,6 +38,20 @@ def test_production_target_does_not_expose_product_catalog_as_generic_directory(
   assert "AGENT_GATEWAY_SKILLS_DIR" not in _TARGET_ENV
 
 
+def test_target_environment_pins_the_unit_environment_and_drops_what_the_process_must_not_inherit() -> None:
+  unit = {
+    "GATEWAY_APPROVAL_DB_PATH": "/decoy/approvals.sqlite3",
+    "HANK_JOBS_DB_PATH": "/from/the/unit/jobs.sqlite3",
+    "AGENT_API_USER_CLAIM_HMAC_KEY": "secret",
+    "CREDENTIALS_DIRECTORY": "/run/credentials/gateway.service",
+    "AGENT_SESSION_LOG_LAYOUT": "v1",
+    "AGENT_GATEWAY_SKILLS_DIR": "/ambient/skills",
+  }
+  composed = launcher_module.target_environment(unit)
+  assert composed == {"HANK_JOBS_DB_PATH": "/from/the/unit/jobs.sqlite3", **_TARGET_ENV}
+  assert unit["AGENT_API_USER_CLAIM_HMAC_KEY"] == "secret"
+
+
 
 
 def test_launcher_reads_only_canonical_private_source(

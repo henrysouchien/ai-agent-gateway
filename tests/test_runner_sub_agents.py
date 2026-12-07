@@ -15,6 +15,7 @@ from agent_gateway.approval_route import (
   route_session,
 )
 from agent_gateway.agent_session_log import AgentSessionLog
+from agent_gateway.call_row_lane import CallRowReporter
 from agent_gateway.agent_session_log_records import LogEntry as SessionLogEntry, QueryCursor
 from agent_gateway.mcp_activation import McpActivationFold
 from agent_gateway import AgentRunner, ToolDispatcher
@@ -318,12 +319,12 @@ class _ApprovalChildRunner(_ChildRunner):
     session = route_session(dispatcher._approval_route)
     assert dispatcher._session is not session
     for _ in range(100):
-      if "call-start-quant" in session.approval_queues:
+      if "approval-start-quant" in session.approval_queues:
         break
       await asyncio.sleep(0)
     else:
       raise AssertionError("child approval was not registered on parent session")
-    session.approval_queues["call-start-quant"].put_nowait({
+    session.approval_queues["approval-start-quant"].put_nowait({
       "approved": self.approved,
       "allow_tool_type": False,
       "approval_id": "approval-start-quant",
@@ -449,6 +450,52 @@ def _resume(parent: AgentRunner, **overrides: Any):
   ))
 
 
+@pytest.mark.parametrize("method", ["spawn", "resume"])
+def test_child_constructor_preserves_explicit_empty_activation_fold(
+  monkeypatch: pytest.MonkeyPatch,
+  tmp_path: Path,
+  method: str,
+) -> None:
+  _ChildRunner.instances.clear()
+  parent = _parent(tmp_path, session_log=_SessionLog("Done."))
+  parent_fold = parent._mcp_activation_fold
+  parent_fold.record("parent-before", source="load_tools", definitions=())
+  child_fold = parent_fold.for_party("child")
+  sibling_fold = parent_fold.for_party("sibling")
+  assert not child_fold
+  invoke = _spawn if method == "spawn" else _resume
+
+  # Capture the actual spawn/resume constructor arguments without running a
+  # model, then exercise the real constructor rather than the stub's storage.
+  with monkeypatch.context() as patch:
+    patch.setattr(gateway_runner, "AgentRunner", _ChildRunner)
+    patch.setattr(gateway_runner, "EventLog", _EventLog)
+    for fold in (child_fold, sibling_fold):
+      result, error = invoke(parent, mcp_activation_fold=fold)
+      assert error is None
+      assert isinstance(result, TaskResult)
+
+  child = AgentRunner(**_ChildRunner.instances[-2].kwargs)
+  sibling = AgentRunner(**_ChildRunner.instances[-1].kwargs)
+  assert child._mcp_activation_fold is child_fold
+  assert sibling._mcp_activation_fold is sibling_fold
+  assert child_fold.records == ()
+
+  parent_fold.record("parent-after", source="load_tools", definitions=())
+  sibling._mcp_activation_fold.record(
+    "sibling-only", source="load_tools", definitions=(),
+  )
+  assert child._mcp_activation_fold.records == ()
+  child_record = child._mcp_activation_fold.record(
+    "child-only", source="load_tools", definitions=(),
+  )
+  assert child_fold.records == (child_record,)
+  assert [record.group for record in parent_fold.records] == [
+    "parent-before", "parent-after",
+  ]
+  assert [record.group for record in sibling_fold.records] == ["sibling-only"]
+
+
 
 def test_spawn_sub_agent_materializes_exact_terminal_message(
   monkeypatch: pytest.MonkeyPatch,
@@ -475,7 +522,7 @@ def test_spawn_sub_agent_materializes_exact_terminal_message(
     "web_search"
   ]
   assert child.run_kwargs == {
-    "messages": [{"role": "user", "content": "research this"}],
+    "messages": [{"role": "user", "content": "research this", "origin": "client"}],
     "system_prompt": None,
   }
   assert child.closed is True
@@ -496,6 +543,40 @@ def test_spawn_sub_agent_never_injects_a_result_submission_tool(
     for tool in _ChildRunner.instances[-1].kwargs["get_tool_definitions"]()
   }
   assert "submit_report" not in names
+
+
+class _ReporterChildRunner(_ChildRunner):
+  _call_row_reporter: CallRowReporter | None = None
+
+  def bind_call_row_reporter(self, reporter: CallRowReporter) -> None:
+    self._call_row_reporter = reporter
+
+
+@pytest.mark.parametrize("method", ["spawn", "resume"])
+@pytest.mark.parametrize("parent_has_reporter", [True, False])
+def test_a_sub_agent_spawned_or_resumed_holds_its_parents_call_row_reporter_or_none(
+  monkeypatch: pytest.MonkeyPatch,
+  tmp_path: Path,
+  method: str,
+  parent_has_reporter: bool,
+) -> None:
+  # spawn covers the bind in `spawn_sub_agent`, resume the one in `resume_sub_agent`;
+  # a parent with no reporter (a runner outside a run owner's child) hands none.
+  _ReporterChildRunner.instances.clear()
+  reporter = CallRowReporter(has_approval_channel=False, send_frame=lambda _frame: None)
+  parent = _parent(tmp_path, session_log=_SessionLog("Done."))
+  if parent_has_reporter:
+    parent.bind_call_row_reporter(reporter)
+  monkeypatch.setattr(gateway_runner, "AgentRunner", _ReporterChildRunner)
+  monkeypatch.setattr(gateway_runner, "EventLog", _EventLog)
+
+  result, error = _spawn(parent) if method == "spawn" else _resume(parent)
+
+  assert error is None
+  assert result is not None
+  child = _ReporterChildRunner.instances[-1]
+  assert isinstance(child, _ReporterChildRunner)
+  assert child._call_row_reporter is (reporter if parent_has_reporter else None)
 
 
 def test_child_measurements_reach_the_parent_session_recap(

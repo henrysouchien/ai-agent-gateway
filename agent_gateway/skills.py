@@ -79,7 +79,7 @@ GENERIC_EXPLORE_CAPABILITIES: tuple[tuple[str, bool], ...] = (
   ("web.read/v1", False),
 )
 _GENERIC_EXPLORE_DESCRIPTION = (
-  "Investigate a focused question with the available read-only evidence routes."
+  "Investigate a focused question with the available evidence routes."
 )
 _GENERIC_EXPLORE_INSTRUCTIONS = (
   "You are a focused research sub-agent. Investigate the assigned objective "
@@ -236,6 +236,7 @@ def compile_agent_operation(
   profile: "SkillProfile",
   *,
   resolved_instructions: str | None = None,
+  essential_route_ids: Callable[[tuple[dict[str, Any], ...]], tuple[str, ...]] | None = None,
 ) -> AgentOperationSnapshot:
   """Compile one callable methodology into its canonical runnable snapshot."""
 
@@ -291,7 +292,10 @@ def compile_agent_operation(
     resumable=profile.resumable,
     terminal_on_persist=profile.terminal_on_persist,
     result_requires_persist=profile.result_requires_persist,
-    essential_routes=operation_essential_route_ids(profile),
+    essential_routes=operation_essential_route_ids(
+      profile,
+      essential_route_ids=essential_route_ids,
+    ),
     children=profile.children,
   )
 
@@ -369,17 +373,11 @@ def operation_tool_ids(profile: "SkillProfile") -> frozenset[str]:
   return frozenset(raw["tool_id"] for raw in refs)
 
 
-def operation_essential_route_ids(profile: "SkillProfile") -> tuple[str, ...]:
-  """The declared routes the operation cannot run without, in canonical-id form.
+def _package_essential_route_ids(
+  refs: tuple[dict[str, Any], ...],
+) -> tuple[str, ...]:
+  """Every essential ref is a launch requirement. Callers supply a narrower rule."""
 
-  A tool ref marks one with ``essential: true``. MCP routes retain their server
-  identity; admission maps canonical ids to the current exposed route names.
-  """
-
-  refs = _semantic_tool_refs(profile) or ()
-  for raw in refs:
-    if type(raw.get("essential", False)) is not bool:
-      raise ValueError("semantic tool_refs essential must be a boolean")
   return tuple(sorted({
     f"mcp__{raw['server_id']}__{raw['tool_id']}"
     if raw["kind"] == "mcp"
@@ -387,6 +385,28 @@ def operation_essential_route_ids(profile: "SkillProfile") -> tuple[str, ...]:
     for raw in refs
     if raw.get("essential", False)
   }))
+
+
+def operation_essential_route_ids(
+  profile: "SkillProfile",
+  *,
+  essential_route_ids: Callable[[tuple[dict[str, Any], ...]], tuple[str, ...]] | None = None,
+) -> tuple[str, ...]:
+  """The routes the operation cannot launch without, in canonical-id form.
+
+  A tool ref marks a candidate with ``essential: true``. This package treats
+  every such ref as a launch requirement. A deployment that means something
+  narrower (a read is an eligibility filter, not a door) passes that projection
+  in; the package does not import it. MCP routes retain their server identity;
+  admission maps canonical ids to the current exposed route names.
+  """
+
+  refs = _semantic_tool_refs(profile) or ()
+  for raw in refs:
+    if type(raw.get("essential", False)) is not bool:
+      raise ValueError("semantic tool_refs essential must be a boolean")
+  project = essential_route_ids or _package_essential_route_ids
+  return project(refs)
 
 
 @dataclass
@@ -806,8 +826,14 @@ class SkillLoader:
   file and returns a parsed `SkillProfile`.
   """
 
-  def __init__(self, skills_dir: str | Path):
+  def __init__(
+    self,
+    skills_dir: str | Path,
+    *,
+    essential_route_ids: Callable[[tuple[dict[str, Any], ...]], tuple[str, ...]] | None = None,
+  ):
     self.skills_dir = Path(skills_dir)
+    self._essential_route_ids = essential_route_ids
 
   def _skill_path(self, name: str) -> Path:
     skill_name = str(name).strip()
@@ -873,6 +899,7 @@ class SkillLoader:
     snapshot = compile_agent_operation(
       profile,
       resolved_instructions=instructions,
+      essential_route_ids=self._essential_route_ids,
     )
     if requested is not None and requested != snapshot.operation:
       raise ValueError(
@@ -901,6 +928,7 @@ class SkillLoader:
               profile.system_prompt,
               self.skills_dir / "_blocks",
             ),
+            essential_route_ids=self._essential_route_ids,
           ).operation
         )
       except (FileNotFoundError, TypeError, ValueError):

@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 
 import pytest
@@ -10,7 +11,11 @@ from agent_gateway.child_environment import (
   AUTONOMOUS_CHILD_ENVIRONMENT,
   AUTONOMOUS_CHILD_PROFILES,
   CODE_EXECUTE_ENVIRONMENT,
+  ENVIRONMENT_SEALED_ENV,
+  EnvironmentSealInvalid,
+  PLACEMENT_EPOCH_TOKEN_ENV,
   RUN_BASH_ENVIRONMENT,
+  environment_sealed,
   filter_child_environment,
 )
 from agent_gateway.autonomous_runner_start import _positive_autonomous_child_env
@@ -54,6 +59,26 @@ def test_autonomous_child_profile_limits_carry_no_turn_or_cost_ceiling() -> None
     f"{profile.upper()}_AGENT_MAX_TOKENS": "24000"
     for profile in AUTONOMOUS_CHILD_PROFILES
   }
+
+
+def test_autonomous_child_carries_the_parents_proxy_variables_and_not_an_unset_one() -> None:
+  proxies = {
+    "HTTP_PROXY": "http://proxy.internal:3128",
+    "HTTPS_PROXY": "http://proxy.internal:3128",
+    "ALL_PROXY": "socks5://proxy.internal:1080",
+    "NO_PROXY": "localhost,127.0.0.1",
+    "http_proxy": "http://proxy.internal:3128",
+    "https_proxy": "http://proxy.internal:3128",
+    "all_proxy": "socks5://proxy.internal:1080",
+    "no_proxy": "localhost,127.0.0.1",
+  }
+
+  assert filter_child_environment(
+    proxies, purpose=AUTONOMOUS_CHILD_ENVIRONMENT,
+  ) == proxies
+  assert filter_child_environment(
+    {"NO_PROXY": "localhost"}, purpose=AUTONOMOUS_CHILD_ENVIRONMENT,
+  ) == {"NO_PROXY": "localhost"}
 
 
 @pytest.mark.parametrize("setting", ["0", "1", None])
@@ -105,17 +130,17 @@ def test_child_inherits_the_parents_handed_run_route_preset(tmp_path: Path) -> N
   projected = _autonomous_child_env(env, env_projection=None)
   child = load_configured_model_authority(projected)
 
-  assert parent.selection_policy.default_preset == "kimi_dev"
+  assert parent.selection_policy.default_preset == "dev"
   assert parent.selection_policy.default_preset_source == "process_override"
   assert projected["HANK_RUN_ROUTE_FILE"] == env["HANK_RUN_ROUTE_FILE"]
-  assert child.selection_policy.default_preset == "kimi_dev"
+  assert child.selection_policy.default_preset == "dev"
   assert child.selection_policy.default_preset_source == "process_override"
 
 
 def _route_file(tmp_path: Path) -> Path:
   route_file = tmp_path / "run-route.json"
   route_file.write_bytes(serialize_run_route({
-    "schema": "run-route/2", "preset": "kimi_dev", "pool": ["ollama_cloud", "ollama"],
+    "schema": "run-route/2", "preset": "dev", "pool": ["ollama_cloud", "ollama"],
     "enforcement": "strict",
     "set_by": "MODEL-Q", "set_at": "2026-11-05T18:00:00Z", "reason": "fixture",
   }))
@@ -230,3 +255,106 @@ def test_child_inherits_private_edgar_state_without_unlisted_settings() -> None:
   assert projected == {
     name: value for name, value in env.items() if name != "EDGAR_UNLISTED"
   }
+
+
+@pytest.mark.parametrize(
+  "purpose",
+  [AUTONOMOUS_CHILD_ENVIRONMENT, RUN_BASH_ENVIRONMENT, CODE_EXECUTE_ENVIRONMENT],
+)
+def test_the_placement_epoch_token_reaches_every_child_projection(purpose: str) -> None:
+  # A run's sentinel, a run_bash command and a code-execute kernel each leave the placement's
+  # process group (their own session, or `setsid` inside it), so the placement's confirmed stop
+  # can find them only by this hash, which is no secret.
+  env = {PLACEMENT_EPOCH_TOKEN_ENV: "epoch-token", "GATEWAY_API_KEY_WEB": "never-travels"}
+
+  assert filter_child_environment(env, purpose=purpose) == {PLACEMENT_EPOCH_TOKEN_ENV: "epoch-token"}
+  if purpose == AUTONOMOUS_CHILD_ENVIRONMENT:
+    assert _autonomous_child_env(env, env_projection=None)[PLACEMENT_EPOCH_TOKEN_ENV] == "epoch-token"
+
+
+def test_a_resumed_runs_child_built_from_a_projection_stored_before_the_token_still_carries_it() -> None:
+  # A resume or continuation rebuilds the child from the admitted run's stored name list. One
+  # stored before the token was registered does not name it; the sentinel must still carry this
+  # placement's token, or the confirmed stop cannot find it.
+  env = {PLACEMENT_EPOCH_TOKEN_ENV: "epoch-token", "HANK_MODEL_AUTHORITY_DIR": str(PACKAGED_AUTHORITY_DIR)}
+
+  child = _autonomous_child_env(env, env_projection=("HANK_MODEL_AUTHORITY_DIR",))
+
+  assert child[PLACEMENT_EPOCH_TOKEN_ENV] == "epoch-token"
+  assert PLACEMENT_EPOCH_TOKEN_ENV not in _autonomous_child_env(
+    {"HANK_MODEL_AUTHORITY_DIR": str(PACKAGED_AUTHORITY_DIR)}, env_projection=(PLACEMENT_EPOCH_TOKEN_ENV,),
+  )  # unplaced: the name alone carries nothing
+
+
+def test_a_sealed_runtimes_every_child_is_sealed_fresh_or_resumed() -> None:
+  # A placed runtime's environment is sealed (its start loads no configuration source). A child
+  # without the seal would, under an inherited USE_SSM_SECRETS or dotenv path, refill the names
+  # the router keeps from the runtime; so every projection carries it, including a resumed run's
+  # stored name list from before the seal existed and a stdio MCP server.
+  env = {ENVIRONMENT_SEALED_ENV: "1", "HANK_MODEL_AUTHORITY_DIR": str(PACKAGED_AUTHORITY_DIR)}
+
+  for purpose in (AUTONOMOUS_CHILD_ENVIRONMENT, RUN_BASH_ENVIRONMENT, CODE_EXECUTE_ENVIRONMENT):
+    assert filter_child_environment(env, purpose=purpose).get(ENVIRONMENT_SEALED_ENV) == "1", purpose
+  assert _autonomous_child_env(env, env_projection=None)[ENVIRONMENT_SEALED_ENV] == "1"
+  assert _autonomous_child_env(env, env_projection=("HANK_MODEL_AUTHORITY_DIR",))[ENVIRONMENT_SEALED_ENV] == "1"
+  assert build_mcp_env(None, environ=env, base_environ=env)[ENVIRONMENT_SEALED_ENV] == "1"
+  assert ENVIRONMENT_SEALED_ENV not in _autonomous_child_env(
+    {"HANK_MODEL_AUTHORITY_DIR": str(PACKAGED_AUTHORITY_DIR)}, env_projection=(ENVIRONMENT_SEALED_ENV,),
+  )  # unplaced: the name alone carries nothing
+
+
+_MALFORMED_SEALS = ("", "0", "true", "yes", " 1", "1 ", "01")
+
+
+def test_the_seal_is_absent_or_exactly_what_the_launcher_writes_and_anything_else_refuses(
+  tmp_path: Path,
+) -> None:
+  # The flag's one reader. A value read as "not sealed" would load every source the seal withholds,
+  # so a value the launcher never writes refuses, and its message never carries the value.
+  from agent_gateway.runtime_placement import LocalProcessRuntimeBackend
+
+  written = LocalProcessRuntimeBackend(
+    checkout=Path(__file__).resolve().parents[3], placement_root=tmp_path / "placements",
+    org_claim_key="seal-test-org-authority-at-least-32-bytes",
+    extra_env={
+      "HANK_APPROVALS_EGRESS_URL": "http://127.0.0.1:18350/egress/approvals",
+      "PATH": os.environ.get("PATH", ""),
+    },
+  )._environment(tmp_path / "placements" / "17" / "user-data", "17")
+
+  assert environment_sealed({}) is False
+  assert environment_sealed({"OTHER": "1"}) is False
+  assert environment_sealed(written) is True
+  for value in _MALFORMED_SEALS:
+    with pytest.raises(EnvironmentSealInvalid, match=ENVIRONMENT_SEALED_ENV) as refused:
+      environment_sealed({ENVIRONMENT_SEALED_ENV: value})
+    assert isinstance(refused.value, ValueError)
+    if value.strip():
+      assert repr(value) not in str(refused.value), value
+
+
+def test_a_stdio_mcp_server_carries_the_placement_epoch_token() -> None:
+  # The SDK starts a stdio server in a session of its own; it writes the desk.
+  env = {PLACEMENT_EPOCH_TOKEN_ENV: "epoch-token", "GATEWAY_API_KEY_WEB": "never-travels"}
+
+  built = build_mcp_env(None, environ=env, base_environ=env)
+
+  assert built[PLACEMENT_EPOCH_TOKEN_ENV] == "epoch-token"
+  assert "GATEWAY_API_KEY_WEB" not in built
+
+
+def test_the_code_execution_image_has_one_name_from_the_gateway_to_a_child_and_its_backend(
+  monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  # The product reads CODE_EXECUTION_DOCKER_IMAGE (`runtime_tooling.py`); the child must be
+  # handed that name, and the backend's own default must read it, not a second spelling.
+  from agent_gateway.code_execution._backends._docker import DockerBackend
+
+  env = {"CODE_EXECUTION_DOCKER_IMAGE": "image:chosen", "CODE_EXECUTE_DOCKER_IMAGE": "image:retired"}
+
+  assert filter_child_environment(env, purpose=AUTONOMOUS_CHILD_ENVIRONMENT) == {
+    "CODE_EXECUTION_DOCKER_IMAGE": "image:chosen",
+  }
+  for name, value in env.items():
+    monkeypatch.setenv(name, value)
+  assert DockerBackend()._image == "image:chosen"

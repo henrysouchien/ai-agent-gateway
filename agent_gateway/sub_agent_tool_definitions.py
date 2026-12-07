@@ -19,6 +19,7 @@ def child_tool_definitions_getter(
   excluded_tools: set[str],
   extra_tool_definitions: list[dict[str, Any]] | None = None,
   local_tool_handlers: Mapping[str, Any] | None = None,
+  parent_tool_definitions: tuple[dict[str, Any], ...] | None = None,
 ) -> Callable[[], list[dict[str, Any]]] | None:
   child_excluded_tools = {str(name) for name in excluded_tools}
   extra_definitions = [copy.deepcopy(definition) for definition in (extra_tool_definitions or [])]
@@ -36,13 +37,16 @@ def child_tool_definitions_getter(
   mcp_is_mcp_tool = getattr(mcp_client, "is_mcp_tool", None)
   if (
     not isinstance(parent_get_tool_definitions, _ToolDefinitionsGetter)
+    and parent_tool_definitions is None
     and not isinstance(mcp_get_tool_definitions, _ToolDefinitionsGetter)
     and not extra_definitions
   ):
     return None
 
   def _child_tool_definitions() -> list[dict[str, Any]]:
-    if isinstance(parent_get_tool_definitions, _ToolDefinitionsGetter):
+    if parent_tool_definitions is not None:
+      definitions = [copy.deepcopy(definition) for definition in parent_tool_definitions]
+    elif isinstance(parent_get_tool_definitions, _ToolDefinitionsGetter):
       definitions = list(parent_get_tool_definitions())
     elif isinstance(mcp_get_tool_definitions, _ToolDefinitionsGetter):
       definitions = list(mcp_get_tool_definitions())

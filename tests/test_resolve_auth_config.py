@@ -15,6 +15,7 @@ if str(PKG_DIR) not in sys.path:
 
 from hank_model_transport._provider_utils import resolve_auth_config
 from hank_model_transport._provider_utils import _resolve_provider
+from hank_model_transport.providers.credential_pool import UserScopeError
 from agent_gateway.auth import (
   AuthConfig,
 )
@@ -398,11 +399,15 @@ def test_standalone_resolver_stamps_normalized_run_scope_on_owner_seat(
   monkeypatch.setenv(f"{provider.upper()}_AUTH_TOKEN", f"{provider}-env-seat")
   monkeypatch.delenv(f"{provider.upper()}_API_KEY", raising=False)
 
-  for raw_scope in (1, "1", " 01 "):
+  for raw_scope in (1, "1"):
     owner = resolve_auth_config(provider=provider, user_scope=raw_scope)
     assert owner["auth_mode"] == "oauth"
     assert owner["auth_token"] == f"{provider}-env-seat"
     assert owner["auth_user_scope"] == "1"
+
+  # A padded, zero-led scope names no risk_user_id: refused, never read as the org scope.
+  with pytest.raises(UserScopeError, match="^auth_user_scope "):
+    resolve_auth_config(provider=provider, user_scope=" 01 ")
 
   denied = resolve_auth_config(provider=provider, user_scope=13)
   assert denied.get("auth_token", "") == ""
@@ -634,7 +639,6 @@ _PLACEMENT_SLOTS = (
 )
 _STRIPPED_HOSTED_ROUTES = frozenset({
   "codex.chatgpt",
-  "google.antigravity",
   "ollama.local",
   "ollama.daemon_cloud",
 })

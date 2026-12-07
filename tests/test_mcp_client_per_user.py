@@ -34,6 +34,7 @@ from agent_gateway.ttl_policy import GSHEETS_BROKER_SESSION_TTL
 from agent_gateway.tool_dispatcher import ToolDispatcher
 import agent_gateway.mcp_client as mcp_client_module
 from gateway_test_support.host_policy import owner_session_host_policy
+from gateway_test_support.mcp_meta_transport import answered_call_tool_reporting
 
 
 def _definition(config=None):
@@ -426,7 +427,7 @@ def test_dispatcher_passes_authenticated_session_to_per_user_mcp(monkeypatch, ow
       captured.update(name=name, tool_input=tool_input, kwargs=kwargs)
       return {"ok": True}, None
 
-    monkeypatch.setattr(manager, "call_tool", call_tool)
+    monkeypatch.setattr(manager, "call_tool_reporting", answered_call_tool_reporting(call_tool))
     dispatcher = ToolDispatcher(
       capability_bind=TEST_CAPABILITY_BIND,
       mcp_client=manager,
@@ -1792,5 +1793,81 @@ def test_shutdown_closes_every_live_per_user_child_from_its_host(monkeypatch):
     assert any(contexts is state.server.exit_contexts for contexts in closed)
     assert manager._per_user_hosts == set()
     assert manager._per_user_servers == {}
+
+  asyncio.run(scenario())
+
+
+def test_the_per_user_claim_names_the_risk_user_id_not_the_gateways_name_for_the_user() -> None:
+  session = GatewaySession(
+    session_id="session-relay",
+    api_key_hash="hash",
+    created_at=1,
+    expires_at=2,
+    user_id="alice",
+    user_email="alice@example.com",
+    risk_user_id=101,
+    owner_user_id="101",
+    role="owner",
+  )
+
+  subject = _PerUserGatewaySubject.from_gateway_session(session)
+
+  assert subject.claim_user_id == "101"
+  assert subject.claim_user_email == "alice@example.com"
+
+
+def test_busy_child_refresh_and_draining_hosts_cannot_exceed_instance_cap(monkeypatch):
+  """gw-F4: refreshing a busy child or spawning while a host is draining must not exceed PER_USER_INSTANCE_CAP."""
+  async def scenario():
+    manager = _manager()
+    monkeypatch.setattr(mcp_client_module, "PER_USER_INSTANCE_CAP", 1)
+    monkeypatch.setattr(mcp_client_module, "PER_USER_DRAIN_POLL_SECONDS", 0.005)
+    monkeypatch.setattr(manager, "_mint_gsheets_broker_session", _mint_ok)
+    manager._ensure_per_user_reaper = lambda: None
+
+    # 1. User 1 has a cached near-expiry child with an in-flight call (active_calls=1) at cap=1.
+    busy = await _state(manager, "busy", time.time() + 1.0, time.time())
+    busy.active_calls = 1
+    manager._per_user_servers[("gsheets-mcp", "1")] = busy
+    spawn_calls = 0
+
+    async def spawn(_server, user, broker_session=None):
+      nonlocal spawn_calls
+      del broker_session
+      spawn_calls += 1
+      return await _state(manager, f"replacement-{user.user_id}", time.time() + 3600, time.time())
+
+    monkeypatch.setattr(manager, "_spawn_per_user_server", spawn)
+
+    # Refreshing user 1's busy child at full cap must refuse rather than spawning a 2nd live host.
+    with pytest.raises(_PerUserMcpError) as exc_info:
+      await manager._get_per_user_server("gsheets-mcp", _subject(1), force=True)
+    assert exc_info.value.code == "sheets_unavailable"
+    assert spawn_calls == 0
+    assert len(manager._per_user_hosts) == 1
+
+    # 2. If the busy child is popped and draining, its live host still counts against the cap for user 2.
+    manager._per_user_servers.pop(("gsheets-mcp", "1"), None)
+    manager._schedule_drain(busy, "forced_refresh")
+    await asyncio.sleep(0)
+    assert len(manager._per_user_hosts) == 1
+
+    with pytest.raises(_PerUserMcpError) as exc_info2:
+      await manager._get_per_user_server("gsheets-mcp", _subject(2))
+    assert exc_info2.value.code == "sheets_unavailable"
+    assert spawn_calls == 0
+
+    # 3. Once the in-flight call ends and the draining host closes, user 2 can spawn.
+    busy.active_calls = 0
+    await asyncio.wait_for(asyncio.gather(*manager._drain_tasks), timeout=1.0)
+    await asyncio.sleep(0)
+    assert len(manager._per_user_hosts) == 0
+
+    replacement = await manager._get_per_user_server("gsheets-mcp", _subject(2))
+    assert replacement.server.name == "replacement-2"
+    assert spawn_calls == 1
+    assert len(manager._per_user_hosts) == 1
+
+    await manager.shutdown()
 
   asyncio.run(scenario())

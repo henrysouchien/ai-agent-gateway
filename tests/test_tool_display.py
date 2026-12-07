@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import re
 from types import SimpleNamespace
 from typing import Any
 
@@ -10,7 +9,7 @@ import pytest
 from agent_gateway import AgentRunner, EventLog
 from agent_gateway.event_adapter import adapt_control_event, adapt_event
 from agent_gateway.registry_scope import RegistryScope
-from agent_gateway.tool_display import DETAIL_MAX_CHARS, resolve_display
+from agent_gateway.tool_display import DETAIL_MAX_CHARS, enrich_display_from_result, resolve_display
 from agent_gateway.tool_dispatch_classification import (
   ToolResultSettlement,
   settle_catalogless_tool_result,
@@ -22,50 +21,198 @@ from gateway_test_support.capability_execution_test_support import (
 from gateway_test_support.run_context_test_support import run_context_for_test
 
 
+def _titled(name: str, title: str | None = "Reader title") -> list[dict[str, Any]]:
+  definition: dict[str, Any] = {"name": name, "description": "", "input_schema": {"type": "object"}}
+  if title is not None:
+    definition["title"] = title
+  return [definition]
 
 
-def test_resolve_display_seed_map_renders_product_label_and_detail() -> None:
+def test_display_label_is_the_title_the_producer_declared() -> None:
   display = resolve_display(
-    "mcp__edgar-parser-mcp__get_metric",
+    "mcp__edgar-parser-mcp__read_statement",
     {
       "ticker": "msft",
-      "metric_name": "revenue",
-      "quarter": 3,
-      "year": 2026,
-      "role": "income statement",
+      "statement": "income_statement",
+      "period": "Q3 FY2026",
     },
+    _titled("read_statement", "Read financial statement"),
+    {},
   )
 
   assert display == {
-    "label": "Pulling MSFT revenue",
-    "detail": "Q3 2026 - income statement",
+    "label": "Read financial statement",
+    "detail": "MSFT - income_statement - Q3 FY2026",
+  }
+
+
+@pytest.mark.parametrize("prefix", ["", "mcp__research__"])
+def test_declared_title_is_found_by_the_tool_name_without_its_mcp_prefix(prefix: str) -> None:
+  assert resolve_display(
+    prefix + "fms_report_sniff_test",
+    {"ticker": "pcty"},
+    [*_titled("memory_recall", "Recall memory"), *_titled("fms_report_sniff_test", "Write sniff-test report")],
+    {},
+  ) == {"label": "Write sniff-test report", "detail": "PCTY"}
+
+
+@pytest.mark.parametrize(
+  "tool_name",
+  [
+    "fms_report_sniff_test",
+    "read_line_item",
+    "load_tools",
+    "list_skills",
+    "docs_fetch",
+    "transcripts_read",
+    "invoke_skill",
+    "custom_lookup_tool",
+  ],
+)
+def test_tool_without_a_declared_title_has_no_display_never_a_recased_identifier(tool_name: str) -> None:
+  tool_input = {"ticker": "PCTY", "line": "us-gaap:OperatingIncomeLoss", "skill": "sniff-test"}
+
+  assert resolve_display(tool_name, tool_input, _titled(tool_name, None), {}) is None
+  assert resolve_display(tool_name, tool_input, [], {}) is None
+  assert resolve_display("mcp__research__" + tool_name, tool_input, _titled("other_tool"), {}) is None
+
+
+@pytest.mark.parametrize("title", ["", "   ", None, 7])
+def test_a_title_that_is_not_text_is_no_label(title: Any) -> None:
+  definitions = [{"name": "get_quote", "title": title}]
+
+  assert resolve_display("get_quote", {"ticker": "PCTY"}, definitions, {}) is None
+
+
+@pytest.mark.parametrize("line_key", ["line", "lines", "concept", "tag"])
+@pytest.mark.parametrize("namespace", ["", "us-gaap:"])
+@pytest.mark.parametrize("period_key", ["period", "periods"])
+def test_line_item_card_never_shows_the_concept_code_name(
+  line_key: str, namespace: str, period_key: str,
+) -> None:
+  display = resolve_display(
+    "mcp__edgar-parser-mcp__read_line_item",
+    {
+      "ticker": "pcty",
+      line_key: namespace + "WeightedAverageNumberOfDilutedSharesOutstanding",
+      period_key: "FY2022..FY2026",
+    },
+    _titled("read_line_item", "Read statement line item"),
+    {},
+  )
+
+  assert display == {"label": "Read statement line item", "detail": "PCTY - FY2022..FY2026"}
+  assert "Weighted" not in str(display)
+
+
+def test_find_line_items_card_shows_ticker_query_and_period() -> None:
+  display = resolve_display(
+    "mcp__edgar-parser-mcp__find_line_items",
+    {"ticker": "pcty", "query": "recurring revenue", "period": "FY2026"},
+    _titled("find_line_items", "Find statement line items"),
+    {},
+  )
+
+  assert display == {
+    "label": "Find statement line items",
+    "detail": "PCTY - recurring revenue - FY2026",
   }
 
 
 @pytest.mark.parametrize(
-  ("tool_name", "label", "detail"),
+  ("period_args", "detail"),
   [
-    ("write_cells", "Writing cells", "PCTY Comps - C4:C6"),
-    ("read_cells", "Reading cells", "PCTY Comps - C4:C6"),
-    ("list_sheets", "Listing workbook sheets", None),
-    ("get_selection", "Reading the current selection", "PCTY Comps"),
-    ("get_used_range", "Reading used range", "PCTY Comps"),
+    # Pane sitting A1 (MSCI): fiscal-year requests read as their year, never a fourth quarter.
+    ({"quarter": 4, "year": 2025, "full_year_mode": True}, "MSCI - income_statement - FY 2025"),
+    ({"quarter": 4, "year": 2021, "full_year_mode": True}, "MSCI - income_statement - FY 2021"),
+    ({"quarter": 4, "year": 2025, "date_type": "FY"}, "MSCI - income_statement - FY 2025"),
+    ({"quarter": 4, "year": 2025, "full_year_mode": False}, "MSCI - income_statement - Q4 2025"),
+    ({"quarter": 2, "year": 2026, "date_type": "Q"}, "MSCI - income_statement - Q2 2026"),
+  ],
+  ids=["full-year-2025", "full-year-2021", "date-type-fy", "quarter-4-asked", "quarter-2-asked"],
+)
+def test_financials_card_detail_names_the_fiscal_year_when_the_year_was_asked(
+  period_args: dict[str, Any], detail: str,
+) -> None:
+  display = resolve_display(
+    "mcp__edgar-parser-mcp__get_financials",
+    {"ticker": "MSCI", "statement": "income_statement", **period_args},
+    _titled("get_financials", "Pull financial statements"),
+    {},
+  )
+
+  assert display == {"label": "Pull financial statements", "detail": detail}
+
+
+_SECTION_HEADERS = {
+  "get_filing_sections": {
+    "item_1": "Item 1. Business",
+    "item_7": "Item 7. Management's Discussion and Analysis",
+  },
+}
+
+
+@pytest.mark.parametrize(
+  ("sections", "section_headers", "detail"),
+  [
+    # Pane sitting A1: the "Read filing sections" card read `MSCI - item_1`.
+    (["item_1"], _SECTION_HEADERS, "MSCI - Item 1. Business"),
+    ("item_1", _SECTION_HEADERS, "MSCI - Item 1. Business"),
+    (["item_1", "item_7"], _SECTION_HEADERS, "MSCI - Item 1. Business, Item 7. Management's Discussion and Analysis"),
+    (["item_1", "item_1a"], _SECTION_HEADERS, "MSCI - Item 1. Business, item_1a"),
+    (["item_1"], {}, "MSCI - item_1"),
+    (["item_1"], {"get_filing_document": {"item_1": "Item 1. Business"}}, "MSCI - item_1"),
+  ],
+  ids=["one-declared", "bare-key-declared", "several-declared", "undeclared-key-as-sent", "no-declaration", "other-tool-declares"],
+)
+def test_section_card_detail_names_each_section_by_its_declared_heading(
+  sections: Any, section_headers: dict[str, dict[str, str]], detail: str,
+) -> None:
+  display = resolve_display(
+    "mcp__edgar-parser-mcp__get_filing_sections",
+    {"ticker": "MSCI", "year": 2025, "quarter": 4, "sections": sections},
+    _titled("get_filing_sections", "Read filing sections"),
+    section_headers,
+  )
+
+  assert display == {"label": "Read filing sections", "detail": detail}
+
+
+def test_metric_trend_dashboard_card_never_shows_the_concept_code_name() -> None:
+  display = resolve_display(
+    "fms_report_metric_trend_dashboard",
+    {"ticker": "pcty", "metric_name": "us-gaap:PaymentsForRepurchaseOfCommonStock"},
+    _titled("fms_report_metric_trend_dashboard", "Write metric trend dashboard"),
+    {},
+  )
+
+  assert display == {"label": "Write metric trend dashboard", "detail": "PCTY"}
+
+
+@pytest.mark.parametrize(
+  ("tool_name", "title", "detail"),
+  [
+    ("write_cells", "Write cells", "PCTY Comps - C4:C6"),
+    ("read_cells", "Read cells", "PCTY Comps - C4:C6"),
+    ("list_sheets", "List workbook sheets", None),
+    ("get_selection", "Read current selection", "PCTY Comps"),
+    ("get_used_range", "Read used range", "PCTY Comps"),
   ],
 )
 @pytest.mark.parametrize("prefix", ["", "mcp__excel__"])
 def test_excel_display_omits_workbook_routing_session(
-  tool_name: str, label: str, detail: str | None, prefix: str,
+  tool_name: str, title: str, detail: str | None, prefix: str,
 ) -> None:
   tool_input = {
     "_workbook": "a77b9ec6-b2ab-4d63-9245-5dced32baf78",
     "sheet_name": "PCTY Comps",
     "range": "C4:C6",
   }
-  expected = {"label": label}
+  expected = {"label": title}
   if detail is not None:
     expected["detail"] = detail
 
-  assert resolve_display(prefix + tool_name, tool_input) == expected
+  assert resolve_display(prefix + tool_name, tool_input, _titled(tool_name, title), {}) == expected
   assert tool_input["_workbook"] == "a77b9ec6-b2ab-4d63-9245-5dced32baf78"
 
 
@@ -76,10 +223,10 @@ def test_excel_display_preserves_human_workbook_names(workbook_key: str) -> None
     workbook_key: "Coverage Model.xlsx",
     "sheet": "PCTY Comps",
     "range": "C4:C6",
-  })
+  }, _titled("write_cells", "Write cells"), {})
 
   assert display == {
-    "label": "Writing cells",
+    "label": "Write cells",
     "detail": "Coverage Model.xlsx - PCTY Comps - C4:C6",
   }
 
@@ -91,10 +238,9 @@ def test_excel_display_preserves_human_workbook_names(workbook_key: str) -> None
 def test_excel_display_omits_detail_with_only_routing_session(tool_name: str) -> None:
   display = resolve_display(tool_name, {
     "_workbook": "a77b9ec6-b2ab-4d63-9245-5dced32baf78",
-  })
+  }, _titled(tool_name), {})
 
-  assert display is not None
-  assert "detail" not in display
+  assert display == {"label": "Reader title"}
 
 
 def test_excel_display_prefers_workbook_name_over_injected_routing_session() -> None:
@@ -102,7 +248,9 @@ def test_excel_display_prefers_workbook_name_over_injected_routing_session() -> 
     "_workbook": "a77b9ec6-b2ab-4d63-9245-5dced32baf78",
     "workbook": "",
     "workbook_name": "Coverage Model.xlsx",
-  }) == {"label": "Listing workbook sheets", "detail": "Coverage Model.xlsx"}
+  }, _titled("list_sheets", "List workbook sheets"), {}) == {
+    "label": "List workbook sheets", "detail": "Coverage Model.xlsx",
+  }
 
 
 def test_apply_render_plan_display_names_the_sheets_the_plan_carries() -> None:
@@ -117,117 +265,87 @@ def test_apply_render_plan_display_names_the_sheets_the_plan_carries() -> None:
     "conflict_strategy": "overwrite",
   }
 
-  assert resolve_display("mcp__excel__apply_render_plan", tool_input) == {
-    "label": "Applying workbook updates",
+  assert resolve_display(
+    "mcp__excel__apply_render_plan", tool_input, _titled("apply_render_plan", "Apply workbook updates"), {},
+  ) == {
+    "label": "Apply workbook updates",
     "detail": "PCTY Comps, Peers",
   }
 
 
-@pytest.mark.parametrize(
-  ("tool_name", "label"),
-  [
-    ("fms_report_sniff_test", "Writing sniff-test report"),
-    ("fms_report_capital_allocation", "Writing capital-allocation report"),
-    ("fms_propose_capital_allocation", "Staging capital-allocation proposal"),
-    ("fms_persist_capital_allocation", "Saving capital-allocation"),
-    ("fms_report_business_quality_assessment", "Writing business-quality report"),
-    ("fms_propose_fundamental_research", "Drafting fundamental research"),
-    ("fms_persist_business_model", "Saving business model work"),
-  ],
-)
-@pytest.mark.parametrize("prefix", ["", "mcp__research__"])
-def test_fms_display_names_research_steps(
-  tool_name: str, label: str, prefix: str,
-) -> None:
-  assert resolve_display(prefix + tool_name, {"ticker": "pcty"}) == {
-    "label": label, "detail": "PCTY",
-  }
+def test_invoke_skill_detail_names_the_skill_argument_and_ticker() -> None:
+  assert resolve_display(
+    "invoke_skill", {"skill": "sniff-test", "ticker": "PCTY"}, _titled("invoke_skill", "Run research workflow"), {},
+  ) == {"label": "Open sniff test workflow", "detail": "PCTY"}
 
 
-@pytest.mark.parametrize(
-  ("tool_name", "label"),
-  [
-    ("docs_fetch", "Reading documentation"),
-    ("load_tools", "Preparing research tools"),
-    ("list_skills", "Finding research workflows"),
-    ("transcripts_read", "Reading earnings transcripts"),
-    ("transcripts_search", "Searching earnings transcripts"),
-    ("transcripts_list", "Finding earnings transcripts"),
-    ("filings_read", "Reading filing excerpts"),
-    ("filings_search", "Searching filings"),
-    ("filings_list", "Finding filings"),
-    ("get_quote", "Pulling a market quote"),
-    ("memory_store", "Saving memory"),
-    ("memory_recall", "Recalling memory"),
-    ("invoke_skill", "Running sniff test"),
-  ],
-)
-@pytest.mark.parametrize("prefix", ["", "mcp__research__"])
-def test_common_tool_display_uses_reader_facing_actions(
-  tool_name: str, label: str, prefix: str,
-) -> None:
-  display = resolve_display(prefix + tool_name, {"skill": "sniff-test"})
+def test_housekeeping_and_portfolio_mcp_tools_render_human_labels_without_raw_paths_or_ids() -> None:
+  assert resolve_display(
+    "declare_unit",
+    {"unit": "E2", "summary": "Triage inbox"},
+    _titled("declare_unit", "Name unit of work"),
+    {},
+  ) == {"label": "Scope request"}
 
-  assert display == {"label": label}
+  assert resolve_display(
+    "load_tools",
+    {"pack": "edgar-core"},
+    _titled("load_tools", "Prepare research tools"),
+    {},
+  ) == {"label": "Load filing tools"}
 
+  assert resolve_display(
+    "load_tools",
+    {"pack": "fmp-screening"},
+    _titled("load_tools", "Prepare research tools"),
+    {},
+  ) == {"label": "Load market screening tools"}
 
-@pytest.mark.parametrize("skill_key", ["skill", "skill_name", "workflow_name"])
-def test_skill_display_renders_workflow_words(skill_key: str) -> None:
-  assert resolve_display("invoke_skill", {
-    skill_key: "business-quality-assessment", "ticker": "PCTY",
-  }) == {"label": "Running business quality assessment", "detail": "PCTY"}
+  assert resolve_display(
+    "load_tools",
+    {"packs": ["portfolio-reads", "thesis-core"]},
+    _titled("load_tools", "Prepare research tools"),
+    {},
+  ) == {"label": "Load portfolio and thesis tools"}
 
+  assert resolve_display(
+    "memory_read",
+    {"file": "api/memory/workspace/notes/skills/valuation/SKILL.md"},
+    _titled("memory_read", "Read memory file"),
+    {},
+  ) == {"label": "Open valuation workflow"}
 
-@pytest.mark.parametrize(
-  ("concept", "label"),
-  [
-    ("WeightedAverageNumberOfDilutedSharesOutstanding", "weighted average diluted shares"),
-    ("PaymentsForRepurchaseOfCommonStock", "payments for repurchase of common stock"),
-    ("OperatingIncomeLoss", "operating income (loss)"),
-    ("GrossProfit", "gross profit"),
-    ("CostOfRevenue", "cost of revenue"),
-    ("EarningsPerShareDiluted", "diluted EPS"),
-    ("RevenueFromContractWithCustomerExcludingAssessedTax",
-     "revenue from contract with customer excluding assessed tax"),
-    ("EBITDAMargin", "ebitda margin"),
-    ("ShareBasedCompensation", "share based compensation"),
-    ("gross_profit", "gross profit"),
-    ("gross-profit", "gross profit"),
-    ("revenue", "revenue"),
-  ],
-)
-@pytest.mark.parametrize("namespace", ["", "us-gaap:"])
-@pytest.mark.parametrize(
-  ("tool_name", "suffix"), [("get_metric", ""), ("get_metric_series", " history")],
-)
-def test_metric_display_formats_concept_labels(
-  concept: str, label: str, namespace: str, tool_name: str, suffix: str,
-) -> None:
-  display = resolve_display("mcp__edgar-parser-mcp__" + tool_name, {
-    "ticker": "pcty", "metric_name": namespace + concept,
-  })
-
-  assert display is not None
-  assert display == {"label": f"Pulling PCTY {label}{suffix}"}
-  assert re.search(r"[a-z][A-Z]", display["label"]) is None
-
-
-@pytest.mark.parametrize("metric_key", ["metric", "concept", "tag"])
-def test_metric_display_formats_concept_aliases(metric_key: str) -> None:
-  assert resolve_display("get_metric", {
-    "ticker": "PCTY", metric_key: "us-gaap:OperatingIncomeLoss",
-    "quarter": 4, "year": 2026,
-  }) == {"label": "Pulling PCTY operating income (loss)", "detail": "Q4 2026"}
+  for raw_tool, expected_label in [
+    ("mcp__portfolio-reads-mcp__get_target_allocation", "Get target allocation"),
+    ("mcp__portfolio-reads-mcp__run_whatif", "Run what-if scenario"),
+    ("mcp__portfolio-reads-mcp__preview_rebalance_trades", "Preview rebalance trades"),
+    ("mcp__portfolio-reads-mcp__compare_scenarios", "Compare scenarios"),
+    ("mcp__portfolio-reads-mcp__get_performance_view", "Get performance view"),
+    ("mcp__portfolio-reads-mcp__get_risk_analysis", "Analyze portfolio risk"),
+    ("mcp__portfolio-reads-mcp__get_risk_score", "Get risk score"),
+    ("mcp__portfolio-reads-mcp__get_leverage_capacity", "Check leverage capacity"),
+    ("mcp__portfolio-reads-mcp__run_monte_carlo", "Run Monte Carlo simulation"),
+    ("mcp__portfolio-reads-mcp__run_stress_test", "Run stress test"),
+    ("mcp__market-data-mcp__get_events_calendar", "Get events calendar"),
+    ("mcp__market-data-mcp__get_news", "Get market news"),
+    ("mcp__research-corpus-mcp__idea_inbox_list", "List idea inbox"),
+    ("mcp__research-corpus-mcp__idea_triage_decide", "Record idea decision"),
+  ]:
+    resolved = resolve_display(raw_tool, {"ticker": "NVDA"}, [], {})
+    assert resolved is not None
+    assert resolved["label"] == expected_label
 
 
 def test_resolve_display_price_target_uses_research_identity_not_ticker() -> None:
   display = resolve_display(
     "mcp__portfolio-reads-mcp__get_price_target",
     {"ticker": "MSCI", "research_file_id": 42, "handoff_id": 314},
+    _titled("get_price_target", "Pull price target"),
+    {},
   )
 
   assert display == {
-    "label": "Pulling price target",
+    "label": "Pull price target",
     "detail": "42 - 314",
   }
 
@@ -236,22 +354,26 @@ def test_resolve_display_model_insights_uses_research_identity_not_ticker() -> N
   display = resolve_display(
     "mcp__portfolio-reads-mcp__get_model_insights",
     {"ticker": "MSCI", "research_file_id": 42, "model_insights_id": "mi_123"},
+    _titled("get_model_insights", "Review model insights"),
+    {},
   )
 
   assert display == {
-    "label": "Reviewing model insights",
+    "label": "Review model insights",
     "detail": "42 - mi_123",
   }
 
 
-def test_resolve_display_generic_fallback_strips_mcp_prefix_and_uses_salient_arg() -> None:
+def test_resolve_display_unlisted_tool_uses_salient_arg_for_detail() -> None:
   display = resolve_display(
     "mcp__research-corpus-mcp__custom_lookup_tool",
     {"query": "Azure gross margin inflection"},
+    _titled("custom_lookup_tool", "Look up research"),
+    {},
   )
 
   assert display == {
-    "label": "Custom lookup tool",
+    "label": "Look up research",
     "detail": "Azure gross margin inflection",
   }
 
@@ -260,6 +382,8 @@ def test_resolve_display_url_detail_uses_origin_and_path_without_query_string() 
   display = resolve_display(
     "fetch_remote_page",
     {"url": "https://example.com/research/reports/msft-quarterly-review.pdf?token=secret#frag"},
+    _titled("fetch_remote_page"),
+    {},
   )
 
   assert display is not None
@@ -270,7 +394,7 @@ def test_resolve_display_url_detail_uses_origin_and_path_without_query_string() 
 
 
 def test_resolve_display_bounds_detail_length() -> None:
-  display = resolve_display("custom_lookup", {"query": "x" * 200})
+  display = resolve_display("custom_lookup", {"query": "x" * 200}, _titled("custom_lookup"), {})
 
   assert display is not None
   assert len(display["detail"]) <= DETAIL_MAX_CHARS
@@ -281,18 +405,20 @@ def test_resolve_display_uses_only_redacted_input_values() -> None:
   display = resolve_display(
     "memory_write",
     {"file": "<redacted>", "mode": "append", "content": "raw secret should not be read"},
+    _titled("memory_write", "Write memory file"),
+    {},
   )
 
-  assert display == {"label": "Writing <redacted>", "detail": "append"}
+  assert display == {"label": "Write memory file", "detail": "<redacted> - append"}
   assert "raw secret" not in str(display)
 
 
 def test_display_is_preserved_when_present_on_chat_and_control_projections() -> None:
-  display = {"label": "Pulling MSFT revenue", "detail": "Q3 2026 - income statement"}
+  display = {"label": "Read statement line item", "detail": "MSFT - Q3 FY2026"}
   tool_call_start = {
     "type": "tool_call_start",
     "tool_call_id": "toolu_1",
-    "tool_name": "get_metric",
+    "tool_name": "read_line_item",
     "tool_input": {"ticker": "MSFT"},
     "display": display,
     "run_id": "run-1",
@@ -307,7 +433,7 @@ def test_display_is_preserved_when_present_on_chat_and_control_projections() -> 
     "expires_at": 123,
     "tool_name": "read_cells",
     "tool_input": {"range": "A1:B2"},
-    "display": {"label": "Reading cells", "detail": "A1:B2"},
+    "display": {"label": "Read cells", "detail": "A1:B2"},
     "run_id": "run-1",
     "control_run_id": "run-1",
     "future_only": "strip",
@@ -316,14 +442,14 @@ def test_display_is_preserved_when_present_on_chat_and_control_projections() -> 
   assert adapt_event(tool_call_start, 1) == {
     "type": "tool_call_start",
     "tool_call_id": "toolu_1",
-    "tool_name": "get_metric",
+    "tool_name": "read_line_item",
     "tool_input": {"ticker": "MSFT"},
     "display": display,
   }
   assert adapt_control_event(tool_call_start, 1) == {
     "type": "tool_call_start",
     "tool_call_id": "toolu_1",
-    "tool_name": "get_metric",
+    "tool_name": "read_line_item",
     "tool_input": {"ticker": "MSFT"},
     "display": display,
     "run_id": "run-1",
@@ -337,7 +463,7 @@ def test_display_is_preserved_when_present_on_chat_and_control_projections() -> 
     "expires_at": 123,
     "tool_name": "read_cells",
     "tool_input": {"range": "A1:B2"},
-    "display": {"label": "Reading cells", "detail": "A1:B2"},
+    "display": {"label": "Read cells", "detail": "A1:B2"},
   }
   assert adapt_control_event(tool_execute_request, 1) == {
     "type": "tool_execute_request",
@@ -346,7 +472,7 @@ def test_display_is_preserved_when_present_on_chat_and_control_projections() -> 
     "expires_at": 123,
     "tool_name": "read_cells",
     "tool_input": {"range": "A1:B2"},
-    "display": {"label": "Reading cells", "detail": "A1:B2"},
+    "display": {"label": "Read cells", "detail": "A1:B2"},
     "run_id": "run-1",
     "control_run_id": "run-1",
   }
@@ -389,7 +515,7 @@ def test_absent_display_keeps_existing_projection_shape() -> None:
   }
 
 
-def test_clean_emission_sites_stamp_display_from_redacted_input() -> None:
+def _memory_write_tool_call_start(tool_definitions: list[dict[str, Any]]) -> dict[str, Any]:
   raw_input = {
     "file": "secret.txt",
     "mode": "append",
@@ -500,6 +626,7 @@ def test_clean_emission_sites_stamp_display_from_redacted_input() -> None:
       return False
 
   runner = AgentRunner(
+    get_tool_definitions=lambda: tool_definitions,
     event_log=EventLog(session_id="display-redaction"),
     dispatcher=_Dispatcher(),  # type: ignore[arg-type]
     session_id="display-redaction",
@@ -527,6 +654,55 @@ def test_clean_emission_sites_stamp_display_from_redacted_input() -> None:
   )
   serialized = str(start)
   assert start["tool_input"] == redacted_input
-  assert start["display"] == resolve_display("memory_write", redacted_input)
   assert "raw secret" not in serialized
   assert "secret.txt" not in serialized
+  return start
+
+
+def test_tool_call_start_display_reads_the_title_the_tool_surface_declares() -> None:
+  start = _memory_write_tool_call_start(_titled("memory_write", "Write memory file"))
+
+  assert start["display"] == {"label": "Write memory file", "detail": "<redacted> - append"}
+
+
+def test_tool_call_start_has_no_display_when_the_surface_declares_no_title() -> None:
+  start = _memory_write_tool_call_start(_titled("memory_write", None))
+
+  assert "display" not in start
+
+
+def test_enrich_display_from_result_reads_producer_line_label_only() -> None:
+  dash_base = {"label": "Read statement line item", "detail": "PCTY - FY2022..FY2026"}
+  enriched_dash = enrich_display_from_result(
+    dash_base,
+    "mcp__edgar-parser-mcp__read_line_item",
+    {"lines": [{"line": "us-gaap:Revenues", "label": "Recurring and other revenue"}]},
+  )
+  assert enriched_dash == {
+    "label": "Read statement line item",
+    "detail": "PCTY - Recurring and other revenue - FY2022..FY2026",
+  }
+
+  dot_base = {"label": "Read statement line item", "detail": "PCTY · Q1 FY2026"}
+  enriched_dot = enrich_display_from_result(
+    dot_base,
+    "read_line_item",
+    {"lines": [{"line": "us-gaap:NetIncomeLoss", "label": "Net income"}]},
+  )
+  assert enriched_dot == {
+    "label": "Read statement line item",
+    "detail": "PCTY · Net income · Q1 FY2026",
+  }
+
+  # Never guesses from line handle when producer supplies no label.
+  assert enrich_display_from_result(
+    dash_base,
+    "read_line_item",
+    {"lines": [{"line": "us-gaap:WeightedAverageNumberOfDilutedSharesOutstanding"}]},
+  ) is None
+  # Non-line-item tools emit no redundant completion display.
+  assert enrich_display_from_result(
+    {"label": "Read filing", "detail": "PCTY"},
+    "get_filing_sections",
+    {"lines": [{"label": "Revenue"}]},
+  ) is None

@@ -11,6 +11,10 @@ from typing import Any
 
 MAX_FRAME_BYTES = 2 * 1024 * 1024
 MAX_CELL_BYTES = 64 * 1024 * 1024
+# At most this many computed figures a cell wrote are declared on its record,
+# in print order, with a count of the rest. Each becomes one line the model
+# reads, so the bound keeps a cell's citation block a few kilobytes.
+MAX_CELL_FIGURES = 60
 
 _MIB = 1024 * 1024
 

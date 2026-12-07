@@ -3,28 +3,54 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from agent_gateway.direct_turn import DirectTurnBusyError, open_direct_turn
+from agent_gateway.direct_turn import (
+  DirectTurnBusyError,
+  DirectTurnClaimLostError,
+  DirectTurnError,
+  DirectTurnSessionRetiredError,
+  compose_session_runtime,
+  open_direct_turn,
+)
+from agent_gateway.event_log import EventLog
+from agent_gateway.runner import AgentRunner
+from agent_gateway.session import (
+  GatewaySession,
+  SessionLife,
+  SessionStream,
+  SlotAttachedOutcome,
+  SlotReservedOutcome,
+)
+from gateway_test_support.approval_policy_test_support import tenant_approval_store
 
 
 @pytest.fixture
 def direct_setup():
-  previous = SimpleNamespace(is_running=False)
-  session = SimpleNamespace(
-    session_id="direct-test", created_at=1, channel="test",
-    active_turn=previous, stream_active=False,
-    dispatch_scope={"previous": True}, run_context=object(),
+  previous_log = EventLog(session_id="direct-test")
+  previous_log.append({"type": "stream_complete", "terminal_disposition": "completed"})
+  previous = SessionStream(event_log=previous_log, runner_task=None)
+  session = GatewaySession(
+    session_id="direct-test",
+    api_key_hash="hash",
+    created_at=1,
+    expires_at=3700,
+    user_id="direct-owner",
+    owner_user_id="direct-owner",
+    channel="test",
+    dispatch_scope={"previous": True},
+    run_context=None,
+    approval_store=tenant_approval_store(),
+    last_replayable_turn=previous,
   )
   dispatcher = SimpleNamespace(
     run_context=object(), approval_store=object(),
     bind_research_file_activity_owner=Mock(),
   )
-  runner = SimpleNamespace(
-    dispatcher=dispatcher, ensure_research_file_activity=Mock(),
-    _release_write_lease=Mock(),
-    release_research_file_activity_lease_if_owned=Mock(),
-    _agent_session_log=object(), _prepare_run_durable_context=AsyncMock(),
-  )
-  session._gateway_dispatcher_deps = SimpleNamespace(approval_store=dispatcher.approval_store)
+  # Specced from the real runner: a renamed lifecycle member is absent here too,
+  # so the direct turn fails these tests instead of passing on a copied name.
+  runner = Mock(spec=AgentRunner)
+  runner.dispatcher = dispatcher
+  runner._agent_session_log = object()
+  setattr(session, "_gateway_dispatcher_deps", SimpleNamespace(approval_store=dispatcher.approval_store))
   runtime = SimpleNamespace(
     build_runner=Mock(return_value=runner), on_disconnect=AsyncMock(),
     system_prompt="system",
@@ -47,15 +73,23 @@ def opening(setup, **kwargs):
   )
 
 
+def composing(setup, **kwargs):
+  return compose_session_runtime(
+    setup.session, app_state=setup.state, request_id="request-test",
+    prepare_turn_fn=setup.prepare, build_runtime_fn=setup.build, **kwargs,
+  )
+
+
 @pytest.mark.asyncio
 async def test_claimed_turn_binds_and_restores(direct_setup):
   s = direct_setup
   async with opening(s, context={"dispatch_scope": {"new": True}}) as turn:
     active = s.session.active_turn
+    assert active is not None
     assert active is not s.previous
     assert active.runtime_owner is s.runner
-    assert active.attached.is_set()
-    assert s.session.stream_active
+    assert s.session.turn_phase() == "answering"
+    assert s.session.replayable_turn() is s.previous
     assert s.session.run_context is s.dispatcher.run_context
     assert s.session.dispatch_scope == {"new": True}
     assert turn.session is s.session
@@ -66,8 +100,9 @@ async def test_claimed_turn_binds_and_restores(direct_setup):
     assert turn.approval_store is s.dispatcher.approval_store
     assert active.event_log is turn.event_log
     assert turn.event_log.defer_terminal_close
-  assert s.session.active_turn is s.previous
-  assert s.session.stream_active is False
+  assert s.session.active_turn is None
+  assert s.session.turn_phase() == "idle"
+  assert s.session.replayable_turn() is s.previous
   assert active.settled.is_set()
   s.runtime.on_disconnect.assert_awaited_once()
   s.runner._release_write_lease.assert_called_once()
@@ -75,34 +110,35 @@ async def test_claimed_turn_binds_and_restores(direct_setup):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("busy_field", ["active", "stream"])
-async def test_busy_refuses_before_preparation(direct_setup, busy_field):
+@pytest.mark.parametrize("busy_mode", ["reserved", "attached"])
+async def test_busy_refuses_before_preparation(direct_setup, busy_mode):
   s = direct_setup
-  if busy_field == "active":
-    s.previous.is_running = True
-  else:
-    s.session.stream_active = True
+  res = s.session.reserve_turn("chat")
+  assert isinstance(res, SlotReservedOutcome)
+  if busy_mode == "attached":
+    assert isinstance(s.session.attach_turn(res.claim, s.previous), SlotAttachedOutcome)
   with pytest.raises(DirectTurnBusyError, match="^A turn is already running on this session$"):
     async with opening(s):
       pytest.fail("busy session admitted")
   s.prepare.assert_not_called()
   s.build.assert_not_called()
-  assert s.session.active_turn is s.previous
+  if busy_mode == "attached":
+    assert s.session.active_turn is s.previous
 
 
 @pytest.mark.asyncio
 async def test_unclaimed_preserves_session_state_even_when_busy(direct_setup):
   s = direct_setup
-  s.previous.is_running = True
-  s.session.stream_active = True
+  res = s.session.reserve_turn("chat")
+  assert isinstance(res, SlotReservedOutcome)
+  assert isinstance(s.session.attach_turn(res.claim, s.previous), SlotAttachedOutcome)
   scope, run_context = s.session.dispatch_scope, s.session.run_context
-  async with opening(s, claim_active_turn=False, context={"dispatch_scope": {"new": True}}):
+  async with composing(s, context={"dispatch_scope": {"new": True}}):
     assert s.session.active_turn is s.previous
-    assert s.session.stream_active is True
+    assert s.session.turn_phase() == "settling"
     assert s.session.dispatch_scope is scope
     assert s.session.run_context is run_context
   assert s.session.active_turn is s.previous
-  assert s.session.stream_active is True
   assert s.session.dispatch_scope is scope
   assert s.session.run_context is run_context
   s.runtime.on_disconnect.assert_awaited_once()
@@ -112,7 +148,8 @@ async def test_unclaimed_preserves_session_state_even_when_busy(direct_setup):
 @pytest.mark.parametrize("claim", [True, False])
 async def test_only_a_claimed_composition_asks_the_build_to_capture_the_turn(direct_setup, claim):
   s = direct_setup
-  async with opening(s, claim_active_turn=claim):
+  cm = opening(s) if claim else composing(s)
+  async with cm:
     pass
   assert s.prepare.call_args.args[1].claims_turn is claim
 
@@ -132,8 +169,9 @@ async def test_failures_release_and_restore(direct_setup, failure):
     async with opening(s):
       if failure == "body":
         raise RuntimeError("body")
-  assert s.session.active_turn is s.previous
-  assert s.session.stream_active is False
+  assert s.session.active_turn is None
+  assert s.session.turn_phase() == "idle"
+  assert s.session.replayable_turn() is s.previous
   if failure not in {"prepare", "build"}:
     s.runtime.on_disconnect.assert_awaited_once()
   if failure not in {"prepare", "build", "runner"}:
@@ -189,23 +227,9 @@ async def test_durable_nonawaitable_releases_lifecycle(direct_setup):
   with pytest.raises(TypeError, match="durable run preparation returned a non-awaitable"):
     async with opening(s, prepare_durable_context=True):
       pytest.fail("invalid durable preparation admitted")
-  assert s.session.active_turn is s.previous
+  assert s.session.active_turn is None
   s.runtime.on_disconnect.assert_awaited_once()
   s.runner._release_write_lease.assert_called_once()
-
-
-@pytest.mark.asyncio
-async def test_replacement_turn_is_not_overwritten(direct_setup):
-  s = direct_setup
-  replacement = object()
-  async with opening(s) as turn:
-    active = s.session.active_turn
-    s.session.active_turn = replacement
-    s.session.stream_active = True
-  assert s.session.active_turn is replacement
-  assert s.session.stream_active is True
-  assert active.settled.is_set()
-  assert turn.event_log.append({"type": "after_close"}) is None
 
 
 @pytest.mark.asyncio
@@ -219,8 +243,8 @@ async def test_cancellation_releases_lifecycle(direct_setup):
     async with opening(s) as turn:
       active = s.session.active_turn
       raise asyncio.CancelledError()
-  assert s.session.active_turn is s.previous
-  assert s.session.stream_active is False
+  assert s.session.active_turn is None
+  assert s.session.turn_phase() == "idle"
   assert active is not None
   assert turn is not None
   assert active.settled.is_set()
@@ -228,3 +252,57 @@ async def test_cancellation_releases_lifecycle(direct_setup):
   s.runtime.on_disconnect.assert_awaited_once()
   s.runner._release_write_lease.assert_called_once()
   s.runner.release_research_file_activity_lease_if_owned.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("member", ["_release_write_lease", "release_research_file_activity_lease_if_owned"])
+async def test_a_runner_without_a_release_member_fails_the_turn(direct_setup, member):
+  s = direct_setup
+  delattr(s.runner, member)
+  with pytest.raises(AttributeError, match=member):
+    async with opening(s):
+      pass
+  assert s.session.active_turn is None
+  assert s.session.turn_phase() == "idle"
+
+
+@pytest.mark.asyncio
+async def test_a_runner_without_durable_preparation_fails_the_turn(direct_setup):
+  s = direct_setup
+  del s.runner._prepare_run_durable_context
+  with pytest.raises(AttributeError, match="_prepare_run_durable_context"):
+    async with opening(s, prepare_durable_context=True):
+      pytest.fail("a turn without its durable run context was admitted")
+  assert s.session.active_turn is None
+
+
+@pytest.mark.asyncio
+async def test_retired_session_raises_distinct_retired_error(direct_setup):
+  s = direct_setup
+  s.session.life = SessionLife.RETIRING
+  s.session._retire_slot()
+  with pytest.raises(DirectTurnSessionRetiredError) as exc_info:
+    async with opening(s):
+      pytest.fail("retiring session admitted direct turn")
+  assert isinstance(exc_info.value, DirectTurnError)
+  assert not isinstance(exc_info.value, DirectTurnBusyError)
+  s.prepare.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_revoked_claim_during_prepare_raises_distinct_claim_lost_error(direct_setup):
+  s = direct_setup
+
+  def _retire_during_prepare(*args, **kwargs):
+    s.session.life = SessionLife.RETIRING
+    s.session._retire_slot()
+    return s.prepared
+
+  s.prepare.side_effect = _retire_during_prepare
+  with pytest.raises(DirectTurnClaimLostError) as exc_info:
+    async with opening(s):
+      pytest.fail("revoked reservation admitted direct turn")
+  assert isinstance(exc_info.value, DirectTurnError)
+  assert not isinstance(exc_info.value, DirectTurnBusyError)
+  assert s.session.active_turn is None
+  s.runtime.on_disconnect.assert_not_awaited()

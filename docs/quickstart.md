@@ -53,10 +53,11 @@ agent init my-agent
 cd my-agent
 ```
 
-This creates `agent.yaml`, `agent.py`, a callable `skills/general.md`, an
-`outputs/` directory, and a `skill_state.json` path for skills that emit
-`## STATE_UPDATE_JSON`. The default project runs on `127.0.0.1:8000` with API
-routes under `/api`.
+This creates `agent.yaml`, `agent.py`, `README.md`, and an `outputs/`
+directory. The default project runs on `127.0.0.1:8000` with API routes under
+`/api`; it does not enable skills. To enable them, configure `skills_dir`,
+`agent_type`, and `tool_answerer: module:callable`, naming your application's
+zero-argument tool-answerer factory. `agent run` loads that declared factory.
 
 ## 4. Run It
 

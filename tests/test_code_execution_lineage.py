@@ -200,7 +200,7 @@ def test_a_second_call_in_a_later_cell_ledgers_its_own_sources_only(tmp_path: Pa
       second = await _cell(dispatcher, "cell-2", f"""
         rate = hank.call({FRED_SERIES!r}, series_id="UNRATE", tail={_MONTHS})
         spread = cpi["observations"][-1]["value"] - rate["observations"][-1]["value"]
-        assert type(spread) is float
+        assert isinstance(spread, float) and type(spread).__name__ == "float"
       """)
       assert [source["key_fields"] for source in first["sources"]] == [{"series_id": "CPIAUCSL"}]
       assert [source["key_fields"] for source in second["sources"]] == [{"series_id": "UNRATE"}]

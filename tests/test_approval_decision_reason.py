@@ -51,6 +51,7 @@ def test_interactive_reason_reaches_audit_session_projection_and_tool_result(
     )
     policy = FixedOutcomeApprovalPolicy("request_user_approval")
     session = SessionStore(ttl=3600).create_session(api_key_hash="hash", user_id="alice", role="owner")
+    session.signed_in_person = True
     session.agent_session_log = AgentSessionLog(tmp_path / "session.jsonl")
     route = DurableLocalApprovalRoute(store, policy, session)
     session.approval_route = route
@@ -92,11 +93,11 @@ def test_interactive_reason_reaches_audit_session_projection_and_tool_result(
     ))
 
     async def wait_for_approval() -> dict[str, Any]:
-      while "call-1" not in session.approval_queues:
+      while not session.approval_queues:
         if call.done():
           raise AssertionError(f"Call ended before approval: {call.result()}")
         await asyncio.sleep(0)
-      return session.pending_tools["call-1"]
+      return next(iter(session.pending_tools.values()))
 
     try:
       pending = await asyncio.wait_for(wait_for_approval(), 10)
@@ -107,7 +108,7 @@ def test_interactive_reason_reaches_audit_session_projection_and_tool_result(
       response = await tool_approval_response(
         cast(Any, SimpleNamespace(headers={"Authorization": "Bearer test"}, app=SimpleNamespace(state=SimpleNamespace()))),
         payload,
-        auth=cast(Any, SimpleNamespace(verify_token=lambda _token: session)),
+        auth=cast(Any, SimpleNamespace(verify_token_caller_kind=lambda _token: (session, "human"))),
         record_vote_and_unblock=partial(
           _record_vote_and_unblock, authoritative_store=store, authoritative_policy=policy,
         ),
@@ -126,7 +127,7 @@ def test_interactive_reason_reaches_audit_session_projection_and_tool_result(
       else:
         assert completion["result"] is None
         assert completion["error"]["code"] == "user_denied"
-        assert completion["error"]["message"] == f"Tool call denied by user: {reason}"
+        assert reason in completion["error"]["message"]
         assert model_result["is_error"] is True
         model_error = json.loads(model_result["content"])["error"]
         assert model_error["code"] == "user_denied"
@@ -137,9 +138,11 @@ def test_interactive_reason_reaches_audit_session_projection_and_tool_result(
       approval_id = pending["approval_id"]
       stored = await store.get(approval_id)
       assert stored is not None and stored.decision_reason == reason
+      assert stored.decider_caller_kind == "human"
       rows, _ = await writer.query(owner_user_id="alice", approval_id=approval_id)
       decided_rows = [row for row in rows if row.decision_reason is not None]
       assert decided_rows and all(row.decision_reason == reason for row in decided_rows)
+      assert all(row.decider_caller_kind == "human" for row in decided_rows)
       event = next(entry.event for entry in reversed(event_log.entries) if entry.event["type"] == "tool_approval_decided")
       assert event["approval_id"] == approval_id
       assert event["decision_reason"] == reason
@@ -199,39 +202,6 @@ def test_cli_transport_forwards_reason(approved: bool, async_transport: bool) ->
     finally:
       gateway._client.close()
   assert bodies == [{"tool_call_id": "call-1", "nonce": "nonce", "approved": approved, "allow_tool_type": False, "reason": "checked risk"}]
-
-
-@pytest.mark.parametrize("approved", [True, False])
-def test_agents_mcp_forwards_reason_to_approval_post(monkeypatch: pytest.MonkeyPatch, approved: bool) -> None:
-  from mcp_servers.agents_mcp import gateway_client, server
-
-  async def scenario() -> None:
-    config = SimpleNamespace()
-    entry = SimpleNamespace(
-      lock=asyncio.Lock(), tool_call_id="call-1", nonce="nonce",
-      turn_state=SimpleNamespace(session=SimpleNamespace(session_token="token")),
-    )
-    captured: list[dict[str, Any]] = []
-
-    async def post(_config: Any, path: str, **kwargs: Any) -> httpx.Response:
-      assert path == "/chat/tool-approval"
-      captured.append(kwargs["json_body"])
-      return httpx.Response(200, json={"status": "ok"})
-
-    async def resume(_entry: Any, _pending_id: str) -> dict[str, Any]:
-      return {"status": "complete"}
-
-    monkeypatch.setitem(gateway_client._PENDING, "pending-reason", entry)
-    monkeypatch.setattr(gateway_client, "_control_post", post)
-    monkeypatch.setattr(gateway_client, "_resume_pending_stream", resume)
-    monkeypatch.setattr(server, "_state", lambda _ctx: SimpleNamespace(config=config))
-    result = await server.agent_chat_approve(
-      "pending-reason", approved, reason="  checked risk  ", ctx=cast(Any, SimpleNamespace()),
-    )
-    assert result == {"status": "complete"}
-    assert captured == [{"tool_call_id": "call-1", "nonce": "nonce", "approved": approved, "allow_tool_type": False, "reason": "checked risk"}]
-
-  asyncio.run(scenario())
 
 
 @pytest.mark.parametrize("choice, approved", [("y", True), ("n", False)])

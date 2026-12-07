@@ -732,3 +732,49 @@ def test_logical_server_request_starts_only_the_physical_transport(
 
   assert connected == ["fmp-mcp"]
   assert manager.get_startup_diagnostics() == {}
+
+
+def test_withheld_alias_source_withholds_the_alias_and_is_reported() -> None:
+  manager = _manager()
+  manager._servers["other-mcp"] = mcp_client_module._ServerState(
+    name="other-mcp",
+    session=_UnusedMcpSession(),
+    exit_contexts=[],
+    tool_definitions=[
+      {
+        "name": "fmp_search",
+        "description": "Second provider of the alias source.",
+        "input_schema": {"type": "object", "properties": {}},
+      }
+    ],
+    tool_names={"fmp_search"},
+    tool_prefix="",
+    config=None,
+  )
+  alias_names = set(ALIASES)
+
+  manager._apply_collision_filtering(
+    policy_server_for_tool=lambda tool_name: (
+      "market-data-mcp" if tool_name in alias_names else "fmp-mcp"
+    )
+  )
+
+  exposed = {definition["name"] for definition in manager._tool_definitions}
+  assert "fmp_search" not in exposed
+  assert "search_companies" not in exposed
+  assert "fetch_company_profile" in exposed
+  reported = {
+    entry["name"]: entry["servers"]
+    for entry in manager.get_duplicate_tool_names()
+  }
+  assert reported["fmp_search"] == ["fmp-mcp", "other-mcp"]
+  assert reported["search_companies"] == ["fmp-mcp", "other-mcp"]
+
+
+def test_shutdown_clears_withheld_duplicate_tool_names() -> None:
+  manager = _manager()
+  manager._duplicate_tool_names = {"shared": ("a-mcp", "b-mcp")}
+
+  asyncio.run(manager.shutdown())
+
+  assert manager.get_duplicate_tool_names() == []

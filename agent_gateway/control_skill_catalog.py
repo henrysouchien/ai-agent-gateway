@@ -58,12 +58,27 @@ def _snapshot_text_sequence(value: object, *, field_name: str) -> tuple[str, ...
 
 
 @dataclass(frozen=True, slots=True)
+class ControlSkillLaunchRefusal:
+  """The launcher's own refusal of every launch of one skill: its code and sentence."""
+
+  code: str
+  message: str
+
+  def __post_init__(self) -> None:
+    _require_text(self.code, field_name="launch_refusal code")
+    _require_text(self.message, field_name="launch_refusal message")
+
+
+@dataclass(frozen=True, slots=True)
 class ControlSkillSummary:
   """Exact immutable metadata exposed by the control skill wire.
 
   ``catalog`` reports whether a skill is advertised in the listing.  It is a
   reported fact, not a precondition of this record: a skill withheld from the
   listing still has a launch verdict, and the control plane reads it here.
+  ``launch_refusal`` is the refusal the launcher gives every launch of the
+  skill, when the adapter derives one; a record carrying it reports
+  ``can_launch`` false.
   """
 
   name: str
@@ -79,7 +94,7 @@ class ControlSkillSummary:
   persist_state: bool
   typed_contract: str | None
   catalog: bool
-  profiles: tuple[str, ...]
+  profiles: tuple[str, ...] | None
   modes: tuple[str, ...]
   outputs: tuple[str, ...]
   action_class: str
@@ -88,6 +103,7 @@ class ControlSkillSummary:
   credential_requirements: tuple[str, ...]
   schedule_eligible: bool
   can_launch: bool
+  launch_refusal: ControlSkillLaunchRefusal | None
   can_schedule: bool
   blocked_reason: str | None
   path: str
@@ -120,9 +136,15 @@ class ControlSkillSummary:
         raise TypeError(f"{field_name} must be an exact bool")
     if self.typed_contract is not None and type(self.typed_contract) is not str:
       raise TypeError("typed_contract must be None or an exact str")
+    if self.launch_refusal is not None:
+      if type(self.launch_refusal) is not ControlSkillLaunchRefusal:
+        raise TypeError(
+          "launch_refusal must be None or an exact ControlSkillLaunchRefusal"
+        )
+      if self.can_launch:
+        raise ValueError("launch_refusal requires can_launch to be false")
     for field_name in (
       "required_context",
-      "profiles",
       "modes",
       "outputs",
       "tier_availability",
@@ -135,6 +157,12 @@ class ControlSkillSummary:
           getattr(self, field_name),
           field_name=field_name,
         ),
+      )
+    if self.profiles is not None:
+      object.__setattr__(
+        self,
+        "profiles",
+        _snapshot_text_sequence(self.profiles, field_name="profiles"),
       )
 
 
@@ -154,13 +182,17 @@ class ControlSkillCatalog(Protocol):
   """The control plane's read side over one adapter's skill definitions.
 
   ``list_skills`` is the advertised subset — what an operator browses.
-  ``resolve_skill`` answers for every skill the adapter defines, advertised
-  or not, because dispatch admission asks it before a run id is charged;
-  a catalog that hid a launchable skill from the question would charge the
-  run and let the child fail anonymously.
+  Advertising is not admission: dispatch launches any skill the adapter
+  defines, so ``list_unlisted_skill_names`` names every defined skill the
+  listing withholds (``catalog: false``), and the listing says why each is
+  absent rather than hiding a launchable skill. ``resolve_skill`` answers for
+  every skill the adapter defines, advertised or not, so an operator reads a
+  withheld skill's launch verdict before dispatching it.
   """
 
   def list_skills(self) -> tuple[ControlSkillSummary, ...]: ...
+
+  def list_unlisted_skill_names(self) -> tuple[str, ...]: ...
 
   def resolve_skill(self, selector: object) -> ControlSkillDetail: ...
 
@@ -186,6 +218,7 @@ class ControlSkillUnavailableError(LookupError):
 __all__ = [
   "ControlSkillCatalog",
   "ControlSkillDetail",
+  "ControlSkillLaunchRefusal",
   "ControlSkillSummary",
   "ControlSkillUnavailableCode",
   "ControlSkillUnavailableError",

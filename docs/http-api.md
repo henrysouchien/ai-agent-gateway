@@ -351,6 +351,18 @@ curl -s http://127.0.0.1:8000/api/chat/tool-result \
 
 Approve or deny a tool call after receiving a `tool_approval_request` SSE event.
 
+Only a human caller decides. The route reads the caller kind of the bearer it is given and answers 403
+otherwise, recording nothing: `code: "approval_requires_human_caller"` for an agent's bearer (the
+delegated tool-callback bearer a tool server is handed, a session opened on the `mcp` channel, a
+dispatched run's own session) and `code: "caller_kind_unresolved"` for a session no door classified.
+A key is access only. With a credentials resolver, a session's caller kind is minted at `/api/chat/init`
+(and at the control session door) as `human` exactly when the resolver states the person's presence
+(`ResolverResult.signed_in_person`, a verified web subject assertion), else `agent`: a session opened
+with a plain key on any channel can neither approve nor deny. A session rebuilt after a gateway restart
+never carries a recorded `human` and comes back `agent`. With no credentials resolver configured every
+session is minted `agent`, whatever channel the caller sends, so such a gateway can neither approve nor
+deny; a decision needs a resolver that states the person's presence.
+
 Headers:
 
 - `Authorization: Bearer <session_token>`
@@ -406,6 +418,18 @@ The control decision route keeps its control-session, tenant, channel/delegation
 and decision-role policy. Its run address likewise does not replace the
 canonical tenant-bound approval and original parked job.
 
+A vote on a pending ask of an autonomous run is answered by that run's state, at
+this route and at `POST /api/control/runs/{run_id}/approvals/{approval_id}`, and
+records no vote unless the run takes decisions. A run that takes decisions (running,
+or parked on the ask) gets the vote as above. A run that has ended has no process
+left to receive it: the gateway runs the registry's ended-run close and answers
+200 with the denial it stored (`approval.state: "denied"`, `approval.decision_reason`
+`run_ended` or `run_cancelled`), `outcome: "already_decided"` for a deny vote and
+`"conflict"` for an approve vote, `state_unchanged: true`, and no `continuation`.
+If the close could not close the ask the answer is 503 (`error`, `approval_id`,
+`run_id`) and the ask stays pending; a later vote runs the close again. A run that
+has neither ended nor takes decisions answers 409 `Autonomous run is not running`.
+
 Example:
 
 ```bash
@@ -419,6 +443,69 @@ curl -s http://127.0.0.1:8000/api/chat/tool-approval \
     "allow_tool_type":false
   }'
 ```
+
+### GET /api/approval-policy, PUT /api/approval-policy
+
+The caller's own `approval_policy`: how often that user is asked about writes that are not live
+orders, on every channel. It is one row per tenant in the approval store; a tenant with no row reads
+the packaged default `approve_all`. Any session bearer of the tenant (chat or control) may read it.
+
+`PUT` body: `{"approval_policy": "approve_all" | "ask_all"}`; an unknown mode is 422. Only a human
+caller may set it: an agent's bearer is refused 403 `approval_requires_human_caller` and a session
+no door classified 403 `caller_kind_unresolved`, and nothing is written. A write is recorded in the
+approval audit with who, when and from which channel, and is in force at that user's next turn;
+a run already launched keeps the value it launched with.
+
+Response (both methods), `Cache-Control: private, no-store`:
+
+```json
+{"approval_policy": "ask_all", "is_default": false, "set_at": "2026-11-11T07:20:02.228385+00:00", "set_from_channel": "cli"}
+```
+
+`is_default` is `true`, and `set_at` and `set_from_channel` are `null`, for a tenant that never set it.
+A live order or a cancel asks under both modes.
+
+### POST /api/approvals/connections/codes, POST /api/approvals/connections/redeem, GET /api/approvals/connections, PATCH and DELETE /api/approvals/connections/{connection_id}
+
+The connection ceremony (Form C sections 3.2-3.3,
+`docs/design/a-person-connects-a-channel-and-keys-carry-no-holder-word-2026-11-12.md`): how a
+person connects a channel so that it can decide from there. The four web doors are person-session
+doors in the form of `POST /api/approvals/trade-decisions`: Risk's server calls them with the
+person's control-session bearer; a signed-claim request with no bearer is 401. They are not on
+Risk's browser-facing proxy allowlist. Every web door requires the session's `signed_in_person`;
+any other session is `403 {"code": "connection_requires_signed_in_person"}` and nothing is written.
+Every error body is `{"code": ...}` and never echoes a request value; every answer is
+`Cache-Control: private, no-store`.
+
+| Door | Body | Answer | Refusals |
+|---|---|---|---|
+| `POST /api/approvals/connections/codes` | `{"channel": "telegram"\|"discord"\|"excel"\|"cli", "level": "decides"\|"deny_only"}` (`level` optional, default `decides`) | `201 {"code", "channel", "level", "expires_at", "target": {"email"}, "caveat"}` | `422 malformed_connection_request`; `429 too_many_open_codes` (more than 5 unexpired for the person); `503 keeper_not_ready` |
+| `POST /api/approvals/connections/redeem` | `{"code", "subject_display"}` (`subject_display` optional, default `"terminal"`; requires a `cli` session bearer) | `201 {"connection_id", "credential", "channel": "cli", "subject_display", "level", "created_at", "revoked_at": null, "target": {"email"}, "caveat"}` | `403 code_wrong_channel` or `code_wrong_person`; `404 unknown_code`; `409 code_consumed` or `already_connected`; `410 code_expired`; `422 malformed_connection_request`; `503 keeper_not_ready` |
+| `GET /api/approvals/connections` | none | `200 {"connections": [{"connection_id", "channel", "subject_display", "level", "created_at", "revoked_at"}], "open_codes": [{"channel", "level", "expires_at"}]}` | `503 keeper_not_ready` |
+| `PATCH /api/approvals/connections/{connection_id}` | `{"level": "decides"\|"deny_only"}` | `200` the connection | `404 unknown_connection` (absent, another person's, or revoked); `422 malformed_connection_request` |
+| `DELETE /api/approvals/connections/{connection_id}` | none | `200` the connection, with `revoked_at` set; idempotent | `404 unknown_connection` |
+
+- The code is 128 bits from the system CSPRNG, shown once as 26 base32 characters (case-insensitive;
+  spaces and dashes are ignored when it is read back), stored only as its sha256, single use, valid
+  for 10 minutes, and bound to the person and the channel. `open_codes` never carries a code.
+- `caveat` is Henry's wording (henry-items 329) for `excel` and `cli`, for the page to show before
+  the person creates the code, and `null` for the other channels. `target.email` is the session
+  user's email.
+- The person is the session's owner, never the body. The record is the keeper's own file, keyed by
+  the person's Risk user id and deployment-wide, so a connection reaches an ask in any of the
+  person's placements. A keeper that predates the operations answers `503 keeper_not_ready`.
+- In a placed deployment the router sends the keeper's single-use presence grant for the request in the `X-Hank-Presence-Grant` header of the three web writing doors; the keeper refuses a mint, a level change or a revoke without a grant minted for that exact request (`403 connection_requires_signed_in_person`). An unplaced gateway needs none.
+- Terminal redemption (`POST /api/approvals/connections/redeem`, called by `hank connect <code>`)
+  spends a `cli` code bound to the caller's person and mints a 128-bit terminal credential (32 hex
+  characters, returned once and stored only as its sha256 in `person_connections.subject`, saved in
+  `~/.cache/<namespace>/terminal_connection.json`). On `POST /api/chat/init` (and `/control/session`
+  on channel `cli`), presenting `X-Hank-Connection-Credential` binds `GatewaySession.connection_id`
+  and `connection_level` when the connection is live (`caller_kind = "human"` at `decides`;
+  an unknown, revoked or omitted credential leaves the session an `agent`). Telegram and Discord
+  redeem at the edge's endpoints (`connection.redeem`), and the pane through its Google step.
+- A connection decides only at the vote: the store re-checks it live at every vote and setting write
+  (`403 connection_not_live` for one revoked while its session is open), and a `deny_only` connection
+  lists asks and denies but never approves, its caller kind staying `agent`.
 
 ### GET /api/health
 
@@ -529,8 +616,11 @@ artifact reads.
 ### Control plane
 
 `create_gateway_app()` also mounts the authenticated `/api/control` surface.
-It owns control sessions, profiles, skills, schedules, runs and continuations,
-batches, approvals, event streams, readable resources, artifacts, and health.
+It owns control sessions, profiles, skills, schedules, the signed-in user's tool
+settings (`/api/control/tool-settings`, kept in the store the application passes
+as `GatewayServerConfig.tool_settings_store_for`; without one it answers 503
+`tool_settings_store_not_configured`), runs and continuations, batches,
+approvals, event streams, readable resources, artifacts, and health.
 Dashboard, canvas, and HTML artifact routers are mounted under `/api` as well.
 Use the generated OpenAPI document for exact control-plane request and response
 models; those routes are intended for operator clients rather than the basic
@@ -807,6 +897,35 @@ Schema:
   "error": "RuntimeError: something failed"
 }
 ```
+
+A turn that a model provider's failure ended (a server error, a dropped
+connection, an error event inside the stream, a rejected request) carries
+typed fields, and `error` is the one sentence a person reads. The provider's
+own text is in the runtime log, not in the event:
+
+```json
+{
+  "type": "error",
+  "error": "The model provider for DeepSeek V4.1 Flash failed with a temporary error (HTTP 500), and this turn stopped after 4 attempts. The steps completed before it are saved in this session: send a message to continue from them.",
+  "code": "provider_failure",
+  "transient": true,
+  "attempts": 4,
+  "status_code": 500,
+  "work_retained": true
+}
+```
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `code` | string, optional | `provider_failure` when a provider failure ended the turn; absent on any other terminal error |
+| `transient` | boolean | With `code`: `true` when the transport retry policy classed the failure retryable or the provider declared a temporary status (408, 409, 429, 5xx), so the attempts below were its retries; `false` when the provider reported nothing temporary and the turn ended without a retry |
+| `attempts` | integer | With `code`: provider requests this turn made, the first included |
+| `status_code` | integer, optional | The HTTP status the provider gave, or the one its in-stream error code stands for |
+| `work_retained` | boolean | With `code`: `true` when the session replays its durable log into the next request, so the steps completed before the failure are kept and a new message continues from them. The sentence says so only then |
+
+A usage limit or a denied credential keeps its own text and ends through the
+`model_fallback` `outcome: "exhausted"` notice. Clients render `error` once: the
+`interrupted` record with `reason: "error"` that precedes it states nothing more.
 
 ### Tool Flow Events
 

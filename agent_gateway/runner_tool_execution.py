@@ -10,12 +10,14 @@ import json
 import logging
 from pathlib import Path
 import time
-from typing import AbstractSet, TYPE_CHECKING, Any, Callable, Dict, List, Mapping, Optional, Protocol, Sequence, Tuple
+from typing import AbstractSet, TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Mapping, Optional, Protocol, Sequence, Tuple, TypeVar
 
 from agent_workflow_contracts import AgentCompletionEnvelope, TaskResult
 
 from model_authority.spend_ledger import spend_context
+from hank_model_transport.spend_metering import ambient_spend_attrs
 
+from .session import run_attribution_spend_attrs
 from .artifact_readback import readback_artifact_ready_event
 from .runner_background_tasks import (
   _BACKGROUND_RESULT_ACK_RESULT_KEY,
@@ -25,6 +27,10 @@ from .runner_session_events import (
   build_tool_call_start_event as _build_tool_call_start_event,
 )
 from .runner_session_lifecycle import _runner_attr
+from .call_row_lane import NO_CALL_REPORT, CURRENT_INPUT_CALL
+from .code_execution._frame_reader import retain_session_tool_result
+from .code_execution._tool_defs import CODE_EXECUTION_TOOL_NAMES
+from .desk_save_wait import confirm_tool_save
 from hank_model_transport.policy_imports import role_policy_denies_tool
 from .runner_state import (
   ToolResultContext,
@@ -40,7 +46,6 @@ from .secret_boundary import (
   sanitization_failure_tool_input,
 )
 from .skill_context import current_skill
-from .tool_display import resolve_display
 from .tool_policy_registry import PreparedToolCall, ToolInputPreparationError
 from .tool_dispatcher_helpers import LocalToolHandler, ToolResult
 from .tool_dispatcher_approval_lifecycle import ApprovalPark
@@ -58,6 +63,7 @@ from .tool_dispatch_classification import (
   retry_decision,
 )
 from .tool_result_aging import INSTRUCTION_RESULT_TOOLS, build_aging_stub
+from .tool_display import enrich_display_from_result
 from .tool_result_compaction import (
   is_error_tool_result_entry,
   model_tool_result_max_chars,
@@ -80,6 +86,7 @@ if TYPE_CHECKING:
   from model_authority.bind import CapabilityBind
   from hank_model_transport.capability_execution import BoundCapabilityExecution
 
+  from .call_row_lane import CallReport, CallRowReporter
   from .approval_policy import RunContext
   from .approval_route import ApprovalRoute
   from .containment_settings import ContainmentSettings
@@ -95,13 +102,45 @@ if TYPE_CHECKING:
 
 
 log = logging.getLogger("agent_gateway.runner")
-_ACTIVE_SKILL_ALLOW_RESULT_KEY = "_active_skill_allow"
 _SKILL_RUN_ID_RESULT_KEY = "_skill_run_id"
 _READABLE_RESOURCE_SNAPSHOT_RESULT_KEY = "_readable_resource_snapshot"
 _READABLE_RESOURCE_MAX_CONTENT_BYTES = 2_000_000
 _CURRENT_PARENT_SKILL_RUN_ID: ContextVar[str | None] = ContextVar(
   "agent_gateway_parent_skill_run_id", default=None,
 )
+_T = TypeVar("_T")
+
+
+async def _await_through_cancel(
+  awaitable: Awaitable[_T],
+  held: asyncio.CancelledError | None = None,
+) -> tuple[_T, asyncio.CancelledError | None]:
+  """Run ``awaitable`` to its end even when this task is cancelled meanwhile.
+
+  A tool call whose dispatch returned is recorded whole: its completion on the
+  session log and on the turn's event log, never one without the other. A
+  cancel that arrives while that record is being written is held and returned
+  here (with ``held``, one the caller already holds); the caller re-raises it
+  once the record is written, so the stop still ends the run, one record later.
+
+  A stop is never lost: when ``awaitable`` fails while a cancel is held, the
+  held cancel is raised from that failure, so the run still ends as stopped
+  and its `run_error` record names the failure as the cause.
+  """
+  task = asyncio.ensure_future(awaitable)
+  while not task.done():
+    try:
+      await asyncio.wait({task})
+    except asyncio.CancelledError as exc:
+      held = held or exc
+  if held is not None and (task.cancelled() or task.exception() is not None):
+    failure = None if task.cancelled() else task.exception()
+    log.warning(
+      "Recording a returned tool call failed while a stop was held; the stop ends the run | exception_type=%s",
+      type(failure).__name__ if failure is not None else "CancelledError",
+    )
+    raise held from failure
+  return task.result(), held
 
 
 def current_parent_skill_run_id() -> str | None:
@@ -131,12 +170,11 @@ class ToolCallOutcome:
   extra_blocks: list[dict[str, Any]]
   load_servers: tuple[str, ...] = ()
   load_local_tools: tuple[str, ...] = ()
-  skill_allow_activated: bool = False
 
 
 class ApprovedBindingExecutor(Protocol):
   async def admit_approved_binding(
-    self, *, job_id: str, tool_call_id: str, nonce: str,
+    self, *, approval_id: str, job_id: str, tool_call_id: str, nonce: str,
   ) -> tuple[AdmittedApprovedBinding | None, dict[str, Any] | None]: ...
 
   async def execute_admitted_binding(
@@ -154,9 +192,6 @@ class AgentRunnerDispatcher(ApprovedBindingExecutor, Protocol):
 
   @property
   def mcp_client(self) -> Any: ...
-
-  @property
-  def allowed_mcp_tools_by_server(self) -> Mapping[str, AbstractSet[str]] | None: ...
 
   def bind_tool_definitions(
     self,
@@ -180,6 +215,7 @@ class AgentRunnerDispatcher(ApprovedBindingExecutor, Protocol):
   async def execute_approved_binding(
     self,
     *,
+    approval_id: str,
     job_id: str,
     tool_call_id: str,
     nonce: str,
@@ -202,6 +238,9 @@ class AgentRunnerDispatcher(ApprovedBindingExecutor, Protocol):
     local_handler_scopes: Mapping[
       str, Callable[[LocalToolHandler], LocalToolHandler]
     ] | None = None,
+    extra_local_handlers: Mapping[str, LocalToolHandler] | None = None,
+    excluded_tools: AbstractSet[str] | Sequence[str] | None = None,
+    call_gate: Callable[[str], Mapping[str, Any] | None] | None = None,
   ) -> AgentRunnerDispatcher: ...
 
   async def dispatch(
@@ -372,7 +411,8 @@ def _tool_excluded_error(
     "code": "tool_excluded",
     "message": (
       f"Tool '{tool_name}' is excluded by {_TOOL_EXCLUSION_OWNER_TEXT[owner]} "
-      "and is not available in this run."
+      "and is not available in this run, so it did not run; calling it again in "
+      "this run returns this same result. The run's other tools are unaffected."
     ),
     "data": data,
     "next_call": None,
@@ -409,14 +449,17 @@ def _readable_resource_event_from_snapshot(
   if not isinstance(content, str) or not content.strip():
     return _drop("content is missing or empty")
   content_bytes_payload = content.encode("utf-8")
-  if len(content_bytes_payload) > _READABLE_RESOURCE_MAX_CONTENT_BYTES:
-    return _drop("content exceeds the readable-resource byte bound")
   content_sha256 = snapshot.get("content_sha256")
   if not isinstance(content_sha256, str) or not content_sha256.strip():
     return _drop("content_sha256 is missing")
   normalized_sha256 = content_sha256.lower()
   if hashlib.sha256(content_bytes_payload).hexdigest() != normalized_sha256:
     return _drop("content_sha256 does not match the content")
+  content_bytes = snapshot.get("content_bytes")
+  if not isinstance(content_bytes, int) or isinstance(content_bytes, bool):
+    return _drop("content_bytes is not an int")
+  if content_bytes != len(content_bytes_payload):
+    return _drop("content_bytes does not match the encoded content length")
   source_path = snapshot.get("source_path")
   if not isinstance(source_path, str) or not source_path.strip():
     return _drop("source_path is missing")
@@ -431,6 +474,58 @@ def _readable_resource_event_from_snapshot(
   truncated = snapshot.get("truncated")
   if not isinstance(truncated, bool):
     return _drop("truncated is not a bool")
+
+  served_content = content
+  served_bytes = content_bytes
+  served_sha256 = normalized_sha256
+  served_truncated = truncated
+  spill_ref: str | None = None
+  spill_path: str | None = None
+  oversized_compacted = False
+  if len(content_bytes_payload) > _READABLE_RESOURCE_MAX_CONTENT_BYTES:
+    oversized_compacted = True
+    served_truncated = True
+    sink = getattr(runner, "_spill_dir_provider", None)
+    if sink is not None and spill_truncated_tool_results_enabled():
+      try:
+        publication = write_spill_set(
+          sink=sink,
+          tool_name=f"readable_resource_{tool_name}",
+          tool_use_id=tool_call_id,
+          content=content,
+          model_max_chars=min(_READABLE_RESOURCE_MAX_CONTENT_BYTES, 48_000),
+        )
+        spill_ref = publication.spill_ref
+        spill_path = publication.abspath
+      except Exception as exc:
+        log.warning(
+          "Failed to spill oversized readable-resource snapshot from tool %s (%s): %s",
+          tool_name,
+          tool_call_id,
+          exc,
+        )
+    notice = (
+      f"\n\n[readable resource compacted: full {content_bytes} bytes exceeded "
+      f"{_READABLE_RESOURCE_MAX_CONTENT_BYTES}-byte inline bound"
+      + (f"; full payload spilled at {spill_ref}" if spill_ref else "")
+      + "]"
+    )
+    notice_bytes = notice.encode("utf-8")
+    head_budget = max(1, _READABLE_RESOURCE_MAX_CONTENT_BYTES - len(notice_bytes))
+    head_text = content_bytes_payload[:head_budget].decode("utf-8", errors="ignore")
+    served_content = head_text + notice
+    served_payload = served_content.encode("utf-8")
+    served_bytes = len(served_payload)
+    served_sha256 = hashlib.sha256(served_payload).hexdigest()
+    log.warning(
+      "Compacted oversized readable-resource snapshot from tool %s (%s): full_bytes=%d served_bytes=%d spill_ref=%s",
+      tool_name,
+      tool_call_id,
+      content_bytes,
+      served_bytes,
+      spill_ref or "none",
+    )
+
   # An autonomous run's control id is the signed run context's request id, never an ambient
   # env name (the child env strips it). An interactive session's control run id is the
   # session id (readable_resources._chat_event_sources keys chat resources by it). An
@@ -443,11 +538,6 @@ def _readable_resource_event_from_snapshot(
   seed = "\0".join([control_run_id or "", tool_call_id, source_path, normalized_sha256])
   resource_id = f"rr:{hashlib.sha256(seed.encode('utf-8')).hexdigest()}"
   skill_run_id = str(getattr(runner, "_skill_run_id", "") or "").strip() or f"tool:{tool_call_id}"
-  content_bytes = snapshot.get("content_bytes")
-  if not isinstance(content_bytes, int) or isinstance(content_bytes, bool):
-    return _drop("content_bytes is not an int")
-  if content_bytes != len(content_bytes_payload):
-    return _drop("content_bytes does not match the encoded content length")
   event: dict[str, Any] = {
     "type": "readable_resource_ready",
     "resource_id": resource_id,
@@ -459,10 +549,10 @@ def _readable_resource_event_from_snapshot(
     "content_type": content_type,
     "content_class": content_class,
     "content_snapshot_id": content_snapshot_id.strip(),
-    "content_sha256": normalized_sha256,
-    "content_bytes": content_bytes,
-    "content": content,
-    "truncated": truncated,
+    "content_sha256": served_sha256,
+    "content_bytes": served_bytes,
+    "content": served_content,
+    "truncated": served_truncated,
     "title": str(snapshot.get("title") or source_path),
     "source_path": source_path,
     "tool_name": str(snapshot.get("tool_name") or tool_name),
@@ -470,6 +560,14 @@ def _readable_resource_event_from_snapshot(
     "created_at": _readable_resource_created_at(timestamp),
     "ts": timestamp,
   }
+  if oversized_compacted:
+    event["full_content_bytes"] = content_bytes
+    event["full_content_sha256"] = normalized_sha256
+    event["compacted_from_oversized"] = True
+    if spill_ref is not None:
+      event["spill_ref"] = spill_ref
+    if spill_path is not None:
+      event["spill_path"] = spill_path
   for key in ("byte_start", "byte_end"):
     value = snapshot.get(key)
     if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
@@ -481,7 +579,7 @@ def _readable_resource_event_from_snapshot(
 # the model reads them: FMS doors write them there, and every other producer
 # sets them top-level on its error dict, carried over here. ``next_call`` keeps
 # an explicit ``None`` — "no repair call" is the producer's answer too.
-_MODEL_VISIBLE_ERROR_KEYS = ("type", "tool_usage_hint", "next_call", "missing_keys", "fix", "details")
+_MODEL_VISIBLE_ERROR_KEYS = ("tool_usage_hint", "next_call", "missing_keys", "fix", "details")
 
 
 def _model_error_data(
@@ -495,7 +593,16 @@ def _model_error_data(
   for key in _MODEL_VISIBLE_ERROR_KEYS:
     if key in error and key not in data:
       data[key] = error[key]
-  if "type" not in data:
+  if "type" in error:
+    owner_type = error["type"]
+    data["type"] = (
+      owner_type.strip()
+      if isinstance(owner_type, str) and owner_type.strip()
+      else "operational_failure"
+    )
+  elif "type" in data and not (isinstance(data["type"], str) and data["type"].strip()):
+    data["type"] = "operational_failure"
+  else:
     data["type"] = classify_tool_error_type(error, result, semantic_error)
   return data
 
@@ -569,18 +676,13 @@ class RunnerToolExecutionMixin:
     _secret_boundary: SecretBoundary
     _sid: str
     _skill_run_id: str | None
+    _job_id: str | None
     _task_registry: TaskRegistry
     _tool_abort_event: asyncio.Event
     # Expected duration of a local tool call, a measurement logged when
     # exceeded; never a deadline.
     _tool_call_timeout: float | None
     _workspace_dir: str | None
-
-    def _activate_skill_allow(
-      self,
-      tool_names: Any,
-      base_kwargs: Dict[str, Any],
-    ) -> None: ...
 
     @staticmethod
     def _annotate_result(
@@ -622,6 +724,12 @@ class RunnerToolExecutionMixin:
       retained_entry: Dict[str, Any] | None = None,
     ) -> tuple[Dict[str, Any], Dict[str, Any]]: ...
 
+    def _display_for_tool(
+      self,
+      tool_name: str,
+      redacted_input: Dict[str, Any] | None,
+    ) -> Dict[str, str] | None: ...
+
     def _effective_excluded_tools(self) -> set[str]: ...
 
     @staticmethod
@@ -649,6 +757,78 @@ class RunnerToolExecutionMixin:
       base_kwargs: Dict[str, Any],
       _new_servers: List[str],
     ) -> None: ...
+
+    async def _acknowledge_input_answer(
+      self, call_seq: int | None, decision_id: str, answer_digest: str,
+    ) -> None: ...
+
+  # The run owner's child hands its reporter to every runner it builds; a runner
+  # outside such a child has none.
+  _call_row_reporter: CallRowReporter | None = None
+
+  def bind_call_row_reporter(self, reporter: CallRowReporter) -> None:
+    self._call_row_reporter = reporter
+
+  async def _report_call_intent(self, tool_id: str, tool_name: str) -> CallReport:
+    reporter = self._call_row_reporter
+    if reporter is None:
+      return NO_CALL_REPORT
+    return await reporter.report_intent(tool_call_id=tool_id, tool_name=tool_name)
+
+  def _report_call_parked(self, report: CallReport, park: ApprovalPark) -> None:
+    # The approval's own id names the call's row to the run owner; the report
+    # never waits and never fails or delays the park.
+    reporter = self._call_row_reporter
+    if reporter is not None and report.call_seq is not None:
+      reporter.report_parked(report.call_seq, park.approval_id)
+
+  def _report_call_closed(
+    self,
+    report: CallReport,
+    *,
+    in_flight: bool,
+    began: bool,
+    input_answered: bool = False,
+  ) -> None:
+    # The row closes with what this exit observed. A dispatch still awaiting
+    # has an external outcome nobody saw, so the row stays open and the reaper
+    # reads it undecided; a call that never dispatched ran nothing; a call
+    # whose attempt returned has an outcome, tool errors included.
+    reporter = self._call_row_reporter
+    if reporter is None or report.call_seq is None or report.refusal is not None:
+      return
+    if in_flight or input_answered:
+      return
+    reporter.report_outcome(report.call_seq, "completed" if began else "not_dispatched")
+
+  @staticmethod
+  def _bind_input_call(
+    tool_name: str, report: CallReport, tool_id: str,
+  ) -> Token[tuple[int, str] | None] | None:
+    if tool_name == "request_input" and report.call_seq is not None:
+      return CURRENT_INPUT_CALL.set((report.call_seq, tool_id))
+    return None
+
+  @staticmethod
+  def _restore_input_call(token: Token[tuple[int, str] | None] | None) -> None:
+    if token is not None:
+      CURRENT_INPUT_CALL.reset(token)
+
+  @staticmethod
+  def _input_call_answered(tool_name: str, error: object, semantic_error: object) -> bool:
+    return tool_name == "request_input" and error is None and semantic_error is None
+
+  async def _acknowledge_input_tool_result(
+    self, tool_name: str, report: CallReport, result: object, error: object, semantic_error: object,
+  ) -> None:
+    if not self._input_call_answered(tool_name, error, semantic_error):
+      return
+    if not isinstance(result, dict):
+      raise TypeError("request_input result must carry its decision and answer digest")
+    decision_id, answer_digest = result["decision_id"], result["answer_digest"]
+    if not isinstance(decision_id, str) or not isinstance(answer_digest, str):
+      raise TypeError("request_input decision and answer digest must be strings")
+    await self._acknowledge_input_answer(report.call_seq, decision_id, answer_digest)
 
   def bind_resume_approved_call(
     self,
@@ -800,6 +980,7 @@ class RunnerToolExecutionMixin:
     *,
     call_index: int = 0,
     approved_call: ApprovedCallRef | None = None,
+    prepared_call: PreparedToolCall | None = None,
     advertised_tool_names: AbstractSet[str] | None = None,
     _base_kwargs: Dict[str, Any] | None = None,
   ) -> ToolCallOutcome:
@@ -817,10 +998,14 @@ class RunnerToolExecutionMixin:
       request_id=self._request_id,
       run_id=self._skill_run_id or None,
       skill=current_skill(),
+    ), ambient_spend_attrs(
+      **run_attribution_spend_attrs(getattr(self._gateway_session, "run_attribution", None))
     ):
       return await self._execute_tool_call_unattributed(
         tool_id, tool_name, tool_input, base_kwargs, call_index,
-        approved_call=approved_call, advertised_tool_names=advertised_tool_names,
+        approved_call=approved_call,
+        prepared_call=prepared_call,
+        advertised_tool_names=advertised_tool_names,
       )
 
   async def _execute_tool_call_unattributed(
@@ -832,6 +1017,7 @@ class RunnerToolExecutionMixin:
     call_index: int = 0,
     *,
     approved_call: ApprovedCallRef | None = None,
+    prepared_call: PreparedToolCall | None = None,
     advertised_tool_names: AbstractSet[str] | None = None,
   ) -> ToolCallOutcome:
     json_module = _runner_attr(self, "json", json)
@@ -856,34 +1042,41 @@ class RunnerToolExecutionMixin:
     if _cancellation_requested():
       raise cancelled_error_type("caller_aborted")
 
+    incoming_prepared_call = prepared_call
     prepared_call = PreparedToolCall(tool_input)
     preparation_failed = False
     preparation_error: Dict[str, Any] | None = None
     if approved_call is None:
-      parent_scope_token = (
-        set_current_parent_skill_run_id(parent_skill_run_id)
-        if parent_skill_run_id is not None else None
-      )
-      try:
-        candidate = await self._dispatcher.prepare_tool_call_async(tool_name, tool_input)
-        if type(candidate) is not PreparedToolCall:
-          raise TypeError("prepare_tool_call must return exact PreparedToolCall")
-        prepared_call = candidate
+      if incoming_prepared_call is not None:
+        if type(incoming_prepared_call) is not PreparedToolCall:
+          raise TypeError("prepared_call must be an exact PreparedToolCall")
+        prepared_call = incoming_prepared_call
         tool_input = prepared_call.materialize_input()
-      except ToolInputPreparationError as exc:
-        preparation_error = exc.materialize_error()
-        preparation_failed = True
-      except Exception as exc:
-        logger.error(
-          "[%s] Tool input preparation failed for %s | exception_type=%s",
-          self._sid,
-          tool_name,
-          type(exc).__name__,
+      else:
+        parent_scope_token = (
+          set_current_parent_skill_run_id(parent_skill_run_id)
+          if parent_skill_run_id is not None else None
         )
-        preparation_failed = True
-      finally:
-        if parent_scope_token is not None:
-          reset_current_parent_skill_run_id(parent_scope_token)
+        try:
+          candidate = await self._dispatcher.prepare_tool_call_async(tool_name, tool_input)
+          if type(candidate) is not PreparedToolCall:
+            raise TypeError("prepare_tool_call must return exact PreparedToolCall")
+          prepared_call = candidate
+          tool_input = prepared_call.materialize_input()
+        except ToolInputPreparationError as exc:
+          preparation_error = exc.materialize_error()
+          preparation_failed = True
+        except Exception as exc:
+          logger.error(
+            "[%s] Tool input preparation failed for %s | exception_type=%s",
+            self._sid,
+            tool_name,
+            type(exc).__name__,
+          )
+          preparation_failed = True
+        finally:
+          if parent_scope_token is not None:
+            reset_current_parent_skill_run_id(parent_scope_token)
     executed_prepared_call = prepared_call
     if _cancellation_requested():
       raise cancelled_error_type("caller_aborted")
@@ -934,14 +1127,6 @@ class RunnerToolExecutionMixin:
       },
     )
 
-    if tool_name == "emit_dashboard_artifact":
-      payload_bytes = len(json_module.dumps(tool_input.get("payload") or {}).encode("utf-8"))
-      if payload_bytes > 256 * 1024:
-        preparation_failed = True
-        preparation_error = {
-          "code": "invalid_input",
-          "message": f"emit_dashboard_artifact: payload {payload_bytes} bytes exceeds 256KB limit",
-        }
     tool_t0 = time_module.time()
     server = self._mcp_client.get_server_for_tool(tool_name) if self._mcp_client is not None else None
     get_provider_id = (
@@ -979,10 +1164,7 @@ class RunnerToolExecutionMixin:
       original_tool_name=original_tool_name,
       provider_id=provider_id,
     )
-    display = _runner_attr(self, "resolve_display", resolve_display)(
-      tool_name,
-      redacted_tool_input,
-    )
+    display = self._display_for_tool(tool_name, redacted_tool_input)
     tool_start_event = _runner_attr(
       self,
       "_build_tool_call_start_event",
@@ -998,8 +1180,19 @@ class RunnerToolExecutionMixin:
     )
     if display is not None:
       tool_start_event["display"] = display
-    await self._append_durable_event(tool_start_event)
+    # The start reaches both logs or neither: a stop that lands on the durable
+    # append ends the run after the turn's event log has the start too, and
+    # the run's closure then records the undispatched call interrupted.
+    _, start_cancel = await _await_through_cancel(
+      self._append_durable_event(tool_start_event)
+    )
     self._append(tool_start_event)
+    if start_cancel is not None:
+      raise start_cancel
+    input_call_token = None
+    call_report = NO_CALL_REPORT
+    dispatch_in_flight = False
+    dispatch_began = False
     result: Optional[Any] = None
     error: Optional[Dict[str, Any]] = None
     semantic_error: Optional[Dict[str, Any]] = None
@@ -1014,7 +1207,6 @@ class RunnerToolExecutionMixin:
     duration_ms = 0
     load_servers_signal: Optional[List[str]] = None
     load_local_tools_signal: Optional[List[str]] = None
-    skill_allow_signal = False
     advertised_before: frozenset[str] = frozenset()
     readable_resource_snapshot: dict[str, Any] | None = None
     child_evidence: dict[str, Any] | None = None
@@ -1040,7 +1232,15 @@ class RunnerToolExecutionMixin:
           run_context=getattr(self._dispatcher, "run_context", None),
           is_local=server is None,
         )
+      elif (
+        # A run owner's child reports a call that is about to dispatch, and
+        # only that call; a refused one is settled like the refusals above: the
+        # start, this error, and the matching complete event.
+        call_report := await self._report_call_intent(tool_id, tool_name)
+      ).refusal is not None:
+        error = call_report.refusal
       else:
+        input_call_token = self._bind_input_call(tool_name, call_report, tool_id)
         dispatch_kwargs: Dict[str, Any] = {"call_index": call_index}
         if getattr(self, "_dispatcher_accepts_advertised_tool_names", False):
           dispatch_kwargs["advertised_tool_names"] = advertised_tool_names
@@ -1100,6 +1300,7 @@ class RunnerToolExecutionMixin:
           error = None
           if approved_call is not None:
             admitted, error = await self._resume_approved_executor.admit_approved_binding(
+              approval_id=approved_call.approval_id,
               job_id=approved_call.job_id,
               tool_call_id=approved_call.tool_call_id,
               nonce=approved_call.nonce,
@@ -1137,7 +1338,10 @@ class RunnerToolExecutionMixin:
           )
           try:
             if dispatch_coro is not None:
+              dispatch_began = True
+              dispatch_in_flight = True
               result, error = await dispatch_coro
+              dispatch_in_flight = False
           finally:
             if parent_scope_token is not None:
               reset_current_parent_skill_run_id(parent_scope_token)
@@ -1243,13 +1447,6 @@ class RunnerToolExecutionMixin:
         popped_local = result.pop("_load_local_tools", None)
         if isinstance(popped_local, list):
           load_local_tools_signal = [str(tool_name) for tool_name in popped_local if tool_name]
-        skill_allow_key = _runner_attr(
-          self,
-          "_ACTIVE_SKILL_ALLOW_RESULT_KEY",
-          _ACTIVE_SKILL_ALLOW_RESULT_KEY,
-        )
-        skill_allow_signal = skill_allow_key in result
-        self._activate_skill_allow(result.pop(skill_allow_key, None), base_kwargs)
         skill_run_id_key = _runner_attr(
           self,
           "_SKILL_RUN_ID_RESULT_KEY",
@@ -1289,6 +1486,14 @@ class RunnerToolExecutionMixin:
             "message": str(exc),
           }
           outcome_inputs_changed = True
+        else:
+          # A save the model or user is told succeeded waits for the desk replica
+          # after the workflow attachment is extracted. WorkflowResult forbids extra
+          # keys, so merging `durability` first turns a succeeded workflow_run into
+          # `workflow_output_attachment_invalid`. The marker still lands before the
+          # result is serialized for the model.
+          result, save_unconfirmed = await confirm_tool_save(tool_name, result)
+          outcome_inputs_changed |= save_unconfirmed
       if semantic_error is None and _is_accepted_ui_blocks_result(tool_name, result, error):
         setattr(self, "_stop_after_tool_results_reason", "accepted_ui_blocks")
         setattr(self, "_stop_after_tool_results_tool_name", tool_name)
@@ -1353,6 +1558,7 @@ class RunnerToolExecutionMixin:
       outcome_inputs_changed = True
     except ApprovalPark as exc:
       approval_park = exc
+      self._report_call_parked(call_report, exc)
       raise
     except Exception as exc:
       # Dispatch runs on the privileged plane, so an exception raised there can
@@ -1412,6 +1618,10 @@ class RunnerToolExecutionMixin:
           dispatch=dispatch_record,
           semantic_error=semantic_error,
         )
+        if error is None:
+          completion_display = enrich_display_from_result(display, tool_name, result)
+          if completion_display is not None:
+            tool_complete_event["display"] = completion_display
         self._call_on_tool_timing(
           tool_name=tool_name,
           server=server,
@@ -1422,6 +1632,13 @@ class RunnerToolExecutionMixin:
           request_id=self._request_id,
         )
         settled_exit = (dispatch_record, tool_complete_event)
+        self._restore_input_call(input_call_token)
+        self._report_call_closed(
+          call_report,
+          in_flight=dispatch_in_flight,
+          began=dispatch_began,
+          input_answered=self._input_call_answered(tool_name, error, semantic_error),
+        )
 
     # Every exit but an approval park settled above; a park re-raised.
     assert settled_exit is not None
@@ -1435,7 +1652,10 @@ class RunnerToolExecutionMixin:
         sub_code=str(error.get("sub_code", "")) if isinstance(error, dict) else "",
       )
       tool_complete_event["final_tool_result_blocks"] = [dict(result_entry)]
-      await self._append_durable_event(tool_complete_event)
+      await _await_through_cancel(
+        self._append_durable_event(tool_complete_event),
+        cancelled_exc if isinstance(cancelled_exc, asyncio.CancelledError) else None,
+      )
       self._append(tool_complete_event)
       raise cancelled_exc
 
@@ -1458,7 +1678,7 @@ class RunnerToolExecutionMixin:
 
     exposed_tools = (
       self._newly_exposed_tool_names(base_kwargs, advertised_before)
-      if load_servers_signal or load_local_tools_signal or skill_allow_signal
+      if load_servers_signal or load_local_tools_signal
       else []
     )
 
@@ -1470,8 +1690,20 @@ class RunnerToolExecutionMixin:
         nested_error = model_result.get("error")
         owner_error = nested_error if isinstance(nested_error, Mapping) else model_result
         model_error = dict(owner_error)
-        data = owner_error.get("data")
-        model_error["type"] = classify_tool_error_type(None, result, semantic_error)
+        data = semantic_error.get("data")
+        # An owner-stated `type` on the error object is authoritative and reaches the
+        # model unchanged (trimmed), inside the vocabulary or not (FMS `INVALID_JUDGMENT`);
+        # an empty/non-string `type` fails closed as `operational_failure`, and untyped
+        # failures (including domain `data.type` like `{"type": "equity"}`) classify.
+        if "type" in owner_error:
+          owner_type = owner_error["type"]
+          model_error["type"] = (
+            owner_type.strip()
+            if isinstance(owner_type, str) and owner_type.strip()
+            else "operational_failure"
+          )
+        else:
+          model_error["type"] = classify_tool_error_type(None, result, semantic_error)
         if "next_call" not in model_error:
           result_data = model_result.get("data")
           if isinstance(data, Mapping) and "next_call" in data:
@@ -1507,7 +1739,34 @@ class RunnerToolExecutionMixin:
       if tool_complete_event["is_error"]:
         result_entry["is_error"] = True
 
-    extra_blocks = [] if admission_failed else await self._call_on_tool_result(
+    # From here the call has returned: its completion is recorded on both logs
+    # before any stop ends the run (`_await_through_cancel`). A reader that
+    # sees the turn's `interrupted` record and no completion for a call may
+    # conclude the call never returned; one that sees neither yet may conclude
+    # nothing, since the record of a returned call is still being written.
+    held_cancel: asyncio.CancelledError | None = None
+
+    async def _through_cancel(awaitable: Awaitable[_T]) -> _T:
+      nonlocal held_cancel
+      value, held_cancel = await _await_through_cancel(awaitable, held_cancel)
+      return value
+
+    if (
+      not admission_failed
+      and error is None
+      and not tool_complete_event["is_error"]
+      and result is not None
+      and tool_name not in CODE_EXECUTION_TOOL_NAMES
+    ):
+      retain_session_tool_result(
+        session_id=self._full_session_id,
+        call_id=tool_id,
+        operation=tool_name,
+        tool_input={} if preparation_failed else dict(tool_input),
+        result=result,
+      )
+
+    extra_blocks = [] if admission_failed else await _through_cancel(self._call_on_tool_result(
       _runner_attr(self, "ToolResultContext", ToolResultContext)(
         tool_name=tool_name,
         tool_input={} if preparation_failed else dict(tool_input),
@@ -1526,6 +1785,7 @@ class RunnerToolExecutionMixin:
         provider_id=provider_id,
         skill_run_id=self._skill_run_id,
         registry_scope=registry_scope,
+        job_id=getattr(self, "_job_id", None),
         workspace_dir=self._workspace_dir,
         batch_id=getattr(self, "_batch_id", None),
         child_evidence=child_evidence,
@@ -1536,75 +1796,92 @@ class RunnerToolExecutionMixin:
           boundary=getattr(self, "_secret_boundary", None),
         ),
       )
-    )
+    ))
     extra_blocks = (
       [dict(block) for block in extra_blocks if isinstance(block, dict)]
       if isinstance(extra_blocks, list)
       else []
     )
-    spill_publication: SpillPublication | None = None
 
-    def _capture_spill_publication(publication: SpillPublication) -> None:
-      nonlocal spill_publication
-      spill_publication = publication
+    def _project_record() -> tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any]]:
+      """The model copy and the durable and streamed completion of this result.
 
-    # `result_entry` stays the raw live model source. Everything retained from
-    # it (durable preview, final blocks, streamed copy, spill files) is cut from
-    # its boundary projection, taken before any model or stream limit: a cut
-    # over raw text can split a secret into a prefix no pattern recognizes.
-    retained_entry = retained_tool_result_entry(
-      result_entry,
-      boundary=self._secret_boundary,
+      Pure CPU and spill-file work over the whole result (boundary projection,
+      compaction, spill set, event sanitizing, stream projection): it runs on
+      a worker thread, so a large result never holds the event loop, and a stop
+      that arrives meanwhile is handled at once.
+      """
+      spill_publication: SpillPublication | None = None
+
+      def _capture_spill_publication(publication: SpillPublication) -> None:
+        nonlocal spill_publication
+        spill_publication = publication
+
+      # `result_entry` stays the raw live model source. Everything retained from
+      # it (durable preview, final blocks, streamed copy, spill files) is cut from
+      # its boundary projection, taken before any model or stream limit: a cut
+      # over raw text can split a secret into a prefix no pattern recognizes.
+      retained_entry = retained_tool_result_entry(
+        result_entry,
+        boundary=self._secret_boundary,
+      )
+      live_entry, durable_entry = self._compact_model_tool_result_entry(
+        result_entry,
+        tool_name=tool_name,
+        on_spill_publication=_capture_spill_publication,
+        retained_entry=retained_entry,
+      )
+      aging_stub, aging_publication = self._tool_result_aging_receipt(
+        tool_id=tool_id,
+        tool_name=tool_name,
+        live_entry=live_entry,
+        retained_entry=retained_entry,
+        spill_publication=spill_publication,
+        failed=error is not None or semantic_error is not None,
+      )
+      if spill_publication is None:
+        spill_publication = aging_publication
+      final_tool_result_blocks = [dict(durable_entry)]
+      final_tool_result_blocks.extend(dict(block) for block in extra_blocks)
+      tool_complete_event["final_tool_result_blocks"] = final_tool_result_blocks
+      # Sanitize the full event first: the stream projection truncates strings,
+      # and a cut must never split a secret before it is redacted.
+      sanitized_event = sanitize_tool_event(
+        tool_complete_event,
+        sink="tool_complete",
+        boundary=self._secret_boundary,
+      )
+      streamed_event = project_tool_call_complete_for_stream(
+        sanitized_event,
+        result_entry=result_entry,
+        live_entry=live_entry,
+      )
+      durable_event = sanitized_event
+      if spill_publication is not None:
+        producer = self._task_registry.owner
+        if producer is not None:
+          # The committed publication and bound physical job identify custody.
+          # Keep its private location off the model and live/SSE projections.
+          durable_event = dict(sanitized_event)
+          durable_event["spill_publication"] = {
+            "spill_ref": spill_publication.spill_ref,
+            "producer_job_id": producer.job_id,
+            "producer_root": str(Path(spill_publication.abspath).parent),
+          }
+      if aging_stub is not None:
+        # Durable only: the stub restores the map when a later turn rebuilds
+        # this history from the log; it never rides the stream.
+        durable_event = dict(durable_event)
+        durable_event["aging_stub"] = aging_stub
+      return live_entry, durable_event, streamed_event
+
+    live_entry, durable_tool_complete_event, streamed_tool_complete_event = (
+      await _through_cancel(asyncio.to_thread(_project_record))
     )
-    live_entry, durable_entry = self._compact_model_tool_result_entry(
-      result_entry,
-      tool_name=tool_name,
-      on_spill_publication=_capture_spill_publication,
-      retained_entry=retained_entry,
+    await _through_cancel(self._append_durable_event(durable_tool_complete_event))
+    await _through_cancel(
+      self._acknowledge_input_tool_result(tool_name, call_report, result, error, semantic_error)
     )
-    aging_stub, aging_publication = self._tool_result_aging_receipt(
-      tool_id=tool_id,
-      tool_name=tool_name,
-      live_entry=live_entry,
-      retained_entry=retained_entry,
-      spill_publication=spill_publication,
-      failed=error is not None or semantic_error is not None,
-    )
-    if spill_publication is None:
-      spill_publication = aging_publication
-    final_tool_result_blocks = [dict(durable_entry)]
-    final_tool_result_blocks.extend(dict(block) for block in extra_blocks)
-    tool_complete_event["final_tool_result_blocks"] = final_tool_result_blocks
-    # Sanitize the full event first: the stream projection truncates strings,
-    # and a cut must never split a secret before it is redacted.
-    tool_complete_event = sanitize_tool_event(
-      tool_complete_event,
-      sink="tool_complete",
-      boundary=self._secret_boundary,
-    )
-    streamed_tool_complete_event = project_tool_call_complete_for_stream(
-      tool_complete_event,
-      result_entry=result_entry,
-      live_entry=live_entry,
-    )
-    durable_tool_complete_event = tool_complete_event
-    if spill_publication is not None:
-      producer = self._task_registry.owner
-      if producer is not None:
-        # The committed publication and bound physical job identify custody.
-        # Keep its private location off the model and live/SSE projections.
-        durable_tool_complete_event = dict(tool_complete_event)
-        durable_tool_complete_event["spill_publication"] = {
-          "spill_ref": spill_publication.spill_ref,
-          "producer_job_id": producer.job_id,
-          "producer_root": str(Path(spill_publication.abspath).parent),
-        }
-    if aging_stub is not None:
-      # Durable only: the stub restores the map when a later turn rebuilds
-      # this history from the log; it never rides the stream.
-      durable_tool_complete_event = dict(durable_tool_complete_event)
-      durable_tool_complete_event["aging_stub"] = aging_stub
-    await self._append_durable_event(durable_tool_complete_event)
     self._append(streamed_tool_complete_event)
     if superseded_continuation_run_id is not None:
       # The continuation is durably accepted (tool_call_complete appended
@@ -1628,7 +1905,7 @@ class RunnerToolExecutionMixin:
       # (origin "readback") right behind their tool_call_complete.
       readback_event = readback_artifact_ready_event(tool_name, result, tool_id)
       if readback_event is not None:
-        await self._append_durable_event(readback_event)
+        await _through_cancel(self._append_durable_event(readback_event))
         self._append(readback_event)
     if error is None and readable_resource_snapshot is not None:
       resource_event = _readable_resource_event_from_snapshot(
@@ -1639,8 +1916,11 @@ class RunnerToolExecutionMixin:
         timestamp=time_module.time(),
       )
       if resource_event is not None:
-        await self._append_durable_event(resource_event)
+        await _through_cancel(self._append_durable_event(resource_event))
         self._append(resource_event)
+    if held_cancel is not None:
+      # The stop ends the run now that this returned call is recorded.
+      raise held_cancel
     return ToolCallOutcome(
       tool_call_id=tool_id,
       tool_name=tool_name,
@@ -1658,5 +1938,4 @@ class RunnerToolExecutionMixin:
       extra_blocks=extra_blocks,
       load_servers=tuple(load_servers_signal or ()),
       load_local_tools=tuple(load_local_tools_signal or ()),
-      skill_allow_activated=skill_allow_signal,
     )

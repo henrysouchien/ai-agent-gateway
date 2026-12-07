@@ -162,6 +162,94 @@ def test_no_approval_route_is_the_only_sessionless_variant() -> None:
 
 
 
+class _IrreversibleDispatcher(ToolDispatcher):
+  def _resolve_tool_class(self, tool_name: str):
+    _ = tool_name
+    return "irreversible"
+
+
+def test_no_approval_route_refuses_an_irreversible_tool_and_never_dispatches_it() -> None:
+  executed: list[dict[str, Any]] = []
+
+  async def _place_order(tool_input: dict[str, Any], **_kwargs: Any) -> ToolResult:
+    executed.append(dict(tool_input))
+    return {"ok": True}, None
+
+  dispatcher = _IrreversibleDispatcher(
+    capability_bind=TEST_CAPABILITY_BIND,
+    mcp_client=_NullMcp(),
+    local_tool_handlers={"place_order": _place_order},
+    role="owner",
+    needs_approval=lambda _name, _tool_input, _qualifier: True,
+    run_context=run_context_for_test(registry_scope=NoRegistryScope()),
+  )
+
+  result, error = asyncio.run(dispatcher.dispatch("call-1", "place_order", {"ticker": "AAPL"}))
+
+  assert result is None
+  assert error is not None
+  assert error["code"] == "approval_required"
+  assert executed == []
+
+
+def test_vote_on_a_pending_entry_with_no_ledger_id_is_refused_and_queues_nothing() -> None:
+  from agent_gateway.approvals import ApprovalActionError, _record_vote_and_unblock
+
+  session = _session()
+  queue: asyncio.Queue = asyncio.Queue(maxsize=1)
+  pending = {
+    "nonce": "nonce-1",
+    "status": "approval_pending",
+    "tool_name": "place_order",
+  }
+  session.pending_tools["call-1"] = pending
+  session.approval_queues["call-1"] = queue
+
+  with pytest.raises(ApprovalActionError) as refused:
+    asyncio.run(
+      _record_vote_and_unblock(
+        target_session=session,
+        pending_entry=pending,
+        tool_call_id="call-1",
+        nonce="nonce-1",
+        decider_id="alice",
+        decider_role="owner",
+        caller_kind="human",
+        approved=True,
+        allow_tool_type=False,
+        reason=None,
+        app_state=SimpleNamespace(),
+      )
+    )
+
+  assert refused.value.status_code == 404
+  assert refused.value.payload == {"error": "Approval request not found"}
+  assert queue.empty()
+  assert pending["status"] == "approval_pending"
+
+
+def test_run_read_lists_a_pending_ask_only_by_its_own_ids() -> None:
+  from agent_gateway.control_plane.runs_helpers import _pending_approval
+
+  session = _session()
+  session.pending_tools["approval-0"] = {
+    "status": "approval_pending", "nonce": "n-0", "tool_name": "place_order",
+  }
+  session.pending_tools["approval-1"] = {
+    "status": "approval_pending", "nonce": "n-1", "tool_name": "place_order",
+    "approval_id": "approval-1",
+  }
+  assert _pending_approval(session) is None
+
+  session.pending_tools["approval-2"] = {
+    "status": "approval_pending", "nonce": "n-2", "tool_name": "place_order",
+    "approval_id": "approval-2", "tool_call_id": "call_0",
+  }
+  listed = _pending_approval(session)
+  assert listed is not None
+  assert (listed.approval_id, listed.pending_id) == ("approval-2", "call_0")
+
+
 # --- S13 -------------------------------------------------------------------
 
 
@@ -204,7 +292,6 @@ def test_gateway_construction_funnel_has_one_route_writer(
       run_context=run_context_for_test(registry_scope=NoRegistryScope()),
       event_log=None,
       session_id=session.session_id,
-      request_approval=None,
       needs_approval=lambda *_a: False,
       local_tool_handlers={},
       _tool_dispatcher_cls=_CapturingDispatcher,
@@ -227,3 +314,40 @@ def test_gateway_construction_funnel_has_one_route_writer(
   assert interactive_route.session is interactive_session
   assert "store" not in interactive_kwargs
   assert "policy" not in interactive_kwargs
+
+
+def test_child_approval_route_retains_parent_delegated_writer_and_parks_owner_on_child_park(
+  tmp_path: Path,
+) -> None:
+  from agent_gateway.approval_route import (
+    InProcessDelegatedApprovalRoute,
+    child_approval_route,
+    route_parks_owner_on_child_park,
+  )
+
+  session = _session()
+  channel = object.__new__(AutonomousApprovalChannelChild)
+
+  async def _writer(_payload: dict[str, Any]) -> None:
+    return None
+
+  delegated = ParentDelegatedApprovalRoute(
+    channel, session, private_capture_writer=_writer,
+  )
+  child_route = child_approval_route(delegated)
+  grandchild_route = child_approval_route(child_route)
+  assert child_route is delegated
+  assert grandchild_route is delegated
+  assert isinstance(grandchild_route, ParentDelegatedApprovalRoute)
+  assert grandchild_route.private_capture_writer is _writer
+  assert route_parks_owner_on_child_park(delegated) is True
+  assert route_parks_owner_on_child_park(
+    ParentDelegatedApprovalRoute(channel, session, private_capture_writer=None)
+  ) is False
+
+  durable = DurableLocalApprovalRoute(_store(tmp_path), _policy(), session)
+  in_process_child = child_approval_route(durable)
+  assert isinstance(in_process_child, InProcessDelegatedApprovalRoute)
+  assert route_parks_owner_on_child_park(durable) is False
+  assert route_parks_owner_on_child_park(in_process_child) is False
+  assert route_parks_owner_on_child_park(NoApprovalRoute()) is False

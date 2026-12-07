@@ -782,3 +782,41 @@ def test_permission_hardlink_and_sidecar_changes_fail_closed(
       _facts(3),
       clock_ns=lambda: _ADMISSION_NS,
     )
+
+
+def test_a_hard_linked_sidecar_is_refused(tmp_path: Path) -> None:
+  path = _path(tmp_path, "linked-sidecar.sqlite3")
+  identity = prepare_launch_nonce_store(path)
+  journal = Path(str(path) + "-journal")
+  journal.touch(mode=0o600)
+  os.link(journal, _path(tmp_path, "second-name-of-the-journal"))
+  with pytest.raises(LaunchNonceStoreIdentityError, match="sidecar identity"):
+    consume_launch_nonce(identity, _facts(), clock_ns=lambda: _ADMISSION_NS)
+
+
+def test_a_sidecar_a_peer_is_unlinking_is_not_a_file_at_that_path(
+  tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  # A path stat that races a peer's unlink of the journal returns the inode with no
+  # links (observed on Linux and macOS). The stub gives that answer for the journal's
+  # path every time it is asked, built from a real private file's stat.
+  path = _path(tmp_path, "peer-unlinks.sqlite3")
+  identity = prepare_launch_nonce_store(path)
+  journal = str(path) + "-journal"
+  private = _path(tmp_path, "a-private-file")
+  private.touch(mode=0o600)
+  seen = list(os.lstat(private))
+  seen[stat.ST_NLINK] = 0
+  unlinked = os.stat_result(seen)
+  real_lstat = os.lstat
+
+  def lstat(target: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+    if os.fspath(target) == journal:
+      return unlinked
+    return real_lstat(target, *args, **kwargs)
+
+  monkeypatch.setattr(os, "lstat", lstat)
+  facts = _facts()
+  record = consume_launch_nonce(identity, facts, clock_ns=lambda: _ADMISSION_NS)
+  assert record.facts == facts
+  assert record.admitted_at_ns == _ADMISSION_NS

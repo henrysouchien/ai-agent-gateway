@@ -1,12 +1,15 @@
 from agent_gateway.registry_scope import RegistryScope
 from gateway_test_support.run_context_test_support import run_context_for_test
 from gateway_test_support.autonomous_launch_test_support import TEST_CAPABILITY_BIND
+import pwd
+import os
 import asyncio
 import copy
 import hashlib
 import json
 import logging
 import sys
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Never
@@ -15,6 +18,11 @@ import pytest
 from mcp.types import CallToolResult
 from model_authority.spend_ledger import resolve_attribution
 from gateway_test_support.host_policy import owner_session_host_policy
+
+def _login_home() -> Path:
+  """The person's real home from the account database; the pytest session HOME is empty."""
+  return Path(pwd.getpwuid(os.getuid()).pw_dir)
+
 
 ROOT = Path(__file__).resolve().parents[3]
 PKG_DIR = Path(__file__).resolve().parents[1]
@@ -55,6 +63,8 @@ from agent_gateway.runner_background_tasks import (  # noqa: E402
   build_agent_completion_envelope,
   ordinary_parent_result_policy,
 )
+from agent_gateway.runner_introspection import format_exc  # noqa: E402
+from agent_gateway.runner_session_events import run_interrupted_reason  # noqa: E402
 from agent_gateway.tool_result_spill import SpillCapabilities, SpillSink  # noqa: E402
 from agent_gateway.runner_tool_audit import redact_tool_input_for_event  # noqa: E402
 from agent_gateway.tool_policy_registry import PreparedToolCall, ToolInputPreparationError  # noqa: E402
@@ -63,6 +73,8 @@ from agent_gateway.tool_dispatch_classification import (  # noqa: E402
   settle_catalogless_tool_result,
 )
 from gateway_test_support.capability_execution_test_support import (  # noqa: E402
+
+
   stub_runner_capability_execution,
 )
 
@@ -815,6 +827,175 @@ def _streamed_complete_events(runner: AgentRunner) -> list[dict[str, Any]]:
   ]
 
 
+@pytest.mark.parametrize("stopped_while", ["compacting", "recording"])
+def test_a_call_that_returned_before_a_stop_is_recorded_completed_on_both_logs(
+  tmp_path: Path,
+  monkeypatch: pytest.MonkeyPatch,
+  stopped_while: str,
+) -> None:
+  # R10-02 run 3, 2026-11-18 (press 1): get_statement returned 1.3 s before the
+  # Stop, its 161,306-character result was compacted on the event loop, so the
+  # cancel request waited behind it, and the cancel then landed on the durable
+  # append: the session log had the completion, the turn's event log did not,
+  # and the pane showed the returned call as stopped.
+  monkeypatch.setenv(gateway_runner.MODEL_TOOL_RESULT_MAX_CHARS_ENV, _MODEL_CUT_CHARS)
+  spill_root = tmp_path / "spills"
+  spill_root.mkdir(mode=0o700)
+  runner, session_log = _result_secret_runner(
+    tmp_path,
+    _LiveResultDispatcher({"status": "ok", "public": _RESULT_PUBLIC, "blob": "p" * 20_000}),
+    spill_root=spill_root,
+  )
+  order: list[str] = []
+  compaction_entered = threading.Event()
+  compaction_release = threading.Event()
+  compact = runner._compact_model_tool_result_entry
+
+  def held_compaction(*args: Any, **kwargs: Any) -> Any:
+    if stopped_while == "compacting":
+      compaction_entered.set()
+      # A guard against a held loop, which would never release this, not a clock on the work.
+      order.append("compaction_released" if compaction_release.wait(timeout=30) else "loop_held")
+    return compact(*args, **kwargs)
+
+  append_entered = asyncio.Event()
+  append_release = asyncio.Event()
+  append_durable = runner._append_durable_event
+
+  async def recorded_durable_append(event: dict[str, Any]) -> Any:
+    if stopped_while == "recording" and event.get("type") == "tool_call_complete":
+      append_entered.set()
+      await append_release.wait()
+    entry = await append_durable(event)
+    order.append(f"durable:{event['type']}")
+    return entry
+
+  append_stream = runner._append
+
+  def recorded_stream_append(event: dict[str, Any]) -> Any:
+    order.append(f"stream:{event['type']}")
+    return append_stream(event)
+
+  monkeypatch.setattr(runner, "_compact_model_tool_result_entry", held_compaction)
+  monkeypatch.setattr(runner, "_append_durable_event", recorded_durable_append)
+  monkeypatch.setattr(runner, "_append", recorded_stream_append)
+
+  async def case() -> None:
+    call = asyncio.create_task(
+      runner._execute_single_tool("tool-stopped-late", "lookup", {"query": "large"}, {"tools": []})
+    )
+    if stopped_while == "compacting":
+      await asyncio.to_thread(compaction_entered.wait)
+    else:
+      await append_entered.wait()
+    call.cancel("caller_aborted")
+    await asyncio.sleep(0)
+    # The loop takes the stop while the returned call's record is still being
+    # made; the call ends only once that record is written.
+    order.append("stop_taken")
+    assert not call.done()
+    compaction_release.set()
+    append_release.set()
+    with pytest.raises(asyncio.CancelledError) as stopped:
+      await call
+    assert stopped.value.args == ("caller_aborted",)
+
+  _run(case())
+
+  assert order == [
+    "durable:tool_call_start",
+    "stream:tool_call_start",
+    "stop_taken",
+    *(["compaction_released"] if stopped_while == "compacting" else []),
+    "durable:tool_call_complete",
+    "stream:tool_call_complete",
+  ]
+  (durable,) = _durable_complete_events(session_log)
+  (streamed,) = _streamed_complete_events(runner)
+  for event in (durable, streamed):
+    assert event["tool_call_id"] == "tool-stopped-late"
+    assert event["is_error"] is False
+    assert event["dispatch"]["outcome"] == "ok"
+  # The record is the compacted copy the model would have read, its spill written.
+  (block,) = durable["final_tool_result_blocks"]
+  assert json.loads(block["content"])["_runner_truncated"] is True
+  assert _spill_texts(spill_root)
+
+
+@pytest.mark.parametrize("held_during", ["the_failing_append", "the_compaction_before_it"])
+def test_a_held_stop_still_ends_the_run_when_recording_the_returned_call_fails(
+  tmp_path: Path,
+  monkeypatch: pytest.MonkeyPatch,
+  caplog: pytest.LogCaptureFixture,
+  held_during: str,
+) -> None:
+  # Audit of 3bb68d83d6: a stop held while the returned call was recorded was
+  # dropped when the recording then failed, so the turn read as an error, not
+  # as the person's stop.
+  runner, _session_log = _result_secret_runner(
+    tmp_path,
+    _LiveResultDispatcher({"status": "ok", "public": _RESULT_PUBLIC}),
+  )
+  compaction_entered = threading.Event()
+  compaction_release = threading.Event()
+  compact = runner._compact_model_tool_result_entry
+
+  def held_compaction(*args: Any, **kwargs: Any) -> Any:
+    if held_during == "the_compaction_before_it":
+      compaction_entered.set()
+      # A guard against a held loop, which would never release this, not a clock on the work.
+      compaction_release.wait(timeout=30)
+    return compact(*args, **kwargs)
+
+  append_entered = asyncio.Event()
+  append_release = asyncio.Event()
+  append_durable = runner._append_durable_event
+
+  async def failing_complete_append(event: dict[str, Any]) -> Any:
+    if event.get("type") != "tool_call_complete":
+      return await append_durable(event)
+    if held_during == "the_failing_append":
+      append_entered.set()
+      await append_release.wait()
+    raise RuntimeError("session log refused the append")
+
+  monkeypatch.setattr(runner, "_compact_model_tool_result_entry", held_compaction)
+  monkeypatch.setattr(runner, "_append_durable_event", failing_complete_append)
+
+  async def case() -> BaseException:
+    call = asyncio.create_task(
+      runner._execute_single_tool("tool-held-stop", "lookup", {"query": "q"}, {"tools": []})
+    )
+    if held_during == "the_compaction_before_it":
+      await asyncio.to_thread(compaction_entered.wait)
+    else:
+      await append_entered.wait()
+    call.cancel("caller_aborted")
+    await asyncio.sleep(0)
+    assert not call.done()
+    compaction_release.set()
+    append_release.set()
+    with pytest.raises(asyncio.CancelledError) as stopped:
+      await call
+    return stopped.value
+
+  with caplog.at_level(logging.WARNING, logger="agent_gateway.runner"):
+    stopped = _run(case())
+
+  # The run ends as the caller's stop, and its run_error record names the failure.
+  assert stopped.args == ("caller_aborted",)
+  assert run_interrupted_reason(
+    run_error=stopped, role="writer", shutdown_reason="graceful_shutdown", shutdown_extra_fields={},
+  ) == ("caller_aborted", {})
+  assert isinstance(stopped.__cause__, RuntimeError)
+  assert "caused by RuntimeError" in format_exc(stopped)
+  assert [
+    record.getMessage() for record in caplog.records if "while a stop was held" in record.getMessage()
+  ] == [
+    "Recording a returned tool call failed while a stop was held; the stop ends the run | exception_type=RuntimeError",
+  ]
+
+
 def test_model_cut_leaves_live_result_raw_and_every_retained_copy_projected(
   tmp_path: Path,
   monkeypatch: pytest.MonkeyPatch,
@@ -1081,7 +1262,11 @@ def test_execute_single_tool_resolves_parent_module_helpers(monkeypatch: Any) ->
       prepared.materialize_input(),
     ),
   )
-  monkeypatch.setattr(gateway_runner, "resolve_display", lambda name, tool_input: {"name": name, "input": tool_input})
+  monkeypatch.setattr(
+    gateway_runner,
+    "resolve_display",
+    lambda name, tool_input, tool_definitions, section_headers: {"name": name, "input": tool_input},
+  )
   monkeypatch.setattr(gateway_runner, "_build_tool_call_start_event", _start_event)
   monkeypatch.setattr(gateway_runner, "_build_tool_call_complete_event", _complete_event)
   monkeypatch.setattr(gateway_runner, "classify_semantic_tool_error", _semantic)
@@ -1099,8 +1284,15 @@ def test_execute_single_tool_resolves_parent_module_helpers(monkeypatch: Any) ->
   assert tool_name == "file_read"
   assert extra_blocks == []
   assert json.loads(live_entry["content"]) == {"status": "ok", "echo": {"path": "secret.txt"}}
+  assert start_calls[0]["tool_input"] == {"path": "[patched]"}
+  assert start_calls[0]["call_index"] == 3
+  assert complete_calls[0]["result"] == {"status": "ok", "echo": {"path": "secret.txt"}}
+  assert semantic_calls == [{"status": "ok", "echo": {"path": "secret.txt"}}]
 
   events = [entry.event for entry in runner._log.entries]
+  assert events[0]["type"] == "patched_start"
+  assert events[0]["display"] == {"name": "file_read", "input": {"path": "[patched]"}}
+  assert events[-1]["type"] == "patched_complete"
   assert events[-1]["final_tool_result_blocks"][0]["content"] == live_entry["content"]
 
 
@@ -1303,6 +1495,54 @@ def test_readable_resource_event_of_an_unsigned_autonomous_context_has_no_contro
   assert event["run_id"] is None
   assert event["session_id"] == "autonomous-session-scoped"
 
+
+
+def test_oversized_readable_resource_compacts_and_spills_instead_of_dropping(
+  tmp_path: Path,
+  monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  from agent_gateway.control_plane.readable_resources import _content_payload
+  from agent_gateway.tool_result_spill import SpillCapabilities, SpillSink
+
+  monkeypatch.setattr(runner_tool_execution, "_READABLE_RESOURCE_MAX_CONTENT_BYTES", 512)
+  full_content = "HEADER: Filing Data\n" + ("row=1234567890\n" * 120)
+  full_bytes = full_content.encode("utf-8")
+  snapshot = {
+    "contract_name": "MarkdownNote",
+    "content_type": "text/markdown",
+    "content_class": "human_readable",
+    "source_path": "filings/large.md",
+    "content_snapshot_id": "sha256:oversized",
+    "content_sha256": hashlib.sha256(full_bytes).hexdigest(),
+    "content_bytes": len(full_bytes),
+    "content": full_content,
+    "truncated": False,
+  }
+  runner = _readable_resource_runner(session_id="control-run-oversized")
+  runner._spill_dir_provider = SpillSink(
+    root_provider=lambda: str(tmp_path),
+    capabilities=SpillCapabilities(spill_read=True),
+  )
+
+  event = runner_tool_execution._readable_resource_event_from_snapshot(
+    runner,
+    snapshot,
+    tool_call_id="tool-oversized",
+    tool_name="memory_write",
+    timestamp=1.0,
+  )
+
+  assert event is not None
+  assert event["truncated"] is True
+  assert event["compacted_from_oversized"] is True
+  assert event["full_content_bytes"] == len(full_bytes)
+  assert event["content_bytes"] <= 512
+  assert event.get("spill_ref")
+  assert event.get("spill_path") and Path(event["spill_path"]).exists()
+  # Served preview still passes readable_resources strict byte & sha256 integrity validation.
+  served_content, served_bytes, _ = _content_payload(event)
+  assert served_bytes == event["content_bytes"]
+  assert "[readable resource compacted:" in served_content
 
 def test_background_result_queues_ack_only_after_durable_tool_result() -> None:
   dispatcher = _BackgroundResultDispatcher({})
@@ -1611,7 +1851,8 @@ def _profile_excluded_error(tool_name: str) -> dict[str, Any]:
     "code": "tool_excluded",
     "message": (
       f"Tool '{tool_name}' is excluded by the profile's static excluded tools "
-      "and is not available in this run."
+      "and is not available in this run, so it did not run; calling it again in "
+      "this run returns this same result. The run's other tools are unaffected."
     ),
     "data": {"excluding_owner": "profile", "next_call": None, "type": "operational_failure"},
   }
@@ -2427,6 +2668,14 @@ class _RecordedMcpRoutes:
   def get_policy_tool_name(tool_name: str) -> str | None:
     return tool_name if tool_name == "filings_search" else None
 
+  @staticmethod
+  def get_tool_definitions() -> list[dict[str, Any]]:
+    return []
+
+  @staticmethod
+  def get_tool_section_headers() -> dict[str, dict[str, str]]:
+    return {}
+
 
 def _dispatch_runner(dispatcher: Any, **kwargs: Any) -> AgentRunner:
   if isinstance(dispatcher, _RecordedDispatcher):
@@ -3171,7 +3420,7 @@ class _RejectingCodeExecuteDispatcher(_FailingPreparationDispatcher):
 
 
 _NVDA_8485_JOURNAL = (
-  Path.home()
+  _login_home()
   / ".local/state/hank/evidence/isolated-gateways"
   / "20261024T111109Z-p8485-ai79db99836665/state/logs/chat"
   / "sess_0fe7f8faf35648baaade82d44984381e.jsonl"
@@ -3434,7 +3683,7 @@ def test_model_error_data_preserves_owner_type_and_repair(owner):
   ({"code": "tool_timeout"}, "timeout"),
   ({"code": "cancelled"}, "interrupted"),
   ({"code": "portfolio_not_found"}, "integrity_refusal"),
-  ({"code": "role_policy_denied"}, "confirmation_required"),
+  ({"code": "role_policy_denied"}, "not_permitted"),
   ({"code": "needs_decision"}, "needs_decision"),
   ({"code": "other"}, "operational_failure"),
   ({"code": "invalid_input", "type": "upstream_failure"}, "upstream_failure"),
@@ -3466,6 +3715,63 @@ def test_semantic_model_error_preserves_owner_fields(location, next_call):
   assert visible["error"]["type"] == "integrity_refusal"
   assert visible["error"]["next_call"] == next_call
   assert payload["error"]["code"] == "invalid_input"
+
+
+@pytest.mark.parametrize("owner_type", ["INVALID_JUDGMENT", "UPSTREAM_FAILURE", "SAFETY_MODE_BLOCK"])
+def test_semantic_model_error_keeps_an_owner_type_outside_the_vocabulary(owner_type):
+  # An FMS door's envelope (`api/fms/core/errors.py`): callers branch on
+  # `error.type`, so the model reads the owner's word, not a classified family.
+  payload = {"status": "error", "error": {
+    "type": owner_type, "message": "refused", "recoverable": True, "data": {"reason": "x"},
+  }}
+  runner = _dispatch_runner(_RecordedDispatcher([(payload, None)]))
+  entry, _, _ = _run(runner._execute_single_tool("tool-1", "fms_persist", {}, {"tools": []}))
+  assert entry["is_error"] is True
+  assert json.loads(entry["content"])["error"]["type"] == owner_type
+
+
+def test_error_type_handles_domain_data_type_empty_types_and_padding_cleanly():
+  # (1) Domain `data.type: "equity"` never masks a not-found error on either path.
+  risk_not_found = {"status": "error", "error": {"code": "not_found", "message": "missing", "data": {"type": "equity"}}}
+  outcome = _run(_dispatch_runner(_RecordedDispatcher([(risk_not_found, None)])).execute_tool_call("t-1", "lookup", {}))
+  assert outcome.error_type == "integrity_refusal"
+  assert json.loads(outcome.result_entry["content"])["error"]["type"] == "integrity_refusal"
+  data = runner_tool_execution._model_error_data({"code": "not_found", "data": {"type": "equity"}})
+  assert data is not None and data["type"] == "integrity_refusal"
+
+  # (3) Empty / whitespace / non-string `type` fails closed on both status-error and dispatcher-error paths.
+  for bad in ("", "  ", 7, None):
+    bad_data = runner_tool_execution._model_error_data({"code": "invalid_period", "type": bad})
+    assert bad_data is not None and bad_data["type"] == "operational_failure"
+  empty_status = {"status": "error", "error": {"type": "", "code": "invalid_period", "message": "bad period"}}
+  outcome_empty = _run(_dispatch_runner(_RecordedDispatcher([(empty_status, None)])).execute_tool_call("t-2", "lookup", {}))
+  assert outcome_empty.error_type == "operational_failure"
+  assert json.loads(outcome_empty.result_entry["content"])["error"]["type"] == "operational_failure"
+
+  # (6) Padded vocabulary word trims cleanly on both surfaces.
+  padded = {"status": "error", "error": {"type": " bad_input ", "message": "bad"}}
+  outcome_padded = _run(_dispatch_runner(_RecordedDispatcher([(padded, None)])).execute_tool_call("t-3", "lookup", {}))
+  assert outcome_padded.error_type == "bad_input"
+  assert json.loads(outcome_padded.result_entry["content"])["error"]["type"] == "bad_input"
+
+def test_semantic_model_error_carries_the_fms_refusals_next_call_not_a_null():
+  # Risk's research adapter returns an FMS refusal as `error: <string>` beside
+  # `fms_error.data`, where the repair call lives. The model reads `next_call` on
+  # the error; it must be that call, not the null written for "no repair named".
+  next_call = {"tool_name": "filings_read", "arguments": {"document_id": "edgar:1", "char_start": 0, "char_end": 20000}}
+  fms_data = {"reason": "unverified_citation", "got": [{"alias": "src_1"}], "next_call": next_call}
+  payload = {
+    "status": "error",
+    "error": "fms_invalid_judgment",
+    "validation_error": True,
+    "fms_error": {"type": "INVALID_JUDGMENT", "message": "unverified_citation", "data": fms_data},
+  }
+  runner = _dispatch_runner(_RecordedDispatcher([(payload, None)]))
+  entry, _, _ = _run(runner._execute_single_tool("tool-1", "preview_patch_ops", {}, {"tools": []}))
+  assert entry["is_error"] is True
+  visible = json.loads(entry["content"])
+  assert visible["next_call"] == next_call
+  assert visible["fms_error"]["data"]["reason"] == "unverified_citation"
 
 
 def test_semantic_model_error_without_owner_repair_has_explicit_null():
@@ -3519,7 +3825,6 @@ def test_execute_tool_call_returns_canonical_success_and_dispatch_metadata(monke
   assert outcome.extra_blocks == extra_blocks
   assert outcome.load_servers == ()
   assert outcome.load_local_tools == ()
-  assert outcome.skill_allow_activated is False
 
 
 def test_execute_tool_call_returns_enriched_owner_error() -> None:
@@ -3586,16 +3891,10 @@ def test_execute_tool_call_projects_private_controls_and_preserves_chat_mutation
     "status": "success",
     "_load_servers": ["research-corpus-mcp"],
     "_load_local_tools": ["lookup"],
-    "_active_skill_allow": ["lookup"],
   }
   runner = _runner(_RecordedDispatcher([(payload, None)]))
   base_kwargs: dict[str, Any] = {"tools": []}
   mutated_kwargs: list[dict[str, Any]] = []
-
-  def activate(tool_names: Any, kwargs: dict[str, Any]) -> None:
-    assert tool_names == ["lookup"]
-    kwargs["skill_allowed"] = tool_names
-    mutated_kwargs.append(kwargs)
 
   def refresh(kwargs: dict[str, Any], servers: list[str]) -> None:
     assert servers == ["research-corpus-mcp"]
@@ -3606,7 +3905,6 @@ def test_execute_tool_call_projects_private_controls_and_preserves_chat_mutation
     kwargs["tools"] = [{"name": "lookup"}]
     mutated_kwargs.append(kwargs)
 
-  monkeypatch.setattr(runner, "_activate_skill_allow", activate)
   monkeypatch.setattr(runner, "_refresh_tools", refresh)
   monkeypatch.setattr(runner, "_rebuild_filtered_tool_definitions", rebuild)
   monkeypatch.setattr(runner, "_newly_exposed_tool_names", lambda kwargs, before: ["lookup"])
@@ -3620,7 +3918,6 @@ def test_execute_tool_call_projects_private_controls_and_preserves_chat_mutation
     assert all(kwargs is base_kwargs for kwargs in mutated_kwargs)
     assert base_kwargs == {
       "tools": [{"name": "lookup"}],
-      "skill_allowed": ["lookup"],
       "servers": ["research-corpus-mcp"],
     }
   else:
@@ -3629,10 +3926,9 @@ def test_execute_tool_call_projects_private_controls_and_preserves_chat_mutation
     assert outcome.result == {"status": "success"}
     assert outcome.load_servers == ("research-corpus-mcp",)
     assert outcome.load_local_tools == ("lookup",)
-    assert outcome.skill_allow_activated is True
     assert outcome.error_type is None
     assert base_kwargs == {"tools": []}
-  assert len(mutated_kwargs) == 3
+  assert len(mutated_kwargs) == 2
   assert json.loads(entry["content"]) == {"status": "success"}
   assert entry["exposed_tools"] == ["lookup"]
   assert _complete_event(runner)["result"] == {"status": "success"}
@@ -3855,3 +4151,229 @@ def test_delayed_cancel_during_retry_backoff_refuses_second_attempt_with_typed_c
   assert complete["dispatch"]["attempts"] == 1
   assert complete["error"]["code"] == "cancelled"
   assert complete["error"]["data"]["type"] == "interrupted"
+
+
+class _DeskReplica:
+  """A placed runtime's durability channel: the wire's `_exchange` replaced by a recorder."""
+
+  def __init__(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, *, refuse: str | None = None) -> None:
+    from agent_gateway import artifact_paths, desk_durability, desk_save_wait, runtime_placement
+
+    monkeypatch.setenv("USER_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("HANK_USER_STORAGE_ID", "alice")
+    monkeypatch.setenv(desk_durability.DESK_DURABILITY_SOCKET_ENV, str(tmp_path / "desk.sock"))
+    placed_root = runtime_placement.placed_desk_root()
+    assert placed_root is not None and placed_root == artifact_paths.user_desk_root(tmp_path, "alice")
+    self.root: Path = placed_root
+    self.root.mkdir(parents=True)
+    (self.root / "research.db").write_bytes(b"")
+    self.requests: list[Any] = []
+    self.refuse = refuse
+
+    def exchange(socket_path: Any, request: Any, timeout: float) -> Any:
+      self.requests.append(request)
+      if self.refuse is not None:
+        raise desk_durability.DeskNotDurable(self.refuse)
+      return desk_durability.DeskDurable(1, {})
+
+    monkeypatch.setattr(desk_durability, "_exchange", exchange)
+    # The product policy waits for every tool but a scratch one.
+    monkeypatch.setattr(
+      desk_save_wait,
+      "load_server_policy_module",
+      lambda: SimpleNamespace(tool_save_waits_for_replica=lambda name: name != "scratch_note"),
+    )
+
+
+def _desk_tool_call(tool_name: str, script: list[tuple[Any, dict[str, Any] | None]]) -> Any:
+  runner = _dispatch_runner(_RecordedDispatcher(script))
+  return _run(runner.execute_tool_call("desk-save", tool_name, {}))
+
+
+def test_a_save_tool_waits_once_on_the_desks_databases_and_answers_unchanged(
+  monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+  desk = _DeskReplica(monkeypatch, tmp_path)
+  payload = {"status": "saved", "id": 7}
+
+  outcome = _desk_tool_call("save_note", [(dict(payload), None)])
+
+  assert [request.databases for request in desk.requests] == [[str(desk.root / "research.db")]]
+  assert desk.requests[0].files == []
+  assert outcome.result == payload
+  assert json.loads(outcome.result_entry["content"]) == payload
+
+
+def test_a_save_the_replica_refuses_answers_unconfirmed_with_the_commit_standing(
+  monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+  desk = _DeskReplica(monkeypatch, tmp_path, refuse="replica unreachable")
+
+  outcome = _desk_tool_call("save_note", [({"status": "saved", "id": 7}, None)])
+
+  expected = {"status": "saved", "id": 7, "durability": "unconfirmed", "durability_reason": "replica unreachable"}
+  assert len(desk.requests) == 1
+  assert outcome.error is None
+  assert outcome.result == expected
+  assert json.loads(outcome.result_entry["content"]) == expected
+
+
+def test_a_non_dict_save_result_is_wrapped_so_the_unconfirmed_marker_survives(
+  monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+  _DeskReplica(monkeypatch, tmp_path, refuse="replica unreachable")
+
+  outcome = _desk_tool_call("save_note", [(["a", "b"], None)])
+
+  assert outcome.result == {
+    "result": ["a", "b"], "durability": "unconfirmed", "durability_reason": "replica unreachable",
+  }
+
+
+def test_an_exempt_tool_and_a_failed_call_answer_without_contacting_the_replica(
+  monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+  desk = _DeskReplica(monkeypatch, tmp_path, refuse="replica unreachable")
+
+  exempt = _desk_tool_call("scratch_note", [({"status": "saved"}, None)])
+  failed = _desk_tool_call("save_note", [(None, {"code": "invalid_input", "message": "bad"})])
+
+  assert desk.requests == []
+  assert exempt.result == {"status": "saved"}
+  assert failed.error is not None and failed.result is None
+
+
+def test_an_unplaced_runtime_never_contacts_a_replica(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+  desk = _DeskReplica(monkeypatch, tmp_path, refuse="replica unreachable")
+  monkeypatch.delenv("HANK_USER_STORAGE_ID")
+  monkeypatch.delenv("HANK_DESK_DURABILITY_SOCKET")
+
+  outcome = _desk_tool_call("save_note", [({"status": "saved"}, None)])
+
+  assert desk.requests == []
+  assert outcome.result == {"status": "saved"}
+
+
+def test_runner_real_policy_waits_for_save_but_not_read_or_preview(
+  monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+  from agent.shared import server_policies
+  from agent_gateway import desk_save_wait
+  from hank_model_transport.policy_imports import configure_server_policy, load_server_policy_module
+
+  desk = _DeskReplica(monkeypatch, tmp_path, refuse="replica unreachable")
+  # Keep the wire recorder, but resolve the actual embedding application's policy.
+  monkeypatch.setattr(desk_save_wait, "load_server_policy_module", load_server_policy_module)
+  previous = load_server_policy_module()
+  configure_server_policy(server_policies)
+  try:
+    saved = _desk_tool_call("memory_write", [({"status": "saved", "id": 7}, None)])
+    expected = {
+      "status": "saved", "id": 7,
+      "durability": "unconfirmed", "durability_reason": "replica unreachable",
+    }
+    assert saved.error is None
+    assert saved.result == expected
+    assert json.loads(saved.result_entry["content"]) == expected
+    assert len(desk.requests) == 1
+
+    for name in ("session_query", "fms_propose_assumption_audit"):
+      outcome = _desk_tool_call(name, [({"ok": True}, None)])
+      assert outcome.error is None
+      assert outcome.result == {"ok": True}
+      assert json.loads(outcome.result_entry["content"]) == {"ok": True}
+      assert len(desk.requests) == 1
+  finally:
+    configure_server_policy(previous)
+
+
+def test_workflow_attachment_survives_replica_refusal(
+  monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+  from agent_workflow_contracts import (
+    AuthoredDeliverySummary, DeliveryEnvelopeV1, DeliveryPrimary,
+    DeliverySettlement, PublishedInlineView, PublishedOutput,
+    PublishedOutputRef, WorkflowDeliverySpecV1, WorkflowResult,
+  )
+
+  desk = _DeskReplica(monkeypatch, tmp_path, refuse="replica unreachable")
+  publications = []
+  for name, text in (("synthesis", "Full report"), ("delivery_summary", "Summary")):
+    digest = hashlib.sha256(text.encode()).hexdigest()
+    contract = ContractRef(
+      namespace="agent-workflow", name=name, version="v1",
+      digest="sha256:" + digest,
+    )
+    publications.append(PublishedOutput(
+      name=name,
+      output_id=f"wout:workflow-1:phase:1:revision:1:{name}",
+      contract=contract,
+      content=ContentHandle(
+        content_id="sha256:" + digest, content_sha256=digest,
+        content_chars=len(text), content_bytes=len(text.encode()),
+        contract=contract, media_type="text/markdown; charset=utf-8",
+        encoding="utf-8", retention="durable",
+      ),
+      inline_view=PublishedInlineView(value=text),
+    ))
+  primary, summary = publications
+  envelope = DeliveryEnvelopeV1(
+    schema_version="1.0", workflow_run_id="workflow-1", phase_number=1, revision=1,
+    summary=AuthoredDeliverySummary(
+      text="Summary", source=PublishedOutputRef.from_output(summary),
+    ),
+    primary=DeliveryPrimary(
+      name="synthesis", published_output_ref=PublishedOutputRef.from_output(primary),
+    ),
+  )
+  payload = _aggregate_workflow_result_payload()
+  payload["view"]["delivery_status"] = "complete"
+  payload["published_outputs"] = [item.model_dump(mode="json") for item in publications]
+  payload["delivery"] = DeliverySettlement(
+    status="complete", phase_number=1, revision=1,
+    spec=WorkflowDeliverySpecV1(
+      presentation="attachment", primary_selector="synthesis",
+      summary_selector="delivery_summary",
+    ),
+    envelope=envelope,
+  ).model_dump(mode="json")
+  payload = {"ok": True, "action": "result", **WorkflowResult.model_validate(payload).model_dump(mode="json")}
+  runner = _dispatch_runner(_RecordedDispatcher([(payload, None)]))
+
+  outcome = _run(runner.execute_tool_call("desk-workflow", "workflow_run", {}))
+
+  assert outcome.error is None
+  assert outcome.result["durability"] == "unconfirmed"
+  assert outcome.result["durability_reason"] == "replica unreachable"
+  assert json.loads(outcome.result_entry["content"])["durability"] == "unconfirmed"
+  attachment = runner._pending_workflow_output_attachments["workflow-1"]
+  assert attachment.envelope == envelope
+  assert len(desk.requests) == 1
+
+
+def test_risk_listing_question_reaches_the_model_as_bad_input_once(declared_read_effects: None) -> None:
+  candidates = [
+    {"symbol": "SHOP", "market": "XNYS", "answer_as": "SHOP@XNYS"},
+    {"symbol": "SHOP.TO", "market": "XTSE", "answer_as": "SHOP@XTSE"},
+  ]
+  reply = {
+    "status": "error",
+    "error": "SHOP is listed on 2 markets. Which listing do you mean?",
+    "error_type": "asked",
+    "error_code": "listing_asked",
+    "listing_questions": [{"given": "SHOP", "question": "Which listing?", "candidates": candidates}],
+  }
+  dispatcher = _RecordedDispatcher([(json.loads(json.dumps(reply)), None)])
+  runner = _dispatch_runner(dispatcher)
+  entry, _, _ = _run(runner._execute_single_tool("tool-1", "filings_search", {}, {"tools": []}))
+  assert dispatcher.calls == 1
+  assert _complete_event(runner)["dispatch"]["attempts"] == 1
+  visible = json.loads(entry["content"])
+  assert visible["type"] == "bad_input"
+  assert visible["listing_questions"][0]["candidates"] == candidates
+
+  outcome = _run(_dispatch_runner(_RecordedDispatcher([(reply, None)])).execute_tool_call(
+    "public-listing-question", "filings_search", {},
+  ))
+  assert outcome.error_type == "bad_input"
+  assert outcome.outcome == "error_semantic"

@@ -51,27 +51,29 @@ from pydantic import (
   StringConstraints,
 )
 
+from .tool_result_spill import SpillSink, write_spill_set
+
 DEFAULT_SUBAGENT_RETURN_CONTRACT = "report-base-v1"
 EXPLORE_FINDINGS_RETURN_CONTRACT = "explore-findings-v1"
 VERIFY_FINDING_RETURN_CONTRACT = "verify-finding-v1"
 ARTIFACT_BRIEF_RETURN_CONTRACT = "artifact-brief-v1"
 TERMINAL_TOOL_RESULT_RETURN_CONTRACT = "terminal-tool-result-v1"
 
-# These semantic caps replace the legacy assumption that compactness can be
-# recovered by truncating one serialized response after the child finishes.
-REPORT_SUMMARY_MAX_CHARS = 2_000
-REPORT_FINDING_CLAIM_MAX_CHARS = 1_200
-REPORT_FINDINGS_MAX_ITEMS = 12
-REPORT_CONFIDENCE_MAX_CHARS = 64
-REPORT_ARTIFACTS_MAX_ITEMS = 32
-REPORT_CAVEAT_MAX_CHARS = 600
-REPORT_CAVEATS_MAX_ITEMS = 8
-REPORT_REFERENCE_VALUE_MAX_CHARS = 1_024
+# Generous reference bounds; inline parent-visible projections exceeding
+# REPORT_SERIALIZED_MAX_BYTES are compacted/spilled via project_report_for_parent
+# rather than failing Pydantic validation after the child finishes work.
+REPORT_SUMMARY_MAX_CHARS = 32_000
+REPORT_FINDING_CLAIM_MAX_CHARS = 16_000
+REPORT_FINDINGS_MAX_ITEMS = 128
+REPORT_CONFIDENCE_MAX_CHARS = 256
+REPORT_ARTIFACTS_MAX_ITEMS = 128
+REPORT_CAVEAT_MAX_CHARS = 8_000
+REPORT_CAVEATS_MAX_ITEMS = 64
+REPORT_REFERENCE_VALUE_MAX_CHARS = 2_048
 REPORT_SERIALIZED_MAX_BYTES = 24_000
 CHILD_EVIDENCE_EXTERNALIZATION_MAX_BYTES = 64 * 1024 * 1024
 CHILD_EVIDENCE_EXTERNALIZATION_MAX_NODES = 100_000
 CHILD_EVIDENCE_EXTERNALIZATION_MAX_DEPTH = 64
-
 def report_contract_ref(contract_name: str) -> ContractRef:
   """Return the immutable wire identity for one gateway projection contract."""
 
@@ -295,21 +297,20 @@ NonEmptyReferenceValue: TypeAlias = Annotated[
 ]
 SummaryText: TypeAlias = Annotated[
   str,
-  StringConstraints(strip_whitespace=True, min_length=1, max_length=REPORT_SUMMARY_MAX_CHARS),
+  StringConstraints(strip_whitespace=True, min_length=1),
 ]
 FindingClaim: TypeAlias = Annotated[
   str,
-  StringConstraints(strip_whitespace=True, min_length=1, max_length=REPORT_FINDING_CLAIM_MAX_CHARS),
+  StringConstraints(strip_whitespace=True, min_length=1),
 ]
 ConfidenceText: TypeAlias = Annotated[
   str,
-  StringConstraints(strip_whitespace=True, min_length=1, max_length=REPORT_CONFIDENCE_MAX_CHARS),
+  StringConstraints(strip_whitespace=True, min_length=1),
 ]
 CaveatText: TypeAlias = Annotated[
   str,
-  StringConstraints(strip_whitespace=True, min_length=1, max_length=REPORT_CAVEAT_MAX_CHARS),
+  StringConstraints(strip_whitespace=True, min_length=1),
 ]
-
 
 class CitationReference(BaseModel):
   model_config = ConfigDict(extra="forbid", frozen=True)
@@ -394,7 +395,9 @@ class Finding(BaseModel):
 
   claim: FindingClaim
   evidence_ref: ReportReference | None = None
-  confidence: ConfidenceText | None = None
+  # A child's free-text note on how sure it is, not a stated judgment confidence on the
+  # one scale (schema/confidence.py); named apart so no reader takes it for one.
+  confidence_note: ConfidenceText | None = None
 
 
 class ReportBase(BaseModel):
@@ -408,39 +411,9 @@ class ReportBase(BaseModel):
   model_config = ConfigDict(extra="allow")
 
   summary: SummaryText
-  findings: list[Finding] = Field(default_factory=list, max_length=REPORT_FINDINGS_MAX_ITEMS)
-  artifacts: list[ReportReference] = Field(default_factory=list, max_length=REPORT_ARTIFACTS_MAX_ITEMS)
-  caveats: list[CaveatText] = Field(default_factory=list, max_length=REPORT_CAVEATS_MAX_ITEMS)
-
-
-class CompactReport(ReportBase):
-  """Default report contract for generic and otherwise undeclared profiles."""
-
-  model_config = ConfigDict(extra="forbid")
-
-
-class ExploreFindingsReport(ReportBase):
-  """Compact coverage report returned by the purpose-named explore role."""
-
-  model_config = ConfigDict(extra="forbid")
-
-  coverage: list[FindingClaim] = Field(max_length=REPORT_FINDINGS_MAX_ITEMS)
-  follow_ups: list[FindingClaim] = Field(max_length=REPORT_CAVEATS_MAX_ITEMS)
-
-
-class VerifyFindingReport(ReportBase):
-  """Adversarial verdict for one claim under review."""
-
-  model_config = ConfigDict(extra="forbid")
-
-  target_claim: FindingClaim
-  verdict: Literal[
-    "supported",
-    "weakened",
-    "refuted",
-    "insufficient_evidence",
-  ]
-  recommended_action: Literal["keep", "revise", "drop", "investigate"]
+  findings: list[Finding] = Field(default_factory=list)
+  artifacts: list[ReportReference] = Field(default_factory=list)
+  caveats: list[CaveatText] = Field(default_factory=list)
 
 
 class ArtifactBriefReport(ReportBase):
@@ -449,9 +422,8 @@ class ArtifactBriefReport(ReportBase):
   model_config = ConfigDict(extra="forbid")
 
   artifact_title: FindingClaim
-  key_points: list[FindingClaim] = Field(max_length=REPORT_FINDINGS_MAX_ITEMS)
-  omissions: list[CaveatText] = Field(max_length=REPORT_CAVEATS_MAX_ITEMS)
-
+  key_points: list[FindingClaim] = Field(default_factory=list)
+  omissions: list[CaveatText] = Field(default_factory=list)
 
 def _evidence_fits_externalization_bound(
   *,
@@ -699,17 +671,143 @@ class ReportContractRegistry(Protocol):
   ) -> ContractValidationResult: ...
 
 
+def _canonical_json_text(payload: Mapping[str, Any]) -> str:
+  return json.dumps(
+    payload,
+    ensure_ascii=True,
+    allow_nan=False,
+    separators=(",", ":"),
+    sort_keys=True,
+  )
+
+
 def canonical_report_size_bytes(report: ReportBase) -> int:
   payload = report.model_dump(mode="json", serialize_as_any=True)
-  return len(
-    json.dumps(
-      payload,
-      ensure_ascii=True,
-      allow_nan=False,
-      separators=(",", ":"),
-      sort_keys=True,
-    ).encode("utf-8")
-  )
+  return len(_canonical_json_text(payload).encode("utf-8"))
+
+
+def _truncate_inline_text(text: str, max_chars: int) -> str:
+  if len(text) <= max_chars:
+    return text
+  suffix = "… [truncated]"
+  if max_chars <= len(suffix):
+    return text[:max_chars]
+  return text[: max_chars - len(suffix)].rstrip() + suffix
+
+
+def project_report_for_parent(
+  report: ReportBase,
+  *,
+  max_bytes: int = REPORT_SERIALIZED_MAX_BYTES,
+  spill_sink: SpillSink | None = None,
+  spill_dir: str | Path | None = None,
+  tool_use_id: str | None = None,
+) -> dict[str, Any]:
+  """Project a validated report for parent consumption, spilling/compacting if oversized.
+
+  Reports within ``max_bytes`` return their exact JSON payload unchanged.
+  Larger reports are never rejected: full JSON is spilled when ``spill_sink``
+  or ``spill_dir`` is available, and the returned inline projection is
+  compacted with explicit truncation metadata (``held_back_findings_count``,
+  ``spill_path`` / ``spill_ref``).
+  """
+  full_payload: dict[str, Any] = report.model_dump(mode="json", serialize_as_any=True)
+  full_text = _canonical_json_text(full_payload)
+  full_bytes = len(full_text.encode("utf-8"))
+  if full_bytes <= max_bytes:
+    return full_payload
+
+  spill_path: str | None = None
+  spill_ref: str | None = None
+  if spill_sink is not None:
+    try:
+      publication = write_spill_set(
+        sink=spill_sink,
+        tool_name="sub_agent_report",
+        tool_use_id=tool_use_id or hashlib.sha256(full_text.encode("utf-8")).hexdigest()[:16],
+        content=full_text,
+        model_max_chars=max(1_024, max_bytes),
+      )
+      spill_path = publication.abspath
+      spill_ref = publication.spill_ref
+    except Exception:
+      spill_path = None
+      spill_ref = None
+  elif spill_dir is not None:
+    try:
+      target_dir = Path(spill_dir)
+      target_dir.mkdir(parents=True, exist_ok=True)
+      digest = hashlib.sha256(full_text.encode("utf-8")).hexdigest()[:16]
+      target_file = target_dir / f"sub_agent_report_{digest}.json"
+      target_file.write_text(full_text, encoding="utf-8")
+      spill_path = str(target_file)
+    except OSError:
+      spill_path = None
+
+  projected: dict[str, Any] = dict(full_payload)
+  projected["truncated"] = True
+  projected["full_serialized_bytes"] = full_bytes
+  if spill_path is not None:
+    projected["spill_path"] = spill_path
+  if spill_ref is not None:
+    projected["spill_ref"] = spill_ref
+
+  def _current_bytes() -> int:
+    return len(_canonical_json_text(projected).encode("utf-8"))
+
+  # 1. Trim overly long summary first so metadata and findings retain room.
+  summary = projected.get("summary")
+  if isinstance(summary, str) and len(summary) > max(512, max_bytes // 3):
+    projected["summary"] = _truncate_inline_text(summary, max(512, max_bytes // 3))
+
+  # 2. Drop trailing findings until within budget, tracking held_back_findings_count.
+  held_back_findings = 0
+  findings = list(projected.get("findings") or [])
+  while findings and _current_bytes() > max_bytes:
+    findings.pop()
+    held_back_findings += 1
+    projected["findings"] = findings
+    projected["held_back_findings_count"] = held_back_findings
+
+  # If a single finding claim or remaining fields still exceed budget, clip claims.
+  if _current_bytes() > max_bytes and findings:
+    clipped_findings: list[dict[str, Any]] = []
+    for item in findings:
+      if isinstance(item, dict) and isinstance(item.get("claim"), str):
+        clipped = dict(item)
+        clipped["claim"] = _truncate_inline_text(clipped["claim"], 400)
+        clipped_findings.append(clipped)
+      else:
+        clipped_findings.append(item)
+    projected["findings"] = clipped_findings
+    while projected["findings"] and _current_bytes() > max_bytes:
+      projected["findings"].pop()
+      held_back_findings += 1
+      projected["held_back_findings_count"] = held_back_findings
+
+  # 3. Trim secondary list fields if still above budget.
+  for list_key in ("caveats", "coverage", "follow_ups", "key_points", "omissions"):
+    items = projected.get(list_key)
+    if not isinstance(items, list):
+      continue
+    items_copy = list(items)
+    held_back = 0
+    while items_copy and _current_bytes() > max_bytes:
+      items_copy.pop()
+      held_back += 1
+      projected[list_key] = items_copy
+    if held_back:
+      projected[f"held_back_{list_key}_count"] = held_back
+
+  # 4. Final summary clamp if metadata + summary alone exceeded max_bytes.
+  if _current_bytes() > max_bytes and isinstance(projected.get("summary"), str):
+    projected["summary"] = _truncate_inline_text(projected["summary"], max(128, max_bytes // 4))
+
+  if held_back_findings:
+    projected["held_back_findings_count"] = held_back_findings
+  else:
+    projected.setdefault("held_back_findings_count", 0)
+  return projected
 
 
 __all__ = [
@@ -720,13 +818,11 @@ __all__ = [
   "CHILD_EVIDENCE_EXTERNALIZATION_MAX_DEPTH",
   "CHILD_EVIDENCE_EXTERNALIZATION_MAX_NODES",
   "CitationReference",
-  "CompactReport",
   "ContractValidationError",
   "ContractValidationErrorCode",
   "ContractValidationResult",
   "DEFAULT_SUBAGENT_RETURN_CONTRACT",
   "EXPLORE_FINDINGS_RETURN_CONTRACT",
-  "ExploreFindingsReport",
   "Finding",
   "FinalNarrativeArtifactReference",
   "FmsArtifactReference",
@@ -740,11 +836,11 @@ __all__ = [
   "ReportContractRegistry",
   "ReportReference",
   "VERIFY_FINDING_RETURN_CONTRACT",
-  "VerifyFindingReport",
   "canonical_report_size_bytes",
   "canonical_projection",
   "build_task_result",
   "child_evidence_fits_externalization_bound",
+  "project_report_for_parent",
   "report_contract_ref",
   "terminal_narrative_content_handle",
 ]

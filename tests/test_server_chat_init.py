@@ -22,12 +22,14 @@ from model_authority.selection import TierModelsDefault
 from agent_gateway import AgentRunner, McpClientManager, ToolDispatcher
 
 from agent_gateway.auth import AuthConfig, ResolverResult
-from model_authority.binding import ModelSelectionIntent
+from model_authority.binding import CredentialHandle, ModelSelectionIntent
 from model_authority.capabilities import CAPABILITY_IDS
 from model_authority.current import INITIAL_MODEL_REGISTRY, INITIAL_MODEL_SELECTION_POLICY
+from model_authority.loader import PACKAGED_AUTHORITY_DIR, load_model_authority
 from model_authority.registry import ProductModelRegistry
 from model_authority.schema import SCHEMA
 from model_authority.selection import ProductModelSelectionPolicy
+from model_authority.run_route import read_run_route, serialize_run_route
 from agent_gateway.model_preferences import ModelPreferenceStore
 from agent_gateway.server import ChatRuntime, GatewayServerConfig, create_gateway_app
 from agent_gateway.session import bind_session_credentials
@@ -55,6 +57,7 @@ def _resolver_result(channel: str = "cli") -> ResolverResult:
   return ResolverResult(
     user_id="alice",
     channel=channel,
+    signed_in_person=channel != "mcp",
     auth_config=_auth_config(),
     credential_principal="service",
     allow_service_for_interactive=True,
@@ -74,6 +77,7 @@ def _make_app(
   model_preference_store: ModelPreferenceStore | None = None,
   model_registry=None,
   model_selection_policy=None,
+  service_provider_handles=None,
 ):
   async def _build_chat_runtime(_session, request, _channel, _auth_manager, *, storage_root: Path | None = None):
     def _build_runner(event_log, session_id, started_at):
@@ -99,6 +103,7 @@ def _make_app(
       model_selection_policy=model_selection_policy or INITIAL_MODEL_SELECTION_POLICY,
       credentials_resolver=credentials_resolver,
       model_preference_store=model_preference_store,
+      service_provider_handles=service_provider_handles or {},
       build_chat_runtime=_build_chat_runtime,
       on_session_created=on_session_created,
     )
@@ -259,6 +264,120 @@ def test_put_preference_with_current_revision_keeps_specific_refusal(
 
   assert response.status_code == 422, response.text
   assert response.json()["error_code"] == "capability_model_unavailable"
+
+
+_DEEPSEEK = "ollama_cloud.deepseek-v4-1-flash"
+_KIMI = "ollama_cloud.kimi-k3"
+_OUT_OF_POOL = "openai.gpt-6-1-sol"
+
+
+def _strict_dev_route_app(tmp_path: Path, *, entitled_keys: frozenset[str] | None = None) -> tuple[Any, Any]:
+  """A gateway app under a strict `dev` run route with the pool's cloud service credential, and its authority."""
+  route_file = tmp_path / "run-route.json"
+  route_file.write_bytes(serialize_run_route({
+    "schema": "run-route/2",
+    "preset": "dev",
+    "pool": ["ollama_cloud", "ollama"],
+    "enforcement": "strict",
+    "set_by": "test",
+    "set_at": "2026-11-17T00:00:00Z",
+    "reason": "R10-02 regression",
+  }))
+  route = read_run_route({"HANK_RUN_ROUTE_FILE": str(route_file)})
+  authority = load_model_authority(PACKAGED_AUTHORITY_DIR, run_route=route, local_fallback_enabled=True)
+
+  async def _resolver(_api_key: str, _init_request: Any) -> ResolverResult:
+    result = _resolver_result(channel="cli")
+    return result if entitled_keys is None else replace(result, model_entitled_keys=entitled_keys)
+
+  app = _make_app(
+    _resolver,
+    model_preference_store=ModelPreferenceStore(tmp_path / "model-preferences.sqlite3"),
+    model_registry=authority.registry,
+    model_selection_policy=authority.selection_policy,
+    service_provider_handles={
+      "ollama_cloud": CredentialHandle(
+        handle_id="service-ollama_cloud", provider="ollama_cloud", principal="service",
+        tenant_id="test-product", actor_id=None,
+      ),
+    },
+  )
+  return app, authority
+
+
+def test_strict_run_route_offers_its_pool_and_refuses_a_model_outside_it_with_the_pool_as_the_choice(
+  tmp_path: Path,
+) -> None:
+  # R10-02 (2026-11-17): under the dev route the pane's `/model` listed nothing and refused a dev-pool
+  # key with `eligible_model_keys: []`, while every turn ran on DeepSeek. The route's pool is the choice.
+  app, authority = _strict_dev_route_app(tmp_path)
+  pool = sorted(
+    key for key in authority.selection_policy.capabilities["session.driver"].allowed_model_keys
+    if authority.registry.require(key).provider == "ollama_cloud"
+  )
+  assert {_DEEPSEEK, _KIMI} < set(pool) and _OUT_OF_POOL not in pool
+
+  with TestClient(app) as client:
+    init_response = client.post("/api/chat/init", json={"api_key": "cli-key", "context": {"channel": "cli"}})
+    assert init_response.status_code == 200, init_response.text
+    headers = {"Authorization": f"Bearer {init_response.json()['session_token']}"}
+    choices = client.get("/api/capability-choices/session.driver", headers=headers)
+    chosen = client.put("/api/model-preferences/session.driver", json={"model_key": _KIMI}, headers=headers)
+    after_choice = client.get("/api/capability-choices/session.driver", headers=headers)
+    refused = client.put(
+      "/api/model-preferences/session.driver", json={"model_key": _OUT_OF_POOL}, headers=headers,
+    )
+    after_refusal = client.get("/api/capability-choices/session.driver", headers=headers)
+    back = client.put("/api/model-preferences/session.driver", json={"model_key": _DEEPSEEK}, headers=headers)
+
+  assert choices.status_code == 200, choices.text
+  assert choices.json()["selected"]["model_key"] == _DEEPSEEK
+  assert [choice["model_key"] for choice in choices.json()["choices"]] == pool
+  assert chosen.status_code == 200, chosen.text
+  assert chosen.json()["model_key"] == _KIMI
+  # The session's next turn binds what the choice endpoint reports as selected.
+  assert after_choice.status_code == 200, after_choice.text
+  assert after_choice.json()["selected"]["model_key"] == _KIMI
+  assert after_choice.json()["selected"]["reason"] == "saved_preference"
+  assert "saved_preference_not_applied" not in {notice["code"] for notice in after_choice.json()["notices"]}
+  assert refused.status_code == 422, refused.text
+  assert refused.json() == {
+    "error_code": "capability_model_unavailable",
+    "capability_id": "session.driver",
+    "model_key": _OUT_OF_POOL,
+    "eligible_model_keys": pool,
+    "message": "The requested saved preference is not session-eligible.",
+  }
+  assert after_refusal.json()["selected"]["model_key"] == _KIMI
+  assert back.status_code == 200, back.text
+  assert back.json()["model_key"] == _DEEPSEEK
+
+
+def test_strict_run_route_with_one_runnable_pool_model_offers_it_alone(tmp_path: Path) -> None:
+  # The pool reaches as far as the session's entitlement and credentials; one model left is the choice.
+  app, _authority = _strict_dev_route_app(tmp_path, entitled_keys=frozenset({_DEEPSEEK}))
+
+  with TestClient(app) as client:
+    init_response = client.post("/api/chat/init", json={"api_key": "cli-key", "context": {"channel": "cli"}})
+    assert init_response.status_code == 200, init_response.text
+    headers = {"Authorization": f"Bearer {init_response.json()['session_token']}"}
+    choices = client.get("/api/capability-choices/session.driver", headers=headers)
+    refused = client.put("/api/model-preferences/session.driver", json={"model_key": _KIMI}, headers=headers)
+    accepted = client.put("/api/model-preferences/session.driver", json={"model_key": _DEEPSEEK}, headers=headers)
+
+  assert choices.status_code == 200, choices.text
+  assert choices.json()["selected"]["model_key"] == _DEEPSEEK
+  assert [choice["model_key"] for choice in choices.json()["choices"]] == [_DEEPSEEK]
+  assert refused.status_code == 422, refused.text
+  assert refused.json() == {
+    "error_code": "capability_model_unavailable",
+    "capability_id": "session.driver",
+    "model_key": _KIMI,
+    "eligible_model_keys": [_DEEPSEEK],
+    "message": "The requested saved preference is not session-eligible.",
+  }
+  assert accepted.status_code == 200, accepted.text
+  assert accepted.json()["model_key"] == _DEEPSEEK
 
 
 def test_put_preference_with_stale_revision_and_unsupported_effort_names_stale_catalog(
@@ -488,6 +607,8 @@ def test_init_with_mistyped_stored_driver_preference_refuses_with_a_usable_next_
     assert body["next_call"].startswith("DELETE /api/model-preferences/session.driver ")
     assert "b'42'" not in refused.text
     assert refused.headers["Cache-Control"] == "private, no-store"
+    # The token's lifetime is stated as a 200 states it, so an edge in front bounds it the same way.
+    assert type(body["expires_at"]) is int
 
     # The refusal's own session token is the credential its next_call needs.
     repaired = client.delete(

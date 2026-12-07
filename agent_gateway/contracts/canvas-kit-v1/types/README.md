@@ -12,7 +12,7 @@ pinned `tsc` before bundling it. It builds that compile from `../tsconfig.typech
 `recharts` in this tree. The check has to be **hermetic**: the same answer on a dev box, a pinned
 gate and a production host, with no network and no `node_modules` of the checkout's own. So every
 declaration the typecheck can reach is committed here and shipped in the wheel by the
-`contracts/canvas-kit-v1/**/*.d.ts` and `**/*.json` package-data globs in
+`contracts/canvas-kit-v1/**/*.d.ts`, `**/*.json` and `**/*.tsx` package-data globs in
 `packages/agent-gateway/pyproject.toml` (this README is not shipped).
 
 What is here, and why each package is needed:
@@ -33,8 +33,8 @@ generated (each package's own `package.json` is kept beside its `.d.ts` files an
 
 ## Where it comes from
 
-The whole `canvas-kit-v1/` directory is a byte-identical copy of the Risk repository's
-`contracts/canvas_kit/v1/`, which that repository generates. The generator is
+The whole `canvas-kit-v1/` directory is a byte-identical copy of
+`risk_module/contracts/canvas_kit/v1/`, which that repository generates. The generator is
 `risk_module/frontend/scripts/canvas-kit-contract/lib.mjs` (`emitTypes`): it runs `tsc` over
 `risk_module/frontend/packages/canvas-kit/tsconfig.contract.json` (in the Risk checkout) to emit `@hank/canvas-kit`, then copies
 every `.d.ts` and `package.json` of the dependency list above out of the frontend's installed
@@ -70,13 +70,11 @@ side — never by editing files in this tree.
 3. Prove the copy still works here:
 
    ```bash
-   .venv/bin/python3 -m pytest packages/agent-gateway/tests/test_canvas_kit_contract.py \
+   testbudget request --label canvas-kit -- .venv/bin/python3 -m pytest packages/agent-gateway/tests/test_canvas_kit_contract.py \
      packages/agent-gateway/tests/test_canvas_packaging.py \
      packages/agent-gateway/tests/test_canvas_build_environment.py
    ```
 
    and update the file count in the table above if it moved.
 
-Nothing checks the two copies against each other automatically (the sync check was removed
-in `4594f55375`); step 2's `diff` is the check. As of 2026-09-23 the two trees are identical
-apart from this README.
+Nothing checks the two copies against each other automatically; step 2's `diff` is the check.

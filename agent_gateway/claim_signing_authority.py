@@ -6,6 +6,7 @@ import os
 import re
 import secrets
 import threading
+import time
 import weakref
 from typing import Any, Callable, Generator, Literal, Mapping, NamedTuple, Protocol, overload
 
@@ -28,6 +29,7 @@ LEGACY_CLAIM_HMAC_KEY_ENV = "AGENT_API_USER_CLAIM_HMAC_KEY"
 CLAIM_SIGNING_KEY_MIN_BYTES = 32
 CLAIM_SIGNING_KEY_MAX_BYTES = 4096
 NATIVE_PRODUCER_SIGNATURE_HEADER = "X-Agent-Code-Producer-Signature"
+TRADE_DECISION_READ_SIGNATURE_HEADER = "X-Agent-Trade-Decision-Signature"
 
 # The local multi-user gateway lists tools without selecting a user's data.
 # The reserved .invalid address cannot name a Risk user for tools/call.
@@ -39,7 +41,10 @@ _configured_authority_lock = threading.Lock()
 
 
 _NATIVE_RISK_REQUEST_DOMAIN = b"hank/native-risk-cell/v1\0"
+_TRADE_DECISION_READ_DOMAIN = b"hank/trade-decision-read/v1\0"
 _NATIVE_CELL_TOKEN_DOMAIN = b"hank/native-cell-token/v2\0"
+_IBKR_EXECUTE_CALLER_DOMAIN = b"hank/ibkr-execute-caller/v1\0"
+_IBKR_EXECUTE_CALLER_PATTERN = re.compile(r"v1\.([0-9]+)\.([0-9]+)\.([0-9a-f]{64})", re.ASCII)
 _NATIVE_CELL_TOKEN_NONCE_BYTES = 32
 _NATIVE_CELL_TOKEN_PATTERN = re.compile(
   r"v2_([0-9]+)_([0-9a-f]{64})_([0-9a-f]{64})", re.ASCII,
@@ -97,19 +102,48 @@ def _canonical_secret(secret: bytes | str) -> str:
   return value
 
 
-class GatewayClaimSigningAuthority:
-  """Process-local signing authority whose secret is never child authority."""
+class DelegatedClaimSubject(NamedTuple):
+  """The one person a placed runtime's claim key was derived for.
 
-  __slots__ = ("__secret", "_ttl_resolver")
+  `user_id` and `user_email` are the exact pair the key binds
+  (`derive_user_claim_key`), so they are the only pair a claim under it can
+  name. `login_id` is the same person's roster slug, the id the runtime's own
+  key sessions carry; the runtime's bundle states all three for one person.
+  """
+
+  user_id: str
+  user_email: str
+  login_id: str
+
+
+class ClaimSubjectNotDelegatedError(ValueError):
+  """A placed runtime was asked to sign for someone it was not placed for."""
+
+  code = "claim_subject_not_delegated"
+
+
+class GatewayClaimSigningAuthority:
+  """Process-local signing authority whose secret is never child authority.
+
+  An organization key signs for any user it is asked to name. A placed
+  runtime's key is delegated: it signs only as `delegated_subject`, and a
+  request naming anyone else is refused.
+  """
+
+  __slots__ = ("__secret", "_ttl_resolver", "_delegated_subject")
 
   def __init__(
     self,
     secret: bytes | str,
     *,
     ttl_resolver: TtlResolver | None = None,
+    delegated_subject: DelegatedClaimSubject | None = None,
   ) -> None:
+    if delegated_subject is not None and type(delegated_subject) is not DelegatedClaimSubject:
+      raise TypeError("delegated claim subject must be exact")
     self.__secret = _canonical_secret(secret)
     self._ttl_resolver = ttl_resolver
+    self._delegated_subject = delegated_subject
 
   def __repr__(self) -> str:
     return "GatewayClaimSigningAuthority(secret=<redacted>)"
@@ -120,6 +154,7 @@ class GatewayClaimSigningAuthority:
     fd: int,
     *,
     ttl_resolver: TtlResolver | None = None,
+    delegated_subject: DelegatedClaimSubject | None = None,
   ) -> GatewayClaimSigningAuthority:
     if type(fd) is not int or fd < 0:
       raise ValueError(
@@ -149,7 +184,28 @@ class GatewayClaimSigningAuthority:
       raise ValueError(
         "gateway claim-signing key exceeds its byte bound"
       )
-    return cls(secret, ttl_resolver=ttl_resolver)
+    return cls(secret, ttl_resolver=ttl_resolver, delegated_subject=delegated_subject)
+
+  def _claim_subject(
+    self, user_id: str, user_email: str | None,
+  ) -> tuple[str, str | None]:
+    """The identity a claim for this request names.
+
+    The organization key names whoever was asked for. A delegated key names
+    its one subject, for a request that names that same person by Risk id or
+    login id; a request for anyone else is refused and nothing is signed.
+    """
+    delegated = self._delegated_subject
+    if delegated is None:
+      return user_id, user_email
+    if user_id not in (delegated.user_id, delegated.login_id) or (
+      user_email is not None
+      and user_email.strip().lower() != delegated.user_email.lower()
+    ):
+      raise ClaimSubjectNotDelegatedError(
+        "this runtime signs claims only for the person it was placed for"
+      )
+    return delegated.user_id, delegated.user_email
 
   def resolve_user_claim_ttl_seconds(
     self,
@@ -192,10 +248,11 @@ class GatewayClaimSigningAuthority:
     ttl_seconds: int,
   ) -> dict[str, str]:
     """Mint the exact TTL already resolved and validated by the caller."""
+    claim_user_id, claim_user_email = self._claim_subject(user_id, user_email)
     return sign_user_claim(
       self.__secret,
-      user_id=user_id,
-      user_email=user_email,
+      user_id=claim_user_id,
+      user_email=claim_user_email,
       ttl_seconds=ttl_seconds,
     )
 
@@ -205,6 +262,11 @@ class GatewayClaimSigningAuthority:
     user_id: str,
     user_email: str | None,
   ) -> GatewayUserClaimSigner:
+    """Bind one user's signer; it keeps the identity it was bound with.
+
+    A delegated key refuses here, before any claim, a user it cannot sign for.
+    """
+    self._claim_subject(user_id, user_email)
     return GatewayUserClaimSigner(
       self,
       user_id=user_id,
@@ -277,6 +339,47 @@ class GatewayClaimSigningAuthority:
     return hmac.compare_digest(
       self._native_mac(_NATIVE_RISK_REQUEST_DOMAIN, body), supplied,
     )
+
+  def sign_trade_decision_read(self, body: bytes) -> str:
+    return self._native_mac(_TRADE_DECISION_READ_DOMAIN, body).hex()
+
+  def verify_trade_decision_read(self, body: bytes, signature: str) -> bool:
+    try:
+      supplied = bytes.fromhex(signature)
+    except ValueError:
+      return False
+    return hmac.compare_digest(
+      self._native_mac(_TRADE_DECISION_READ_DOMAIN, body), supplied,
+    )
+
+  def _ibkr_execute_caller_mac(self, storage: str, expires_at: str) -> str:
+    return self._native_mac(
+      _IBKR_EXECUTE_CALLER_DOMAIN, storage.encode("ascii"), b"\0", expires_at.encode("ascii"),
+    ).hex()
+
+  def sign_ibkr_execute_caller(self, storage_id: str, *, ttl_seconds: int, now: float | None = None) -> str:
+    """The router's short-lived assertion that the IBKR service caller was authenticated.
+
+    It names a placement's storage id, never a user claim, so it cannot drive any other route.
+    """
+    _storage_id(storage_id)
+    expires_at = int((time.time() if now is None else now) + ttl_seconds)
+    return f"v1.{storage_id}.{expires_at}.{self._ibkr_execute_caller_mac(storage_id, str(expires_at))}"
+
+  def verify_ibkr_execute_caller(self, assertion: str, *, storage_id: str, now: float | None = None) -> bool:
+    """Whether `assertion` is unexpired, carries this key's MAC and names `storage_id`.
+
+    `storage_id` is the receiver's own (its bundle's); a MAC valid under this key for
+    another storage id is refused.
+    """
+    parsed = _IBKR_EXECUTE_CALLER_PATTERN.fullmatch(assertion)
+    if parsed is None:
+      return False
+    storage, expires_at, supplied = parsed.groups()
+    valid = hmac.compare_digest(
+      self._ibkr_execute_caller_mac(storage, expires_at).encode("ascii"), supplied.encode("ascii"),
+    )
+    return valid and storage == storage_id and int(expires_at) > (time.time() if now is None else now)
 
   def _native_cell_token_mac(self, storage: str, nonce: str) -> str:
     return self._native_mac(
@@ -536,6 +639,8 @@ def configured_gateway_claim_signing_authority(
 __all__ = [
   "CLAIM_SIGNING_KEY_MAX_BYTES",
   "CLAIM_SIGNING_KEY_MIN_BYTES",
+  "ClaimSubjectNotDelegatedError",
+  "DelegatedClaimSubject",
   "GATEWAY_CLAIM_SIGNING_AUTHORITY_ENV",
   "GATEWAY_CLAIM_SIGNING_AUTHORITY_FD_V1",
   "GatewayClaimSigningAuthority",
@@ -546,6 +651,7 @@ __all__ = [
   "MCP_CATALOG_PRINCIPAL",
   "agent_api_claim_http_headers",
   "NATIVE_PRODUCER_SIGNATURE_HEADER",
+  "TRADE_DECISION_READ_SIGNATURE_HEADER",
   "configured_gateway_claim_signing_authority",
   "gateway_user_claim_signer_identity",
   "install_gateway_claim_signing_authority",

@@ -10,19 +10,6 @@ if str(PKG_DIR) not in sys.path:
   sys.path.insert(0, str(PKG_DIR))
 
 from agent_gateway import McpClientManager, create_agent
-from hank_model_transport.providers.agent_sdk import load_mcp_config_for_sdk
-
-
-def _write_mcp_config(path: Path, server_name: str, command: str) -> None:
-  path.parent.mkdir(parents=True, exist_ok=True)
-  path.write_text(
-    json.dumps({"mcpServers": {server_name: {"command": command}}}),
-    encoding="utf-8",
-  )
-
-
-def _tiers(*server_names: str) -> dict:
-  return {None: {"always": set(server_names), "defer": set()}}
 
 
 def test_mcp_client_manager_uses_mcp_config_path_env(
@@ -86,76 +73,6 @@ def test_mcp_client_manager_blank_env_loads_no_file_backed_servers(
   assert manager._config_path is None
 
 
-def test_agent_sdk_loader_uses_mcp_config_path_env(
-  monkeypatch,
-  tmp_path: Path,
-) -> None:
-  config_path = tmp_path / "sdk-env.json"
-  _write_mcp_config(config_path, "research", "env-cmd")
-  monkeypatch.setenv("MCP_CONFIG_PATH", str(config_path))
-
-  configs = load_mcp_config_for_sdk(None, _tiers("research"))
-
-  assert configs == {"research": {"command": "env-cmd"}}
-
-
-def test_agent_sdk_loader_unset_env_ignores_home_claude_json(
-  monkeypatch,
-  tmp_path: Path,
-) -> None:
-  config_path = tmp_path / ".claude.json"
-  _write_mcp_config(config_path, "research", "default-cmd")
-  monkeypatch.setenv("HOME", str(tmp_path))
-  monkeypatch.delenv("MCP_CONFIG_PATH", raising=False)
-
-  configs = load_mcp_config_for_sdk(None, _tiers("research"))
-
-  assert configs == {}
-
-
-def test_agent_sdk_loader_explicit_config_path_wins_over_env(
-  monkeypatch,
-  tmp_path: Path,
-) -> None:
-  env_path = tmp_path / "sdk-env.json"
-  explicit_path = tmp_path / "sdk-explicit.json"
-  _write_mcp_config(env_path, "research", "env-cmd")
-  _write_mcp_config(explicit_path, "research", "explicit-cmd")
-  monkeypatch.setenv("MCP_CONFIG_PATH", str(env_path))
-
-  configs = load_mcp_config_for_sdk(None, _tiers("research"), config_path=explicit_path)
-
-  assert configs == {"research": {"command": "explicit-cmd"}}
-
-
-def test_agent_sdk_loader_expands_tilde_from_env(
-  monkeypatch,
-  tmp_path: Path,
-) -> None:
-  config_path = tmp_path / "sdk-home.json"
-  _write_mcp_config(config_path, "research", "tilde-cmd")
-  monkeypatch.setenv("HOME", str(tmp_path))
-  monkeypatch.setenv("MCP_CONFIG_PATH", "~/sdk-home.json")
-
-  configs = load_mcp_config_for_sdk(None, _tiers("research"))
-
-  assert configs == {"research": {"command": "tilde-cmd"}}
-
-
-def test_agent_sdk_loader_blank_env_ignores_home_claude_json(
-  monkeypatch,
-  tmp_path: Path,
-) -> None:
-  config_path = tmp_path / ".claude.json"
-  _write_mcp_config(config_path, "research", "default-cmd")
-  monkeypatch.setenv("HOME", str(tmp_path))
-  monkeypatch.setenv("MCP_CONFIG_PATH", "  ")
-
-  configs = load_mcp_config_for_sdk(None, _tiers("research"))
-
-  assert configs == {}
-
-
 def test_create_agent_uses_mcp_config_path_env(
   monkeypatch,
   tmp_path: Path,
@@ -201,3 +118,37 @@ def test_create_agent_blank_mcp_config_path_env_is_unset_for_inline_servers(
   app = create_agent("test", mcp_servers={"inline": {"command": "inline-cmd"}})
 
   assert app.state.gateway_config.mcp_client._config_path is None
+
+
+def test_configured_server_configs_read_aliases_routes_and_inline_servers(
+  tmp_path: Path,
+) -> None:
+  # The Agent SDK transport starts the same servers the gateway does, so it
+  # asks the gateway for each logical server's entry instead of re-reading
+  # the file: an alias key, a logical route's transport key and an inline
+  # server all answer under the logical name.
+  config_path = tmp_path / "mcp.json"
+  config_path.write_text(
+    json.dumps({"mcpServers": {
+      "edgar-financials": {"command": "edgar-cmd"},
+      "fmp-mcp": {"command": "fmp-cmd", "args": ["--stdio"]},
+      "fred-mcp": {"command": "fred-cmd"},
+    }}),
+    encoding="utf-8",
+  )
+  manager = McpClientManager(
+    config_path=config_path,
+    server_aliases={"edgar-financials": "edgar-parser-mcp"},
+    logical_server_routes={"market-data-mcp": "fmp-mcp"},
+    inline_servers={"finance-cli": {"type": "streamable-http", "url": "https://finance.example/mcp"}},
+  )
+
+  configs = manager.get_configured_server_configs(
+    {"edgar-parser-mcp", "market-data-mcp", "finance-cli", "not-configured"}
+  )
+
+  assert configs == {
+    "edgar-parser-mcp": {"command": "edgar-cmd"},
+    "market-data-mcp": {"command": "fmp-cmd", "args": ["--stdio"]},
+    "finance-cli": {"type": "streamable-http", "url": "https://finance.example/mcp"},
+  }

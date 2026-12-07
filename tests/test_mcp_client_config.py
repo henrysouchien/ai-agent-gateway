@@ -1,6 +1,7 @@
 # ruff: noqa: E402
 
 from collections import UserDict
+import json
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -39,6 +40,29 @@ def test_every_child_env_turns_off_the_fastmcp_banner_and_update_check() -> None
   assert mcp_client_config.build_mcp_env(
     {"FASTMCP_SHOW_SERVER_BANNER": "true"}, environ={}, base_environ={},
   )["FASTMCP_SHOW_SERVER_BANNER"] == "true"
+
+
+@pytest.mark.parametrize("sealed", [False, True])
+@pytest.mark.parametrize("mode", ["development", "test", "production", "prod"])
+def test_local_risk_child_receives_the_launchers_environment(sealed: bool, mode: str) -> None:
+  from agent_gateway.child_environment import (
+    AUTONOMOUS_CHILD_ENVIRONMENT, filter_child_environment,
+  )
+
+  template = json.loads((ROOT / "deploy/mcp.local.template.json").read_text())
+  server_env = template["mcpServers"]["fmp-mcp"]["env"]
+  launcher = {
+    name: f"value-for-{name}"
+    for value in server_env.values()
+    for name in mcp_client_config.ENV_REF_RE.findall(value)
+  }
+  launcher["ENVIRONMENT"] = mode
+  if sealed:
+    launcher["HANK_ENVIRONMENT_SEALED"] = "1"
+  child = mcp_client_config.build_mcp_env(server_env, environ=launcher, base_environ=launcher)
+  assert child["ENVIRONMENT"] == mode
+  autonomous = filter_child_environment(launcher, purpose=AUTONOMOUS_CHILD_ENVIRONMENT)
+  assert autonomous["ENVIRONMENT"] == mode
 
 
 def test_config_helper_builds_env_and_headers_from_explicit_environ() -> None:
@@ -363,3 +387,38 @@ def test_scope_run_env_scopes_set_names_and_reports_the_rest_absent() -> None:
     "EXTRA": "extra",
   }
   assert absent == frozenset({"UNSET_NAME"})
+
+
+@pytest.mark.parametrize("sealed_env", [
+  [], {}, "API_BUDGET_ENABLED=false", {"": "x"}, {" ": "x"}, {"API_BUDGET_ENABLED": False},
+  {"API_BUDGET_ENABLED": None}, {"API_BUDGET_ENABLED": "${API_BUDGET_ENABLED}"},
+  {"API_BUDGET_ENABLED": "prefix-${OTHER}"},
+  {"AGENT_API_USER_CLAIM_HMAC_KEY": "x"}, {"GATEWAY_USER_KEYS": "x"}, {"RISK_MODULE_DOTENV": "/tmp/x"},
+  {"USE_SSM_SECRETS": "true"}, {"HANK_ENVIRONMENT_SEALED": "0"}, {"MCP_SUBPROCESS": "false"},
+])
+def test_sealed_env_is_literal_settings_only(sealed_env: object) -> None:
+  # The template's sealed_env is plain settings written as literals: never a launcher value, a
+  # router-kept name, a dotenv path, the store switch, the seal itself or a name env already sets.
+  entry = json.loads((ROOT / "deploy" / "mcp.local.template.json").read_text(encoding="utf-8"))[
+    "mcpServers"]["fmp-mcp"]
+  assert mcp_client_config.declared_sealed_env(entry) == {
+    "API_BUDGET_ENABLED": "false", "USE_GPT_SUBINDUSTRY": "false",
+  }
+  assert mcp_client_config.declared_sealed_env({"command": "x"}) == {}
+
+  refused = {"env": {"MCP_SUBPROCESS": "true"}, "sealed_env": sealed_env}
+  with pytest.raises(ValueError, match="sealed_env"):
+    mcp_client_config.declared_sealed_env(refused)
+  # A bad entry refuses at every spawn, the shared tier's included.
+  with pytest.raises(ValueError, match="sealed_env"):
+    mcp_client_config.narrow_handed_dotenvs({"PATH": "/bin"}, refused, server="bad")
+
+  # Unsealed, the settings are not set; sealed, they are, beside the forced store switch.
+  unsealed = mcp_client_config.narrow_handed_dotenvs({"PATH": "/bin"}, entry, server="fmp-mcp")
+  assert not {"API_BUDGET_ENABLED", "USE_GPT_SUBINDUSTRY", "USE_SSM_SECRETS"} & set(unsealed)
+  sealed = mcp_client_config.narrow_handed_dotenvs(
+    {"PATH": "/bin", "HANK_ENVIRONMENT_SEALED": "1"}, entry, server="fmp-mcp",
+  )
+  assert {name: sealed[name] for name in ("API_BUDGET_ENABLED", "USE_GPT_SUBINDUSTRY", "USE_SSM_SECRETS")} == {
+    "API_BUDGET_ENABLED": "false", "USE_GPT_SUBINDUSTRY": "false", "USE_SSM_SECRETS": "false",
+  }

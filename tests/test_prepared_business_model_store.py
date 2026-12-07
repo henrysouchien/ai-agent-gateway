@@ -162,7 +162,7 @@ async def test_approval_and_prepared_change_are_created_atomically(
   assert replay_approval == approval
   assert replay_record == stored
   assert stored.approval_id == approval.approval_id
-  assert await store.get_by_tool_call_id(request.tool_call_id) == approval
+  assert await store.get(request.approval_id) == approval
 
   failing_store = SQLiteApprovalStore(tmp_path / "rollback.sqlite3")
   from agent_gateway import approval_store as approval_store_module
@@ -180,7 +180,42 @@ async def test_approval_and_prepared_change_are_created_atomically(
       request,
       record,
     )
-  assert await failing_store.get_by_tool_call_id(request.tool_call_id) is None
+  assert await failing_store.get(request.approval_id) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+  ("tool_call_id", "second_request_id"),
+  [
+    # A provider id repeated by another run of the same user.
+    ("business-model-http:repeated", "request-2"),
+    # No id at all, within the same run: an empty id names no call.
+    ("", "request-1"),
+  ],
+)
+async def test_an_ask_is_never_handed_another_runs_row_or_one_found_by_an_empty_call_id(
+  tmp_path,
+  tool_call_id: str,
+  second_request_id: str,
+) -> None:
+  store = SQLiteApprovalStore(tmp_path / "approvals.sqlite3")
+  first_request, first_record = _request_and_record(locator="request-1")
+  second_request, second_record = _request_and_record(locator="request-2")
+  first_request = replace(first_request, tool_call_id=tool_call_id)
+  second_request = replace(
+    second_request, tool_call_id=tool_call_id, request_id=second_request_id,
+  )
+
+  first, _first_record, first_created = (
+    await store.create_or_get_with_prepared_business_model_change(first_request, first_record)
+  )
+  second, _second_record, second_created = (
+    await store.create_or_get_with_prepared_business_model_change(second_request, second_record)
+  )
+
+  assert (first.approval_id, first_created) == (first_request.approval_id, True)
+  assert (second.approval_id, second_created) == (second_request.approval_id, True)
+  assert second.request_id == second_request_id
 
 
 @pytest.mark.asyncio

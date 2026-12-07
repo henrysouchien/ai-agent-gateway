@@ -59,6 +59,7 @@ async def _resolve_credentials(
   return ResolverResult(
     user_id=str(payload.user_id or "alice"),
     channel="web",
+    signed_in_person=True,
     auth_config=AuthConfig.from_dict({
       "provider": "anthropic",
       "api_key": "test-key",

@@ -37,7 +37,11 @@ from .sub_agent_result_contract import (
   TERMINAL_TOOL_RESULT_RETURN_CONTRACT,
   report_contract_ref,
 )
-from .task_registry import TaskNotification, TaskState
+from .task_registry import (
+  TaskNotification,
+  TaskState,
+  _notification_payload_preflight_reason,
+)
 from .workflow_evidence_provenance import build_child_evidence_projection
 
 _BACKGROUND_RESULT_ACK_RESULT_KEY = "_background_result_ack"
@@ -480,7 +484,7 @@ def build_agent_completion_envelope(
     materialization = result_handle(source)
 
   child_evidence_payload = build_child_evidence_projection(task_result)
-  return AgentCompletionEnvelope(
+  envelope = AgentCompletionEnvelope(
     message_id=message_id or agent_completion_message_id(task_result),
     task_result_ref=TaskResultRef.from_result(task_result),
     settlement_projection=SettlementProjection(
@@ -502,6 +506,25 @@ def build_agent_completion_envelope(
     ),
     stage_refs=_terminal_door_refs(task_result),
   )
+  if _notification_payload_preflight_reason(envelope.model_dump(mode="json")) == "payload_too_large":
+    if (
+      source is not None
+      and not isinstance(materialization, ResultHandle)
+      and policy.on_overflow != "fail"
+    ):
+      demoted = overflow_materialization(source)
+      envelope = envelope.model_copy(update={"parent_materialization": demoted})
+      if (
+        not isinstance(demoted, ResultHandle)
+        and _notification_payload_preflight_reason(envelope.model_dump(mode="json")) == "payload_too_large"
+      ):
+        envelope = envelope.model_copy(update={"parent_materialization": result_handle(source)})
+    if (
+      envelope.child_evidence is not None
+      and _notification_payload_preflight_reason(envelope.model_dump(mode="json")) == "payload_too_large"
+    ):
+      envelope = envelope.model_copy(update={"child_evidence": None})
+  return envelope
 
 
 #: Kept for inline materializations, whose full prose already renders in the
@@ -588,6 +611,30 @@ def _completion_notification_summary(
   )
 
 
+def without_observed_sources(result: Mapping[str, Any]) -> dict[str, Any]:
+  """A child's settled result as its parent's model reads it.
+
+  ``evidence.observed_sources`` (``child_evidence`` on a completion envelope)
+  is runtime provenance: one record per source the child read, with no index
+  a parent can cite. The foreground return already keeps it from the model
+  (``runner_tool_execution._canonical_agent_result_payload``). A poll or a
+  notice that carried it spent most of its size there: a 29,014-character
+  poll reply held 27,695 characters of records and put the content handle at
+  character 28,592, on its second page (harness journey H5, 2026-12-06). The
+  count stays; the records stay on the durable result.
+  """
+
+  trimmed = dict(result)
+  for key in ("evidence", "child_evidence"):
+    block = trimmed.get(key)
+    if isinstance(block, Mapping) and isinstance(block.get("observed_sources"), (list, tuple)):
+      trimmed[key] = {
+        **{name: value for name, value in block.items() if name != "observed_sources"},
+        "observed_source_count": len(block["observed_sources"]),
+      }
+  return trimmed
+
+
 def agent_completion_notification(
   entry: Any,
   envelope: AgentCompletionEnvelope,
@@ -607,7 +654,7 @@ def agent_completion_notification(
     )
   if not isinstance(envelope, AgentCompletionEnvelope):
     raise TypeError("completion notification requires AgentCompletionEnvelope")
-  payload = envelope.model_dump(mode="json")
+  payload = without_observed_sources(envelope.model_dump(mode="json"))
   # Validate canonical encodability before TaskNotification applies its own
   # bounded XML representation.
   canonical_json_bytes(payload)
@@ -725,8 +772,20 @@ def background_wait_tasks(entries: Iterable[Any]) -> list[Any]:
 
 
 # How often an in-flight wait re-reads entry state. An approval park does not
-# complete the handle, and the caller's timeout must not be spent waiting on it.
+# complete the handle, and the caller's timeout must not be spent waiting on it;
+# a detached completion ends the handle before the entry reaches its terminal.
 _APPROVAL_PARK_OBSERVE_S = 0.05
+
+
+def _completion_commit_pending(entry: Any) -> bool:
+  # The durable completion is committed, but the terminal state waits on a skill
+  # result that outlasted the completion wait: the asyncio task has ended while
+  # the entry still reads RUNNING (f0097's detach window).
+  return (
+    bool(getattr(entry, "completion_finalizer_detached", False))
+    and getattr(entry, "completion_persistence_state", None) == "committed"
+    and not entry.completed
+  )
 
 
 async def wait_for_background_tasks(
@@ -742,6 +801,8 @@ async def wait_for_background_tasks(
   pending = background_wait_tasks(selected)
   if not pending:
     return
+  loop = asyncio.get_running_loop()
+  deadline = loop.time() + timeout
   pending_ids = {id(task) for task in pending}
   watched = [
     entry for entry in selected
@@ -765,6 +826,11 @@ async def wait_for_background_tasks(
         pass
     else:
       await waiter
+  while any(_completion_commit_pending(entry) for entry in watched):
+    remaining = deadline - loop.time()
+    if remaining <= 0:
+      return
+    await asyncio.sleep(min(_APPROVAL_PARK_OBSERVE_S, remaining))
 
 
 
@@ -1084,6 +1150,12 @@ def background_task_payload(
       default_message = (
         "Background task was interrupted by a gateway restart before completion."
       )
+    elif resumed_as:
+      # A park is decided once its continuation exists; the source keeps its
+      # park state, so its read points at the work, not at a pending decision.
+      default_message = (
+        f"Background task continued as {resumed_as[-1]}; read that task for its outcome."
+      )
     elif state == TaskState.AWAITING_APPROVAL:
       default_message = (
         "Background task is awaiting approval"
@@ -1133,7 +1205,7 @@ def background_task_payload(
     payload["status"] = "killed"
     payload["elapsed_seconds"] = elapsed_seconds
     if isinstance(bg_task.result, dict):
-      for key, value in bg_task.result.items():
+      for key, value in without_observed_sources(bg_task.result).items():
         if key not in {"task_id", "status", "agent"}:
           payload[key] = value
     return payload
@@ -1150,11 +1222,24 @@ def background_task_payload(
       else "completed"
     )
     if isinstance(bg_task.result, dict):
-      for key, value in bg_task.result.items():
+      for key, value in without_observed_sources(bg_task.result).items():
         if key not in {"task_id", "status", "agent"}:
           payload[key] = value
     elif bg_task.result is not None:
       payload["result"] = bg_task.result
+    return payload
+
+  if _completion_commit_pending(bg_task):
+    # The work ended and its durable completion is committed; the terminal
+    # state waits on the skill result's settlement. Reading it as `running`
+    # told the parent the child was still working.
+    payload["status"] = "completing"
+    payload["completed"] = False
+    payload["elapsed_seconds"] = elapsed_seconds
+    payload["message"] = (
+      "Background task finished and its result is being recorded; "
+      "read again shortly for the outcome."
+    )
     return payload
 
   payload["elapsed_seconds"] = elapsed_seconds

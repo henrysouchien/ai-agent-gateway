@@ -16,6 +16,7 @@ from .tool_dispatcher import (
   ApprovalKeyQualifier,
   ToolDispatcher,
 )
+from .tool_settings_store import ToolSettingsStoreFor
 
 
 @dataclass(frozen=True)
@@ -27,7 +28,7 @@ class GatewayDispatcherDeps:
   tool_registration_catalog: Any | None = None
   tool_policy_implementations: Any | None = None
   redaction_context_factory: Any | None = None
-
+  tool_settings_store_for: ToolSettingsStoreFor | None = None
 
 @dataclass(frozen=True)
 class InvocationPrincipal:
@@ -109,7 +110,6 @@ def build_tool_dispatcher(
   profile: Literal["interactive"],
   event_log: Any,
   session_id: str,
-  request_approval: Any,
   needs_approval: Any,
   local_tool_handlers: dict[str, Any],
   interceptors: Any = None,
@@ -121,7 +121,9 @@ def build_tool_dispatcher(
   channel_registry: Any = None,
   execute_addin: Any = None,
   channel_context: str | None = None,
-  tool_packs: dict[str, dict[str, Any]] | None = None,
+  tool_answer: Any = None,
+  product_defaults: Any = None,
+  activation_fold: Any = None,
   input_preparation_context_factory: Any = None,
   addin_input_preparation_context_factory: Any = None,
   **passthrough: Any,
@@ -137,7 +139,6 @@ def build_tool_dispatcher(
   profile: Literal["chat_embedded"],
   event_log: Any,
   session_id: str,
-  request_approval: Any,
   needs_approval: Any,
   local_tool_handlers: dict[str, Any],
   interceptors: Any = None,
@@ -149,7 +150,9 @@ def build_tool_dispatcher(
   channel_registry: Any = None,
   execute_addin: Any = None,
   channel_context: str | None = None,
-  tool_packs: dict[str, dict[str, Any]] | None = None,
+  tool_answer: Any = None,
+  product_defaults: Any = None,
+  activation_fold: Any = None,
   input_preparation_context_factory: Any = None,
   addin_input_preparation_context_factory: Any = None,
   **passthrough: Any,
@@ -165,7 +168,6 @@ def build_tool_dispatcher(
   profile: Literal["chat_embedded"],
   event_log: Any,
   session_id: str,
-  request_approval: Any,
   needs_approval: Any,
   local_tool_handlers: dict[str, Any],
   interceptors: Any = None,
@@ -177,7 +179,9 @@ def build_tool_dispatcher(
   channel_registry: Any = None,
   execute_addin: Any = None,
   channel_context: str | None = None,
-  tool_packs: dict[str, dict[str, Any]] | None = None,
+  tool_answer: Any = None,
+  product_defaults: Any = None,
+  activation_fold: Any = None,
   input_preparation_context_factory: Any = None,
   addin_input_preparation_context_factory: Any = None,
   **passthrough: Any,
@@ -193,7 +197,6 @@ def build_tool_dispatcher(
   profile: Literal["chat_embedded", "interactive"],
   event_log: Any,
   session_id: str,
-  request_approval: Any,
   needs_approval: Any,
   local_tool_handlers: dict[str, Any],
   interceptors: Any = None,
@@ -205,7 +208,9 @@ def build_tool_dispatcher(
   channel_registry: Any = None,
   execute_addin: Any = None,
   channel_context: str | None = None,
-  tool_packs: dict[str, dict[str, Any]] | None = None,
+  tool_answer: Any = None,
+  product_defaults: Any = None,
+  activation_fold: Any = None,
   input_preparation_context_factory: Any = None,
   addin_input_preparation_context_factory: Any = None,
   **passthrough: Any,
@@ -220,7 +225,6 @@ def build_tool_dispatcher(
   profile: Literal["chat_embedded", "interactive"],
   event_log: Any,
   session_id: str,
-  request_approval: Any,
   needs_approval: Any,
   local_tool_handlers: dict[str, Any],
   interceptors: Any = None,
@@ -232,7 +236,9 @@ def build_tool_dispatcher(
   channel_registry: Any = None,
   execute_addin: Any = None,
   channel_context: str | None = None,
-  tool_packs: dict[str, dict[str, Any]] | None = None,
+  tool_answer: Any = None,
+  product_defaults: Any = None,
+  activation_fold: Any = None,
   input_preparation_context_factory: Any = None,
   addin_input_preparation_context_factory: Any = None,
   **passthrough: Any,
@@ -298,7 +304,6 @@ def build_tool_dispatcher(
     "mcp_client": deps.mcp_client,
     "local_tool_handlers": local_tool_handlers,
     "needs_approval": needs_approval,
-    "request_approval": request_approval,
     "event_log": event_log,
     "run_context": run_context,
   }
@@ -355,13 +360,18 @@ def build_tool_dispatcher(
     raise DispatcherConstructionError(
       "interactive dispatcher construction requires an Excel wrapper class"
     )
-  wrapper_kwargs = {
+  wrapper_kwargs: dict[str, Any] = {
     "base": base_dispatcher,
     "channel_registry": channel_registry,
     "execute_addin": execute_addin,
     "channel_context": channel_context,
-    "tool_packs": tool_packs,
   }
+  if tool_answer is not None:
+    wrapper_kwargs["tool_answer"] = tool_answer
+  if product_defaults is not None:
+    wrapper_kwargs["product_defaults"] = product_defaults
+  if activation_fold is not None:
+    wrapper_kwargs["activation_fold"] = activation_fold
   if addin_input_preparation_context_factory is not None:
     wrapper_kwargs["addin_input_preparation_context_factory"] = (
       addin_input_preparation_context_factory

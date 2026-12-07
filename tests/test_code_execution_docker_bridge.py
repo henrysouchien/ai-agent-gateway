@@ -9,6 +9,7 @@ Collection needs the repo-root ``pytest.ini`` (``-c <repo>/pytest.ini
 root config's ``pythonpath``, so a bare node-id run from this package
 collects nothing.
 """
+import pwd
 import asyncio
 import contextlib
 import dataclasses
@@ -44,14 +45,24 @@ from test_code_execution_bridge import (
   _policy,
 )
 from agent_gateway.session import SessionStream
+from agent_gateway.session import SlotReservedOutcome
 from agent_gateway.event_log import EventLog
 from agent_gateway.task_registry import TaskState
 from tests.host_timing_test_support import harness_wait_seconds
+
+# With no Docker daemon or no code-execution image this module proves nothing, so its skip reason starts with a prefix
+# a gate reads as its own setup failure, never as a pass (scripts/pinned_gate.py GATE_MUST_RUN_SKIP_PREFIXES).
+NOT_RUN = "CODE EXECUTION DOCKER NOT RUN: "
 
 
 # Loaded 12-worker gates took 45.4-46.6s to bring a container up (3-5s alone), so every
 # wait that spans a container start or a kernel exit scales its solo bound by 3.5x and
 # then by host load. These are hang guards for the test, never product latency bounds.
+def _login_home() -> Path:
+  """The person's real home from the account database; the pytest session HOME is empty."""
+  return Path(pwd.getpwuid(os.getuid()).pw_dir)
+
+
 def _docker_wait(solo_seconds: float) -> float:
   return harness_wait_seconds(solo_seconds * 3.5)
 
@@ -66,17 +77,22 @@ def _docker_cell_budget_ms(solo_seconds: float) -> int:
 
 @pytest.fixture(scope="module")
 def docker_image() -> str:
-  image = os.environ.get("CODE_EXECUTE_DOCKER_IMAGE", "ai-excel-addin-code-exec:latest")
-  reason = DockerBackend(image=image).unavailable_reason()
+  image = os.environ.get("CODE_EXECUTION_DOCKER_IMAGE", "ai-excel-addin-code-exec:latest")
+  # Module scope runs before the autouse DOCKER_CONFIG pin; the session HOME is empty, so point the probe at
+  # the person's ~/.docker (Colima context) unless the caller chose a daemon.
+  with pytest.MonkeyPatch.context() as patch:
+    if not os.environ.get("DOCKER_HOST") and not os.environ.get("DOCKER_CONFIG"):
+      patch.setenv("DOCKER_CONFIG", str(_login_home() / ".docker"))
+    reason = DockerBackend(image=image).unavailable_reason()
   if reason is not None:
-    pytest.skip(reason)
+    pytest.skip(NOT_RUN + reason)
   return image
 
 
 @pytest.fixture
 def docker_runtime(docker_image: str, monkeypatch: pytest.MonkeyPatch, _policy: Any) -> Any:
   # macOS's OS temp directory is not reliably shared with Docker Desktop.
-  state_root = Path.home() / ".local" / "state" / "hank"
+  state_root = _login_home() / ".local" / "state" / "hank"
   state_root.mkdir(parents=True, exist_ok=True)
   handles: list[Any] = []
   original_start = DockerBackend.start_bridged
@@ -134,7 +150,9 @@ def _record_open_cells(bundle: Any) -> list[Any]:
 def _setup(config: CodeExecutionConfig, *, blocked: bool = False) -> tuple[Any, ...]:
   session = SessionStore(ttl=3600).create_session(api_key_hash="hash", user_id="alice")
   runner = _job_runner()
-  session.active_turn = SessionStream(event_log=EventLog(), runner_task=None, runtime_owner=runner)
+  res = session.reserve_turn("chat")
+  assert isinstance(res, SlotReservedOutcome)
+  session.attach_turn(res.claim, SessionStream(event_log=EventLog(), runner_task=None, runtime_owner=runner))
   bundle = build_code_execution(session, config=config, job_runner=lambda: runner)
   mcp = (_BlockedMcp if blocked else _CaptureMcp)(frame_reader=bundle.frame_reader)
   dispatcher = _bind(bundle, mcp, extract_sources=_filings_extractor)
@@ -900,7 +918,7 @@ def test_docker_data_frames_obey_per_cell_aggregate_and_next_cell_recovers(docke
         saved = 97
         for i in range(70):
             sys.stdout.write("x" * (1024 * 1024))
-      """, timeout_ms=30_000)
+      """, timeout_ms=_docker_cell_budget_ms(30))
       assert error is None, error
       assert result["return_code"] == 1 and result["protocol_error"]["code"] == "protocol_error", result
       assert (Path(session.code_execution_work_dir) / result["spill"]["stdout"]).stat().st_size <= 64 * 1024 * 1024
@@ -911,3 +929,65 @@ def test_docker_data_frames_obey_per_cell_aggregate_and_next_cell_recovers(docke
       await _teardown(session, bundle, opened, handles)
 
   asyncio.run(run())
+
+
+# A container ends with its holder. Its attached input is the cell's tie to the holder:
+# once the holder and its docker CLI are gone, the container stops running the cell.
+
+_DOCKER_HOLDER_SOURCE = """
+import asyncio, os, sys
+from agent_gateway.code_execution import CodeExecutionConfig
+from agent_gateway.code_execution._backends._docker import DockerBackend
+
+async def main(image, work_dir, code):
+  config = CodeExecutionConfig(docker_image=image, placement="docker", work_dir_root=work_dir)
+  backend = DockerBackend(image=image, config=config)
+  cell = asyncio.create_task(backend.execute(code, work_dir))
+  while not os.path.exists(os.path.join(work_dir, "started")):
+    await asyncio.sleep(0.1)
+  print(backend.runtime.container_id, flush=True)
+  await cell
+
+asyncio.run(main(sys.argv[1], sys.argv[2], sys.argv[3]))
+"""
+
+
+def test_docker_container_stops_running_its_cell_when_the_holder_is_killed(docker_runtime: Any) -> None:
+  import signal
+  import subprocess
+  import sys
+  import time
+
+  config, _handles = docker_runtime
+  code = "import time\nopen('started', 'w').write('1')\nwhile True:\n  time.sleep(1)\n"
+  # Its own process group, so the kill below is the run owner's: the holder and its docker CLI.
+  holder = subprocess.Popen(
+    [sys.executable, "-c", _DOCKER_HOLDER_SOURCE, config.docker_image, config.work_dir_root, code],
+    env={**os.environ, "PYTHONPATH": os.pathsep.join(entry for entry in sys.path if entry)},
+    stdout=subprocess.PIPE, text=True, start_new_session=True,
+  )
+  container_id = ""
+
+  def running() -> bool:
+    inspected = subprocess.run(
+      ["docker", "inspect", "-f", "{{.State.Running}}", container_id],
+      capture_output=True, text=True, check=False,
+    )
+    return inspected.stdout.strip() == "true"
+
+  try:
+    assert holder.stdout is not None
+    container_id = holder.stdout.readline().strip()
+    assert container_id and running(), "the cell never started in a container"
+    os.killpg(holder.pid, signal.SIGKILL)
+    holder.wait()
+    deadline = time.monotonic() + _docker_wait(30.0)
+    while running() and time.monotonic() < deadline:
+      time.sleep(0.2)
+    assert not running(), "the container is still running its cell after its holder was killed"
+  finally:
+    if holder.poll() is None:
+      os.killpg(holder.pid, signal.SIGKILL)
+      holder.wait()
+    if container_id:
+      subprocess.run(["docker", "rm", "-f", container_id], capture_output=True, check=False)

@@ -2,6 +2,7 @@
 
 import asyncio
 import sys
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +13,8 @@ if str(PKG_DIR) not in sys.path:
 
 import agent_gateway.easy as easy_module
 import agent_gateway.sub_agent as sub_agent_module
+from agent.autonomous.launch_admission import answer_tool_question
+from api.product_tool_registration import product_tool_registration_composition
 from agent_gateway import EventLog, McpClientManager, create_agent
 from agent_workflow_contracts.tool_registration import McpInputPreparationRoute
 from agent_gateway.server import ChatMessage, ChatTurnInputs
@@ -127,6 +130,8 @@ def test_create_agent_forwards_mcp_session_inject_servers_to_run_agent(
     "test",
     api_key="test-anthropic-key",
     skills_dir=skills_dir,
+    agent_type="analyst",
+    tool_answerer=partial(answer_tool_question, catalog=product_tool_registration_composition().catalog, claim_signing_authority=None, storage_root=None, commercial_work_start=None),
     mcp_servers={"browser": {"command": "python3", "args": ["run_server.py"]}},
     mcp_session_inject_servers={"browser"},
   )

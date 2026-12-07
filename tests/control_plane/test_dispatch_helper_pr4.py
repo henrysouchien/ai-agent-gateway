@@ -1,5 +1,6 @@
 from __future__ import annotations
 from agent_gateway.registry_scope import RegistryScope
+from gateway_test_support.approval_policy_test_support import tenant_approval_store
 from gateway_test_support.run_context_test_support import run_context_for_test
 
 import asyncio
@@ -108,7 +109,7 @@ def _run(coro):
 
 def _make_session(user_id: str = "alice") -> GatewaySession:
   store = SessionStore(ttl=3600)
-  return store.create_session(
+  session = store.create_session(
     api_key_hash=AuthManager.hash_api_key("gateway-key"),
     user_id=user_id,
     kind="chat",
@@ -117,6 +118,8 @@ def _make_session(user_id: str = "alice") -> GatewaySession:
     model_entitled_capabilities=CAPABILITY_IDS,
     model_entitled_keys=frozenset(INITIAL_MODEL_REGISTRY.models),
   )
+  session.approval_store = tenant_approval_store()
+  return session
 
 
 class _TestRunner(AgentRunner):
@@ -330,7 +333,7 @@ def test_dispatch_chat_turn_runs_synchronously_and_fans_out_events() -> None:
       "stream_complete",
     ]
     assert event_log.closed is True
-    assert session.stream_active is False
+    assert session.turn_phase() == "idle"
     assert session.initial_message == "hello"
 
   _run(case())
@@ -376,7 +379,7 @@ def test_dispatch_chat_turn_clears_stream_active_after_runner_failure() -> None:
     assert result.events[-1] == {"type": "error", "error": "runner failed"}
     assert seen_events[-1] == {"type": "error", "error": "runner failed"}
     assert session.event_history.snapshot()[-1] == {"type": "error", "error": "runner failed"}
-    assert session.stream_active is False
+    assert session.turn_phase() == "idle"
 
   _run(case())
 
@@ -462,7 +465,7 @@ def test_dispatch_chat_turn_warns_when_runner_returns_without_terminal(caplog) -
 def test_dispatch_chat_turn_rejects_concurrent_turn() -> None:
   async def case() -> None:
     session = _make_session()
-    session.stream_active = True
+    session.reserve_turn("chat")
 
     async def _build_chat_runtime(session, request, channel, auth_manager, *, storage_root: Path | None = None):
       _ = session, request, channel, auth_manager
@@ -485,7 +488,7 @@ def test_dispatch_chat_turn_rejects_concurrent_turn() -> None:
       )
 
     assert exc_info.value.status_code == 409
-    assert session.stream_active is True
+    assert session.turn_phase() != "idle"
 
   _run(case())
 

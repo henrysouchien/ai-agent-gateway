@@ -714,7 +714,11 @@ def test_free_rotation_preserves_the_full_transient_retry_budget(
     "transient transport error" in event["error"] for event in retry_events
   ) == runner_stream_turn.TRANSPORT_RETRY_POLICY.max_retries
   [error] = [event for event in events if event["type"] == "error"]
-  assert "transient transport error" in error["error"]
+  # The terminal names the transient failure by type and counts every request;
+  # the provider's own text is in the retries above and the log, not here.
+  assert (error["code"], error["transient"]) == ("provider_failure", True)
+  assert error["attempts"] == len(provider.streamed_tokens)
+  assert "transient transport error" not in error["error"]
 
 
 @pytest.mark.parametrize("cycle_generations", [False, True])

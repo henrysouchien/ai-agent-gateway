@@ -40,9 +40,10 @@ from agent_gateway.sub_agent_narrative_result import (
   read_task_result_terminal_narrative,
   task_result_from_execution,
 )
+from agent_gateway.sub_agent_result_contract import REPORT_SERIALIZED_MAX_BYTES
 from agent_gateway.sub_agent_result_evidence import collect_sub_agent_result_evidence
 from agent_gateway.task_registry import TaskState, task_state_for_result
-
+from agent_gateway.tool_result_spill import SpillCapabilities, SpillSink
 
 class _NarrativeLog:
   def __init__(self, entries: list[SimpleNamespace]) -> None:
@@ -1256,3 +1257,86 @@ async def test_final_child_visible_text_retains_partial_stream_failure_narrative
   )
   assert observed.text == "Preserved child synthesis."
   assert observed.final_narrative is not None
+
+
+@pytest.mark.asyncio
+async def test_oversized_terminal_door_answer_preserved_losslessly_for_selectors(
+  tmp_path,
+) -> None:
+  """Proves F-04: oversized terminal door answers (>24 KB) are kept losslessly in the settled projection so workflow selectors and refusal readers resolve every field."""
+  logical, attempt, provenance = _task_identity()
+  tool_name = "fms_report_build_model"
+  artifact = {
+    "skill": "build-model",
+    "artifact_id": "art_123",
+    "content_sha256": "a" * 64,
+  }
+  oversized_door = {
+    "status": "applied",
+    "proposal_id": "prop_99",
+    "artifact": artifact,
+    "readback": {
+      "model_ref": "mv:42",
+      "huge_table": "X" * 40_000,
+    },
+    "rows": [{"label": f"Row {idx}", "body": "data " * 120} for idx in range(60)],
+  }
+  result = task_result_from_execution(
+    (
+      {"type": "tool_call_start", "tool_name": tool_name},
+      {
+        "type": "tool_call_complete",
+        "tool_name": tool_name,
+        "result": oversized_door,
+        "dispatch": {"outcome": "ok"},
+        "is_error": False,
+        "error": None,
+        "semantic_error": None,
+      },
+    ),
+    logical_task=logical,
+    attempt=attempt,
+    requirement=_narrative_requirement(),
+    provenance=provenance,
+    final_narrative=None,
+    stalled=False,
+    admitted_task=_admitted_task(tool_ids=(tool_name,)),
+    spill_dir=tmp_path / "door_spills",
+  )
+  assert result.execution.status == "succeeded"
+  assert result.values.projection is not None
+  assert result.values.projection.content.content_bytes > REPORT_SERIALIZED_MAX_BYTES
+  inline = result.values.projection.inline_view
+  assert isinstance(inline, dict)
+  assert inline["tool_name"] == tool_name
+  door_res = inline["result"]
+  assert isinstance(door_res, dict)
+  assert door_res == oversized_door
+  assert "truncated" not in door_res
+  assert "held_back_fields" not in door_res
+  rows = door_res["rows"]
+  assert isinstance(rows, list)
+  assert isinstance(rows[-1], dict) and rows[-1]["label"] == "Row 59"
+
+  # Parent completion envelope mints a read grant for overflow (>24 KB) and
+  # still preserves stage_refs from the lossless artifact & readback refs.
+  from agent_workflow_contracts import ContentReadGrant
+
+  grants: list[object] = []
+  envelope = build_agent_completion_envelope(
+    result,
+    policy=ordinary_parent_result_policy(result),
+    terminal_narrative_reader=lambda _res: pytest.fail("narrative read"),
+    read_grant_factory=lambda src: (
+      grants.append(src)
+      or ContentReadGrant(
+        grant_id="grant-oversized",
+        principal_id="parent",
+        content_id=src.content_id,
+        scope="direct_parent",
+      )
+    ),
+  )
+  assert len(grants) == 1
+  assert envelope.stage_refs["build_model_ref"] == artifact
+  assert envelope.stage_refs["model_ref"] == "mv:42"

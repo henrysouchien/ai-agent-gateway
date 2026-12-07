@@ -43,6 +43,7 @@ _SPILL_REF_RE = re.compile(
 
 TOOL_RESULT_READ_TOOL_DEF: dict[str, Any] = {
   "name": "tool_result_read",
+  "title": "Read full tool result",
   "description": (
     "Read or search the full content behind an opaque spill_ref from a truncated "
     "tool result. Reads cover this job's outputs, its read custody, and handles "
@@ -106,18 +107,28 @@ class SpillPublicationUnsupported(SpillError):
 
 class SpillReadError(SpillError):
   code = "spill_unavailable"
+  error_type: str | None = None
 
 
 class SpillReadInvalidInput(SpillReadError):
   code = "invalid_input"
+  error_type = "bad_input"
 
 
 class SpillReadAccessDenied(SpillReadError):
   code = "spill_access_denied"
+  error_type = "integrity_refusal"
 
 
 class SpillReadUnavailable(SpillReadError):
   code = "spill_unavailable"
+  error_type = "bad_input"
+
+
+class SpillReadOperationalFailure(SpillReadUnavailable):
+  """Owner I/O, integrity, or reader-limit fault on an admitted spill read."""
+
+  error_type = "operational_failure"
 
 
 @dataclass(frozen=True)
@@ -287,9 +298,14 @@ def resolve_spill_producer(sink: SpillSink, spill_ref: Any) -> Path | None:
     base = _sink_root(sink)
   except Exception:  # noqa: BLE001 - an absent root holds no spills
     return None
+  failures: list[SpillReadOperationalFailure] = []
   for root in _job_roots(base):
-    if _spill_pointer_matches(root, pointer_ref, pointer_digest, sink=sink):
+    if _spill_pointer_matches(
+      root, pointer_ref, pointer_digest, sink=sink, failures=failures,
+    ):
       return root
+  if failures:
+    raise failures[0]
   return None
 
 
@@ -303,11 +319,17 @@ def _spill_pointer_matches(
   pointer_digest: str,
   *,
   sink: SpillSink | None,
+  failures: list[SpillReadOperationalFailure] | None = None,
 ) -> bool:
   try:
     data = _read_spill_member_bytes(
       root, pointer_ref, max_bytes=_spill_read_file_cap(sink),
     )
+  except SpillReadOperationalFailure as exc:
+    if failures is None:
+      raise
+    failures.append(exc)
+    return False
   except SpillReadError:
     return False
   return hmac.compare_digest(hashlib.sha256(data).hexdigest(), pointer_digest)
@@ -327,6 +349,7 @@ async def resolve_job_spill_producer(
 
   pointer_ref, pointer_digest = _parse_spill_ref(spill_ref)
   roots: dict[Path, None] = {}
+  failures: list[SpillReadOperationalFailure] = []
   if durable_log is not None:
     publications, _ = await durable_log.query(event_types={"tool_call_complete"})
     for item in publications:
@@ -338,7 +361,7 @@ async def resolve_job_spill_producer(
         continue
       root = Path(producer_root)
       if root not in roots and _spill_pointer_matches(
-        root, pointer_ref, pointer_digest, sink=sink,
+        root, pointer_ref, pointer_digest, sink=sink, failures=failures,
       ):
         roots[root] = None
   if sink is not None:
@@ -349,9 +372,11 @@ async def resolve_job_spill_producer(
     if base is not None:
       for root in _job_roots(base):
         if root not in roots and _spill_pointer_matches(
-          root, pointer_ref, pointer_digest, sink=sink,
+          root, pointer_ref, pointer_digest, sink=sink, failures=failures,
         ):
           roots[root] = None
+  if not roots and failures:
+    raise failures[0]
   return tuple(roots)
 
 
@@ -373,8 +398,13 @@ async def job_spill_output_handles(
 
   _parse_spill_ref(spill_ref)
   outputs: set[str] = set()
-  if sink is not None and resolve_spill_producer(sink, spill_ref) is not None:
-    outputs.add(spill_ref)
+  sink_failure: SpillReadOperationalFailure | None = None
+  if sink is not None:
+    try:
+      if resolve_spill_producer(sink, spill_ref) is not None:
+        outputs.add(spill_ref)
+    except SpillReadOperationalFailure as exc:
+      sink_failure = exc
   if durable_log is not None:
     subtree = await job_read_subtree(durable_log, job_id=job_id)
     publications, _ = await durable_log.query(event_types={"tool_call_complete"})
@@ -386,6 +416,8 @@ async def job_spill_output_handles(
         and publication.get("producer_job_id") in subtree
       ):
         outputs.add(spill_ref)
+  if not outputs and sink_failure is not None:
+    raise sink_failure
   return frozenset(outputs)
 
 
@@ -644,7 +676,7 @@ def _read_spill_member_bytes(
       or (held_root.st_dev, held_root.st_ino)
       != (visible_root.st_dev, visible_root.st_ino)
     ):
-      raise SpillReadUnavailable("spill root identity changed")
+      raise SpillReadOperationalFailure("spill root identity changed")
     member_fd = os.open(member_ref, member_flags, dir_fd=root_fd)
     held_member = os.fstat(member_fd)
     visible_member = os.stat(
@@ -660,7 +692,7 @@ def _read_spill_member_bytes(
     ):
       raise SpillReadAccessDenied("spill member is not a regular published file")
     if held_member.st_size < 0 or held_member.st_size > max_bytes:
-      raise SpillReadUnavailable("spill member exceeds the reader limit")
+      raise SpillReadOperationalFailure("spill member exceeds the reader limit")
     chunks: list[bytes] = []
     remaining = held_member.st_size
     while remaining:
@@ -679,7 +711,7 @@ def _read_spill_member_bytes(
   except OSError as exc:
     if exc.errno in {errno.ELOOP, errno.ENOTDIR}:
       raise SpillReadAccessDenied("spill member is not admitted") from exc
-    raise SpillReadUnavailable("spill is unavailable") from exc
+    raise SpillReadOperationalFailure("spill is unavailable") from exc
   finally:
     if member_fd is not None:
       os.close(member_fd)
@@ -691,7 +723,7 @@ def _decode_spill_text(data: bytes) -> str:
   try:
     return data.decode("utf-8")
   except UnicodeDecodeError as exc:
-    raise SpillReadUnavailable("spill member integrity mismatch") from exc
+    raise SpillReadOperationalFailure("spill member integrity mismatch") from exc
 
 
 def _loads_member(text: str, what: str) -> Any:
@@ -727,9 +759,9 @@ def _manifest_member_entry(
   try:
     manifest = _parse_manifest(manifest_data)
   except SpillError as exc:
-    raise SpillReadUnavailable(str(exc)) from exc
+    raise SpillReadOperationalFailure(str(exc)) from exc
   if manifest.get("lane") != SPILL_LANE_FILE_TOOLS or not isinstance(manifest.get("members"), list):
-    raise SpillReadUnavailable("spill manifest integrity mismatch")
+    raise SpillReadOperationalFailure("spill manifest integrity mismatch")
   if requested_member_ref == pointer_ref:
     return None
   matches = [
@@ -747,7 +779,7 @@ def _manifest_member_entry(
     or not isinstance(entry.get("sha256"), str)
     or not re.fullmatch(r"[0-9a-f]{64}", entry["sha256"])
   ):
-    raise SpillReadUnavailable("spill manifest integrity mismatch")
+    raise SpillReadOperationalFailure("spill manifest integrity mismatch")
   return entry
 
 
@@ -857,10 +889,10 @@ def read_spill_result(
       entry["sha256"],
     )
   ):
-    raise SpillReadUnavailable("spill member integrity mismatch")
+    raise SpillReadOperationalFailure("spill member integrity mismatch")
   text = _decode_spill_text(data)
   if entry is not None and len(text) != entry["chars"]:
-    raise SpillReadUnavailable("spill member integrity mismatch")
+    raise SpillReadOperationalFailure("spill member integrity mismatch")
   if read_offset > len(text):
     raise SpillReadInvalidInput("offset exceeds spill member length")
 
@@ -891,7 +923,7 @@ def read_spill_result(
         high = candidate_end - 1
     response = _page_response(low)
     if not _spill_read_result_fits(response):
-      raise SpillReadUnavailable("spill reader response metadata exceeds its limit")
+      raise SpillReadOperationalFailure("spill reader response metadata exceeds its limit")
     return response
 
   matches: list[dict[str, Any]] = []
@@ -937,7 +969,7 @@ def read_spill_result(
     "truncated": has_more,
   }
   if not _spill_read_result_fits(response):
-    raise SpillReadUnavailable("spill reader response metadata exceeds its limit")
+    raise SpillReadOperationalFailure("spill reader response metadata exceeds its limit")
   return response
 
 
@@ -1035,7 +1067,13 @@ def _tool_result_read_handler(
       args["producer_root"] = producers[0]
       return read_spill_result(sink, **args), None
     except SpillReadError as exc:
-      error: dict[str, Any] = {"code": exc.code, "message": str(exc)}
+      error: dict[str, Any] = {
+        "code": exc.code,
+        "message": str(exc),
+        "state_unchanged": True,
+      }
+      if exc.error_type is not None:
+        error["type"] = exc.error_type
       if isinstance(exc, SpillReadUnavailable):
         error["next_call"] = await _spill_producing_call_lookup(
           journal(), (tool_input or {}).get("spill_ref"),
@@ -1044,7 +1082,9 @@ def _tool_result_read_handler(
     except TypeError:
       return None, {
         "code": "invalid_input",
+        "type": "bad_input",
         "message": "tool_result_read received unsupported input fields",
+        "state_unchanged": True,
       }
 
   return _handle
@@ -1679,6 +1719,7 @@ __all__ = [
   "SpillReadAccessDenied",
   "SpillReadError",
   "SpillReadInvalidInput",
+  "SpillReadOperationalFailure",
   "SpillReadUnavailable",
   "SpillSink",
   "make_tool_result_read_handler",

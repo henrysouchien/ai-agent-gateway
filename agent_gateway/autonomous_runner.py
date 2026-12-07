@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import fcntl
+import functools
 from contextlib import nullcontext
 import json
 import logging
@@ -8,9 +10,10 @@ import os
 import secrets
 import signal
 import sys
+import threading
 import time
 from pathlib import Path
-from typing import Any, Awaitable, Callable, ContextManager, Mapping, Protocol, cast, runtime_checkable
+from typing import Any, Awaitable, Callable, ContextManager, Literal, Mapping, Protocol, cast, runtime_checkable
 
 from .autonomous_capability_handoff import AutonomousCapabilityBindingResolver
 from .autonomous_approval_channel import (
@@ -18,10 +21,16 @@ from .autonomous_approval_channel import (
   AutonomousApprovalChannelParent,
   AutonomousApprovalChannelProtocolError,
   AutonomousApprovalDecision,
+  AutonomousCallAcknowledgement,
 )
 from .autonomous_approval_ack import (
   _AutonomousApprovalAckStore,
   require_durable_autonomous_approval_acknowledgement,
+)
+from .call_row_lane import (
+  CALL_ACKNOWLEDGEMENT_SEND_SECONDS,
+  CALL_ROW_PAYLOAD_KEY,
+  handle_call_row_frame,
 )
 from .autonomous_control_files import (
   AutonomousControlAppendError,
@@ -33,11 +42,12 @@ from .autonomous_control_files import (
 )
 from .autonomous_control_contract import (
   AUTONOMOUS_OPERATOR_AGGREGATE_BYTES_LIMIT,
-  AUTONOMOUS_OPERATOR_RECORD_FIELDS,
+  AUTONOMOUS_OPERATOR_INBOX_RECORD_KINDS,
   encode_closed_control_record,
 )
 from .autonomous_launch_envelope import AutonomousControlAuthority
 from .claim_signing_authority import GatewayClaimSigningAuthority
+from .artifact_paths import autonomous_registry_dir
 from model_authority.binding import CredentialHandle
 from model_authority.selection import ProductModelSelectionPolicy
 from .session import GatewaySession
@@ -47,6 +57,17 @@ from .autonomous_event_channel import (
   AutonomousPrivateExecutableCapture,
   ReceivedAutonomousEventStream,
 )
+from .completion_reads import (
+  CallApproval,
+  ChildCompletion,
+  GroupObservation,
+  HandedEpochFacts,
+  ProcessReap,
+  ShutdownWindowExpiry,
+  read_unresolved_calls,
+  take_child_completion,
+)
+from .event_log import TERMINAL_EVENT_TYPES
 from .autonomous_runner_claims import (
   _AGENT_API_CLAIM_AUDIENCE as _AGENT_API_CLAIM_AUDIENCE,
   _AGENT_API_CLAIM_ENV_VARS as _AGENT_API_CLAIM_ENV_VARS,
@@ -55,9 +76,10 @@ from .autonomous_runner_claims import (
   sign_user_claim as sign_user_claim,
 )
 from .autonomous_runner_state import (
+  autonomous_child_channel,
+  bound_diagnostic_reason_text,
   AUTONOMOUS_TERMINAL_STATES,
   _ACTIVE_AUTONOMOUS_PROCESS_STATES,
-  _AUTONOMOUS_MANIFEST_FILE_RE as _AUTONOMOUS_MANIFEST_FILE_RE,
   _AUTONOMOUS_RUN_FILE_RE as _AUTONOMOUS_RUN_FILE_RE,
   _AUTONOMOUS_TASK_ID_RE as _AUTONOMOUS_TASK_ID_RE,
   _ManifestTrackedList as _ManifestTrackedList,
@@ -69,10 +91,16 @@ from .autonomous_runner_state import (
   _SKIP_WARNED_LOADED_DIRS as _SKIP_WARNED_LOADED_DIRS,
   _TASK_MANIFEST_VERSION as _TASK_MANIFEST_VERSION,
   AutonomousRegistryStateMixin,
+  AutonomousOwnerLeaseAbsent,
+  AutonomousOwnerLeaseReplaced,
+  AutonomousOwnerLeaseUnreadable,
   AutonomousTask,
+  DeclinedRun,
+  autonomous_owner_lease_is_released,
   release_claim_broker,
   is_root_run_event,
   is_root_terminal_event,
+  task_approval_continuations,
 )
 from . import autonomous_runner_events as _runner_events
 from . import autonomous_runner_status as _runner_status
@@ -82,21 +110,124 @@ from .autonomous_runner_start import (
   _get_process_group_id as _get_process_group_id,
   _signal_process_group as _signal_process_group,
   AutonomousRegistryStartMixin,
+  DuplicateControlRunId,
+  LaunchCauseAlreadyReserved,
+  host_boot_id,
 )
 from .autonomous_run_lock import AutonomousRunMutationLock
+from .autonomous_run_store import (
+  Applied,
+  AutonomousRunStore,
+  LaunchCause,
+  LaunchLookupResult,
+  LegacyLaunches,
+  Lost,
+  NoLaunch,
+  StoredCall,
+  StoredLaunch,
+)
+from .artifact_paths import autonomous_run_store_path
 from .skill_limits import AutonomousSkillAdmissionPolicyResolver
 from .ui_blocks_metrics import record as record_package_counter
 from .session_recap import fold_run_measurements
 from .named_refusal import NamedRefusal
-from .approval_continuation import ChildContinueOutcome, ContinueStatus
-from .approval_store import ApprovalExecutableBindingError, SQLiteApprovalStore
+from .approval_continuation import ChildContinueOutcome, ContinuationRefusal, ContinueStatus
+from .tool_availability import ToolAnswerPinError
+from .events import CommercialReauthorizationRefusedEvent, event_to_dict
+from .control_run_lifecycle import canonical_control_run_state
+from .approval_policy import ApprovalRequest, utc_now
+from .money_confirmation import INSTRUCTION_LAPSED, cancel_instruction_lapsed
+from .approval_store import (
+  RUN_CANCELLED_REASON,
+  RUN_ENDED_REASON,
+  ApprovalExecutableBindingError,
+  SQLiteApprovalStore,
+)
+from .approval_remote import ApprovalRemoteReservationActive
 from .single_user_policy import ApprovalSettingsPinError
+from .desk_durability import (
+  DeskFile,
+  DeskNotDurable,
+  desk_replica_expected,
+  require_desk_durable,
+  sha256_file,
+)
 
 _STATUS_TAIL_LINES = 40
 _POST_EXIT_SETTLE_SECONDS = 5.0
+# The bounded re-probe of a recorded process group (`_observe_recorded_group`):
+# a probe that sends nothing answers "no such process" by 0.05 s after the
+# last member is gone on Darwin and Linux, and "not permitted" or "alive"
+# before that claim nothing (jobs-substrate-recut-2026-11-09.md, EDGE's
+# answer 2), so the owner tries a fixed few times over a short window and
+# claims nothing if none answers "no such process".
+_GROUP_REPROBE_TRIES = 5
+_GROUP_REPROBE_INTERVAL_SEC = 0.05
+# How long a cancel waits, after it requests the child's shutdown, for the
+# child's acknowledged root terminal before it interrupts the event channel
+# and ends the process group. An unanswered window is recorded on the run.
+_CANCEL_SHUTDOWN_WINDOW_SECONDS = 5.0
 _AUTONOMOUS_PROFILE_NAME_RE = _runner_commands._AUTONOMOUS_PROFILE_NAME_RE
 _LOGGER = logging.getLogger(__name__)
 _APPROVAL_DECISION_AUTONOMOUS_STATES = {"running", "approval_pending", "remediating"}
+
+
+def _bound_reason_text(text: str) -> str:
+  return bound_diagnostic_reason_text(text)
+
+
+def _err_detail(exc: BaseException) -> str:
+  msg = str(exc).replace("\x00", "\\x00").strip()
+  return msg if msg else type(exc).__name__
+
+
+def _exc_reason(exc: BaseException) -> str:
+  msg = str(exc).replace("\x00", "\\x00").strip()
+  return _bound_reason_text(f"{type(exc).__name__}: {msg}" if msg else type(exc).__name__)
+
+
+def _hold_journal_on_replica(journal: Path) -> None:
+  """Confirm a parked run's journal (active file, metadata sidecar and rotated segments) on the desk replica.
+
+  A restored non-empty active file without its sidecar is refused when the successor's
+  storage is prepared, so the sidecar goes up with it.
+  """
+  if not desk_replica_expected():
+    return
+  sidecar = journal.with_suffix(".meta.json")
+  members = [journal, *([sidecar] if sidecar.is_file() else []), *sorted(
+    member for member in journal.with_name(f"{journal.stem}.segments").glob("*")
+    if member.is_file()
+  )]
+  require_desk_durable(files=[DeskFile(member, sha256_file(member)) for member in members])
+
+
+async def _hold_parked_journal_on_replica(
+  control_run_id: str, continuation: Mapping[str, Any] | None,
+) -> None:
+  """Put a parked run's journal on the desk replica before its park commits.
+
+  The park names the journal its successor resumes the conversation from
+  (`continuation["session_log_path"]`). The desk's file mirror uploads a changed
+  file once a minute, so a replacement runtime after a crash would restore the
+  journal as it stood at its last upload, without the park, and the approval could
+  not continue. Files before the record that names them (I2 of
+  docs/design/hosted-desk-row-and-files-durability-2026-11-11.md): an unplaced
+  process has no replica and is not asked. A replica that does not confirm leaves
+  the park standing, as every unconfirmed save does, and is logged.
+  """
+  raw_path = continuation.get("session_log_path") if continuation is not None else None
+  if type(raw_path) is not str or not raw_path:
+    return
+  try:
+    await asyncio.to_thread(_hold_journal_on_replica, Path(raw_path))
+  except (DeskNotDurable, OSError):
+    _LOGGER.error(
+      "Parked run %s's journal is not confirmed on the desk replica; a replacement "
+      "runtime cannot continue its approval until the file mirror uploads it",
+      control_run_id,
+      exc_info=True,
+    )
 
 
 class AutonomousAdmissionClosed(NamedRefusal):
@@ -129,11 +260,12 @@ class AutonomousCancelUnsettledError(NamedRefusal):
     self.pid = pid
     self.process_group_id = process_group_id
     self.settlement_pending = settlement_pending
+    self.pending_approvals_close_error: str | None = None
     self.next_call = {"method": "GET", "path": f"/control/runs/{run_id}"}
     super().__init__(code, message, transport="conflict")
 
   def to_detail(self) -> dict[str, Any]:
-    return {
+    detail: dict[str, Any] = {
       "error": self.code,
       "code": self.code,
       "message": str(self),
@@ -143,6 +275,12 @@ class AutonomousCancelUnsettledError(NamedRefusal):
       "settlement_pending": self.settlement_pending,
       "next_call": self.next_call,
     }
+    if self.pending_approvals_close_error is not None:
+      detail["pending_approvals_close"] = {
+        "status": "not_yet_closed",
+        "reason": self.pending_approvals_close_error,
+      }
+    return detail
 
 def _required_control_text(
   value: Any,
@@ -226,8 +364,7 @@ def _control_record_snapshot(
   record: AutonomousTask,
   *,
   endpoint: str,
-  kind: str,
-  fields: frozenset[str],
+  kinds: Mapping[str, frozenset[str]],
 ) -> tuple[list[dict[str, Any]], int]:
   path, expected_device, expected_inode = _control_endpoint_identity(
     record,
@@ -237,8 +374,7 @@ def _control_record_snapshot(
     path,
     expected_device=expected_device,
     expected_inode=expected_inode,
-    kind=kind,
-    fields=fields,
+    kinds=kinds,
   ))
   expected_authority = {
     "task_id": record.task_id,
@@ -306,6 +442,13 @@ def _record_owner_user_id(record: AutonomousTask) -> str:
   return owner_user_id
 
 
+def _sentinel_child_status(status_task: asyncio.Task[int]) -> int | None:
+  """The child exit status the settled sentinel status read returned, else None."""
+  if status_task.cancelled() or status_task.exception() is not None:
+    return None
+  return status_task.result()
+
+
 @runtime_checkable
 class _ReplaySeedUserEventBus(Protocol):
   async def seed_replay_buffer(
@@ -326,26 +469,68 @@ class _AutonomousUserEventBus(Protocol):
     event: dict,
   ) -> None: ...
 
-  async def cleanup_run(
+  def finalize(
     self,
     user_id: str,
     control_run_id: str,
-  ) -> None: ...
+    *,
+    incarnation: int | None = None,
+  ) -> Any: ...
+
+
+class _AutonomousRegistryApprovalStore(_AutonomousApprovalAckStore, Protocol):
+  async def list_pending_requests_for_run(
+    self, *, user_id: str, request_id: str, run_id: str, session_id: str,
+  ) -> list[ApprovalRequest]: ...
+
+  async def list_unacknowledged_approved_requests_for_run(
+    self, *, user_id: str, request_id: str, run_id: str, session_id: str,
+  ) -> list[ApprovalRequest]: ...
+
+  async def terminalize_pending_for_cancellation(
+    self,
+    approval_id: str,
+    *,
+    expected_tool_call_id: str,
+    expected_user_id: str,
+    expected_request_id: str,
+    expected_run_id: str,
+    expected_session_id: str,
+    expected_channel: str | None,
+    decider_id: str | None = None,
+    decider_role: str | None = None,
+    decision_reason: str,
+    autonomous_delivery: Mapping[str, Any] | None = None,
+  ) -> tuple[ApprovalRequest, bool, bool]: ...
+
+  async def fence_persistent_grants_for_cancellation(
+    self,
+    approval_id: str,
+    *,
+    expected_tool_call_id: str,
+    expected_user_id: str,
+    expected_request_id: str,
+    expected_run_id: str,
+    expected_session_id: str,
+    expected_channel: str | None,
+  ) -> tuple[ApprovalRequest, bool]: ...
 
 
 class AutonomousRegistry(AutonomousRegistryStartMixin, AutonomousRegistryStateMixin):
+  app_state: Any = None
+
   def __init__(
     self,
     *,
     api_dir: Path,
     tenant_id: str | None = None,
     identity_resolver: Callable[..., Any] | None = None,
-    mcp_user_key_lookup: Callable[[str, str | None], dict[str, Any] | None] | None = None,
+    mcp_user_key_lookup: Callable[..., dict[str, Any] | None] | None = None,
     python_executable: str | None = None,
     log_dir: Path | None = None,
     max_running: int = 2,
     user_event_bus: _AutonomousUserEventBus | None = None,
-    approval_store: _AutonomousApprovalAckStore | None = None,
+    approval_store: _AutonomousRegistryApprovalStore | None = None,
     approval_policy: Any | None = None,
     service_provider_handles: Mapping[str, CredentialHandle] | None = None,
     autonomous_capability_binding_resolver: (
@@ -358,8 +543,9 @@ class AutonomousRegistry(AutonomousRegistryStartMixin, AutonomousRegistryStateMi
     claim_signing_authority: (
       GatewayClaimSigningAuthority | None
     ) = None,
+    handed_epoch: HandedEpochFacts | None = None,
     autonomous_session_token_issuer: (
-      Callable[[GatewaySession], str] | None
+      Callable[[GatewaySession], Awaitable[str]] | None
     ) = None,
     autonomous_session_expirer: (
       Callable[[str], Awaitable[None]] | None
@@ -368,17 +554,30 @@ class AutonomousRegistry(AutonomousRegistryStartMixin, AutonomousRegistryStateMi
       resolve_autonomous_owner_run_limit
     ),
     ttl_resolver: Callable[[str, str], int | None] | None = None,
+    autonomous_launch_prewarm: Callable[[str | None], None] | None = None,
+    jobs_store_path: Path | None = None,
+    app_state: Any = None,
   ) -> None:
     self._api_dir = Path(api_dir)
+    self.app_state = app_state
     self._tenant_id = str(tenant_id or "").strip() or None
     self._identity_resolver = identity_resolver
     self._mcp_user_key_lookup = mcp_user_key_lookup
     self._python = python_executable or sys.executable
-    self._log_dir = (log_dir or Path("~/.cache/agent-gateway/autonomous").expanduser()).expanduser()
+    self._log_dir = (log_dir or autonomous_registry_dir()).expanduser()
     self._max_running = max_running
     self._owner_run_limit_resolver = owner_run_limit_resolver
     self._ttl_resolver = ttl_resolver
+    # Product work the parent does for a launch before its child reads shared
+    # state read-only, given the launch's typed ticker. It runs on a daemon
+    # thread, never awaited, so it can neither block nor fail a launch.
+    self._autonomous_launch_prewarm = autonomous_launch_prewarm
     self._user_event_bus: _AutonomousUserEventBus | None = user_event_bus
+    self._pending_approval_close_errors: dict[str, str] = {}
+    self._pending_approval_close_retry_tasks: dict[str, asyncio.Task[None]] = {}
+    self._pending_approval_close_cancel_requested: set[str] = set()
+    self._approval_close_retry_base_sec: float = 0.5
+    self._approval_close_retry_max_sec: float = 30.0
     if approval_store is not None:
       required_store_methods = (
         "get",
@@ -392,7 +591,7 @@ class AutonomousRegistry(AutonomousRegistryStartMixin, AutonomousRegistryStateMi
         raise TypeError(
           "approval_store does not implement autonomous delivery authority"
         )
-    self._approval_store = approval_store
+    self._approval_store: _AutonomousRegistryApprovalStore | None = approval_store
     self._approval_policy = approval_policy
     self._service_provider_handles = dict(service_provider_handles or {})
     self._autonomous_capability_binding_resolver = (
@@ -418,6 +617,9 @@ class AutonomousRegistry(AutonomousRegistryStartMixin, AutonomousRegistryStateMi
         "claim_signing_authority must be exact"
       )
     self._claim_signing_authority = claim_signing_authority
+    # The epoch facts the placement handed this process, held once; each new run's
+    # first row is stamped with them.
+    self._handed_epoch = handed_epoch
     if (autonomous_session_token_issuer is None) != (
       autonomous_session_expirer is None
     ):
@@ -435,13 +637,325 @@ class AutonomousRegistry(AutonomousRegistryStartMixin, AutonomousRegistryStateMi
     self._autonomous_session_token_issuer = autonomous_session_token_issuer
     self._autonomous_session_expirer = autonomous_session_expirer
     self._tasks: dict[str, AutonomousTask] = {}
+    # Stored rows rehydrate declined, by control run id: held, not registered.
+    self._declined_runs: dict[str, DeclinedRun] = {}
     self.run_mutation_lock = AutonomousRunMutationLock(self._log_dir)
+    # The run records: one row per run (autonomous_run_store). Manifest files an
+    # earlier revision left in this log dir become rows and are renamed. A file the
+    # import could not decide (it could not be read, or another run holds its key)
+    # leaves the store's marker unwritten: every construction imports again, this
+    # one starts without that run, and readers outside the gateway refuse the
+    # store until the file is decided or taken out of the directory.
+    run_store_path = autonomous_run_store_path(self._log_dir)
+    self._run_store = AutonomousRunStore(run_store_path)
+    # Resolved once, here, by the stores' owners: what each child's containment holds as
+    # parent-only authority (the child reads no environment for it).
+    self._parent_only_store_paths: tuple[str, ...] = tuple(dict.fromkeys(
+      str(path.expanduser().resolve(strict=False))
+      for path in (jobs_store_path, run_store_path)
+      if path is not None
+    ))
+    self.manifest_file_import = self._run_store.import_manifest_files(
+      self._log_dir,
+      manifest_version=_TASK_MANIFEST_VERSION,
+    )
+    for undecided_file in self.manifest_file_import.undecided:
+      _LOGGER.warning(
+        "Autonomous manifest file left undecided by the run store import (unreadable, or its task or control run id is held by another run); the import runs again at each start, and outside readers refuse the store until a start finds the file decided or gone: %s",
+        self._log_dir / undecided_file,
+      )
+    # Read once per registry process: a bounded call that never delays a start.
+    self._host_boot_id = host_boot_id()
     self._seq = self._initial_task_seq()
     self._slot_lock = asyncio.Lock()
     self._reserved_slots = 0
     self._admission_lease: Callable[[], ContextManager[None]] = nullcontext
+    self.close_abandoned_launches(non_blocking=True)
     self._cleanup_uncommitted_spill_starts()
     self.rehydrate()
+    self._reconcile_continued_parked_parents()
+    self._reconcile_cancelled_parked_approvals()
+
+  def mutation_lock_root(self) -> tuple[int, int]:
+    """The (st_dev, st_ino) of this registry's run-mutation lock file on this disk."""
+    lock_path = self.run_mutation_lock.path
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    flags = os.O_RDWR | os.O_CREAT
+    if hasattr(os, "O_NOFOLLOW"):
+      flags |= os.O_NOFOLLOW
+    fd = os.open(lock_path, flags, 0o600)
+    try:
+      st = os.fstat(fd)
+      return (int(st.st_dev), int(st.st_ino))
+    finally:
+      os.close(fd)
+
+  def launch_of(self, owner_user_id: str | None, control_run_id: str) -> LaunchLookupResult:
+    """Read the durable launch record for ``control_run_id`` scoped to ``owner_user_id``."""
+    return self._run_store.launch_of(owner_user_id, control_run_id)
+
+  def launch_for(self, owner_user_id: str, cause: LaunchCause) -> LaunchLookupResult:
+    """Read the durable launch record for ``(owner_user_id, cause)``."""
+    return self._run_store.launch_for(owner_user_id, cause)
+
+  def _cleanup_aborted_launch_files(self, task_id: str) -> bool:
+    """Remove local scratch files and spill directory for an aborted launch attempt.
+
+    Returns ``True`` only when every target artifact was removed (or already absent).
+    """
+    all_removed = True
+    spill_dir = self._expected_tool_result_spill_dir(task_id)
+    if spill_dir.exists():
+      if not self._remove_registered_tool_result_spill_dir(task_id, spill_dir):
+        all_removed = False
+    for suffix in (
+      ".events.jsonl",
+      ".log",
+      ".operator-messages.jsonl",
+      ".owner-lease",
+      ".launch-envelope.json",
+    ):
+      candidate = self._log_dir / f"{task_id}{suffix}"
+      if candidate.exists():
+        try:
+          candidate.unlink()
+          fsync_owned_file_directory(candidate)
+        except OSError:
+          all_removed = False
+          _LOGGER.warning(
+            "Failed to remove aborted launch file %s",
+            candidate,
+            exc_info=True,
+          )
+    return all_removed
+
+  def close_abandoned_launches(self, *, non_blocking: bool = True) -> None:
+    """Close abandoned ``reserved``/``handing`` launches and finish uncleaned ``aborted`` cleanups.
+
+    Holds the cross-process ``run_mutation_lock`` flock so no launch is in flight
+    on this log directory. When ``non_blocking`` is True (startup), skips if
+    another process currently holds the flock.
+    """
+    lock_path = self.run_mutation_lock.path
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    flags = os.O_RDWR | os.O_CREAT
+    if hasattr(os, "O_NOFOLLOW"):
+      flags |= os.O_NOFOLLOW
+    fd = os.open(lock_path, flags, 0o600)
+    locked = False
+    try:
+      flock_flags = fcntl.LOCK_EX | (fcntl.LOCK_NB if non_blocking else 0)
+      try:
+        fcntl.flock(fd, flock_flags)
+        locked = True
+      except BlockingIOError:
+        return
+      in_flight_task_ids = getattr(self, "_in_flight_launch_task_ids", ())
+      for launch in self._run_store.non_final_launches():
+        if launch.task_id in in_flight_task_ids:
+          continue
+        run_row = self._run_store.run_by_control_run_id(
+          launch.control_run_id,
+          include_quarantined=True,
+        )
+        event: Literal["restart_lease_released", "restart_lease_unprovable"]
+        if run_row is None:
+          event = "restart_lease_unprovable"
+        else:
+          raw_lease_path = run_row.payload.get("owner_lease_path")
+          raw_lease_dev = run_row.payload.get("owner_lease_device")
+          raw_lease_ino = run_row.payload.get("owner_lease_inode")
+          if (
+            not isinstance(raw_lease_path, str)
+            or not raw_lease_path.strip()
+            or type(raw_lease_dev) is not int
+            or type(raw_lease_ino) is not int
+          ):
+            event = "restart_lease_unprovable"
+          else:
+            try:
+              released = autonomous_owner_lease_is_released(
+                Path(raw_lease_path),
+                expected_device=raw_lease_dev,
+                expected_inode=raw_lease_ino,
+              )
+            except (
+              AutonomousOwnerLeaseAbsent,
+              AutonomousOwnerLeaseReplaced,
+              AutonomousOwnerLeaseUnreadable,
+            ):
+              event = "restart_lease_unprovable"
+            else:
+              if not released:
+                # Lease is still held: no transition yet; a later read closes it.
+                continue
+              event = "restart_lease_released"
+        transition = self._run_store.close_launch_on_restart(
+          launch.launch_id,
+          event=event,
+          reason="launcher_gone",
+        )
+        if event == "restart_lease_released":
+          rehydrated_task = self._tasks.get(launch.task_id)
+          if rehydrated_task is not None and rehydrated_task.proc is None:
+            rehydrated_task.launch_ready.set()
+            if (
+              isinstance(transition, Applied)
+              and transition.launch.phase == "aborted"
+              and not rehydrated_task.launch_committed
+            ):
+              self._tasks.pop(launch.task_id, None)
+      for launch in self._run_store.uncleaned_aborted_launches():
+        if launch.task_id in in_flight_task_ids:
+          continue
+        if self._cleanup_aborted_launch_files(launch.task_id):
+          self._run_store.mark_launch_cleaned(launch.launch_id)
+    finally:
+      if locked:
+        try:
+          fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+          pass
+      os.close(fd)
+
+  def _reconcile_continued_parked_parent(
+    self,
+    parent: AutonomousTask,
+    successor_control_run_id: str,
+    *,
+    started_at: float | None = None,
+  ) -> bool:
+    needs_forward = successor_control_run_id not in parent.resumed_as
+    needs_state = parent.state == "awaiting_approval"
+    if not needs_forward and not needs_state:
+      return False
+    prior_state = parent.state
+    prior_completed_at = parent.completed_at
+    prior_terminal_writer = parent.terminal_writer
+    prior_terminal_committed = parent.terminal_manifest_committed
+    if needs_forward:
+      list.append(parent.resumed_as, successor_control_run_id)
+    if needs_state:
+      parent.state = "continued"
+      parent.completed_at = parent.completed_at or started_at or time.time()
+      parent.terminal_writer = parent.terminal_writer or "owner_rehydrate"
+      parent.terminal_manifest_committed = True
+    if not self._write_task_manifest(parent):
+      parent.state = prior_state
+      parent.completed_at = prior_completed_at
+      parent.terminal_writer = prior_terminal_writer
+      parent.terminal_manifest_committed = prior_terminal_committed
+      _LOGGER.warning(
+        "Autonomous run %s already has launched approval successor %s, but its continued manifest could not be written",
+        parent.task_id,
+        successor_control_run_id,
+      )
+      return False
+    return True
+
+  def _reconcile_continued_parked_parents(self) -> None:
+    for record in self._tasks.values():
+      if record.state != "awaiting_approval":
+        continue
+      continuations = task_approval_continuations(record)
+      if not continuations:
+        continue
+      owner_id = _record_owner_user_id(record)
+      for approval_id in continuations:
+        launch_res = self._run_store.launch_for(owner_id, LaunchCause.approval(approval_id))
+        if isinstance(launch_res, StoredLaunch) and launch_res.phase == "delivered":
+          successor_task = self._find_by_control_run_id(launch_res.control_run_id)
+          self._reconcile_continued_parked_parent(
+            record,
+            launch_res.control_run_id,
+            started_at=(
+              successor_task.started_at
+              if successor_task is not None and successor_task.started_at
+              else (launch_res.settled_at or launch_res.reserved_at)
+            ),
+          )
+          break
+
+  def _reconcile_cancelled_parked_approvals(self) -> None:
+    store = self._approval_store
+    reconcile_fn = getattr(store, "reconcile_cancelled_parked_approval_sync", None)
+    if not callable(reconcile_fn):
+      return
+    for record in self._tasks.values():
+      continuations = task_approval_continuations(record)
+      if not continuations:
+        continue
+      run_cancelled = canonical_control_run_state(record.state) == "cancelled"
+      if not run_cancelled and record.state != "awaiting_approval":
+        continue
+      for continuation in list(continuations.values()):
+        approval_id = str(continuation.get("approval_id") or "").strip()
+        if not approval_id:
+          continue
+        try:
+          request = reconcile_fn(
+            approval_id,
+            expected_tool_call_id=str(continuation.get("tool_call_id") or "").strip() or None,
+            expected_user_id=_record_owner_user_id(record),
+            expected_request_id=record.control_run_id,
+            expected_run_id=record.control_run_id,
+            expected_session_id=record.session_id,
+            expected_channel=autonomous_child_channel(record),
+            run_cancelled=run_cancelled,
+          )
+        except (ApprovalRemoteReservationActive, KeyError):
+          continue
+        if (
+          record.state == "awaiting_approval"
+          and request is not None
+          and getattr(request, "state", None) == "denied"
+        ):
+          ask_ended_by_sync = getattr(store, "ask_ended_by_sync", None)
+          if callable(ask_ended_by_sync):
+            try:
+              ended_by = ask_ended_by_sync(approval_id)
+            except (ApprovalRemoteReservationActive, KeyError):
+              continue
+            ended_by_cancellation = getattr(ended_by, "kind", None) == "cancellation"
+          else:
+            ended_by_cancellation = getattr(request, "decision_reason", None) == RUN_CANCELLED_REASON
+          if ended_by_cancellation:
+            self._mark_parked_cancelled_sync(record)
+
+  def _observe_recorded_group(self, record: AutonomousTask) -> GroupObservation | None:
+    """What this owner observes of a run's recorded process group; None when it observes nothing.
+
+    ``observed_reboot``: the boot identity recorded with the group is not this
+    host's, so every process of that boot is gone and the recorded id can name
+    a stranger's group; no probe is made. Otherwise a probe that sends nothing
+    (signal 0) of the recorded group: ``observed_empty`` when it answers "no
+    such process" within the bounded re-probe. A group that is alive, one the
+    probe may not signal ("not permitted" proves nothing either way), a failed
+    probe and a run with no recorded group observe nothing: the owner claims
+    nothing and writes no terminal record.
+    """
+    recorded_boot = record.host_boot_id
+    if recorded_boot is not None and self._host_boot_id is not None and recorded_boot != self._host_boot_id:
+      return "observed_reboot"
+    group = record.process_group_id
+    if group is None:
+      return None
+    for attempt in range(_GROUP_REPROBE_TRIES):
+      if attempt:
+        time.sleep(_GROUP_REPROBE_INTERVAL_SEC)
+      try:
+        _signal_process_group(group, 0)
+      except ProcessLookupError:
+        return "observed_empty"
+      except PermissionError:
+        continue
+      except OSError:
+        _LOGGER.warning(
+          "Probe of autonomous run %s's recorded process group %s failed", record.task_id, group,
+          exc_info=True,
+        )
+        return None
+    return None
 
   @property
   def selection_policy(self) -> ProductModelSelectionPolicy | None:
@@ -496,6 +1010,7 @@ class AutonomousRegistry(AutonomousRegistryStartMixin, AutonomousRegistryStateMi
     pack: str | None = None,
     deliver: bool = True,
     context: str | None = None,
+    objective: str | None = None,
     ticker: str | None = None,
     research_file_id: int | None = None,
   ) -> list[str]:
@@ -508,6 +1023,7 @@ class AutonomousRegistry(AutonomousRegistryStartMixin, AutonomousRegistryStateMi
       pack=pack,
       deliver=deliver,
       context=context,
+      objective=objective,
       ticker=ticker,
       research_file_id=research_file_id,
       normalize_autonomous_profile_func=normalize_autonomous_profile,
@@ -735,16 +1251,15 @@ class AutonomousRegistry(AutonomousRegistryStartMixin, AutonomousRegistryStateMi
       isinstance(record.error, str)
       and record.error.startswith("Autonomous event evidence append failure")
     )
-    record.cancellation_requested = True
-    record.error = f"Autonomous event evidence append failure: {error}"
-    self._close_owner_lifeline(record)
-    if not already_fenced:
-      try:
-        self._signal_owned_process_group(record, signal.SIGTERM)
-      except RuntimeError as signal_error:
-        record.error = (
-          f"{record.error}; process-group fence failed: {signal_error}"
-        )
+    error_text = _bound_reason_text(
+      f"Autonomous event evidence append failure: {_err_detail(error)}"
+    )
+    self._stop_run_immediate(
+      record,
+      reason="event_append_failure",
+      error=error_text,
+      signal_group=not already_fenced,
+    )
     return strict or not already_fenced
 
   async def _publish_run_state(self, record: AutonomousTask, state: str) -> None:
@@ -763,7 +1278,7 @@ class AutonomousRegistry(AutonomousRegistryStartMixin, AutonomousRegistryStateMi
     if self._user_event_bus is None:
       return
     try:
-      await self._user_event_bus.cleanup_run(record.user_id, record.control_run_id)
+      self._user_event_bus.finalize(record.user_id, record.control_run_id)
     except Exception:
       pass
 
@@ -772,6 +1287,8 @@ class AutonomousRegistry(AutonomousRegistryStartMixin, AutonomousRegistryStateMi
       return "cancelled"
     if record.state == "interrupted":
       return "interrupted"
+    if record.state == "paused":
+      return "paused"
     if record.state == "blocked":
       return "blocked"
     if record.state == "awaiting_approval":
@@ -817,6 +1334,22 @@ class AutonomousRegistry(AutonomousRegistryStartMixin, AutonomousRegistryStateMi
     if endpoint is not None:
       endpoint.close()
 
+  @staticmethod
+  def _child_terminal_held(record: AutonomousTask) -> bool:
+    """Whether the drain holds the child's final stream.
+
+    The channel receives the terminal EVENT together with the END that closes
+    the stream, so a received terminal is the whole stream; from then until
+    its acknowledgement settles, the run's outcome is the child's own and no
+    cancel discards it.
+    """
+    if record.event_channel_ack_started:
+      return True
+    received = record.event_channel_records
+    return bool(received) and (
+      received[-1].event.get("type") in TERMINAL_EVENT_TYPES
+    )
+
   def _find_by_control_run_id(self, control_run_id: str) -> AutonomousTask | None:
     record = self._tasks.get(control_run_id)
     if record is not None:
@@ -825,6 +1358,73 @@ class AutonomousRegistry(AutonomousRegistryStartMixin, AutonomousRegistryStateMi
       (task for task in self._tasks.values() if task.control_run_id == control_run_id),
       None,
     )
+
+  def run_for_owner(
+    self,
+    control_run_id: str,
+    owner_user_id: str,
+  ) -> AutonomousTask | None:
+    """The run with this control id when ``owner_user_id`` owns it.
+
+    Another owner's run answers exactly as a missing one does.
+    """
+    record = self._find_by_control_run_id(control_run_id)
+    if record is None or not record.is_owned_by(owner_user_id):
+      return None
+    return record
+
+  def declined_run_for_owner(
+    self,
+    control_run_id: str,
+    owner_user_id: str,
+  ) -> DeclinedRun | None:
+    """The stored row of this run that rehydrate declined, when ``owner_user_id`` owns it.
+
+    A row the registry holds no run for: the answer names why it cannot be read.
+    Another owner's row, a row naming no owner and an id no row carries all answer
+    None, as ``run_for_owner`` answers a missing run.
+    """
+    declined = self._declined_runs.get(control_run_id) or next(
+      (row for row in self._declined_runs.values() if row.task_id == control_run_id),
+      None,
+    )
+    if declined is None or not declined.is_owned_by(owner_user_id):
+      return None
+    return declined
+
+  def runs_for_owner(self, owner_user_id: str) -> list[AutonomousTask]:
+    """Every run ``owner_user_id`` owns, in registration order."""
+    return [
+      record
+      for record in self._tasks.values()
+      if record.is_owned_by(owner_user_id)
+    ]
+
+  def runs_for_job(self, job_id: str, owner_user_id: str) -> list[AutonomousTask]:
+    """Every run ``owner_user_id`` owns that was launched for ``job_id``,
+    newest first: a job's first launch and each successor that inherited it.
+
+    Another owner's run carrying the same id answers as no run does.
+    """
+    return sorted(
+      (
+        record
+        for record in self._tasks.values()
+        if record.job_id == job_id and record.is_owned_by(owner_user_id)
+      ),
+      key=lambda record: record.started_at,
+      reverse=True,
+    )
+
+  def run_for_task(self, task_id: str) -> AutonomousTask | None:
+    """The run registered under ``task_id``, whoever owns it.
+
+    Not tenant-scoped: its one caller is the gateway's own approval-delivery
+    drain, which holds a durable outbox row naming the task and binds that row
+    to the run's recorded owner before it delivers. A request path reads
+    ``run_for_owner``.
+    """
+    return self._tasks.get(task_id)
 
   def admitted_count(self) -> int:
     """Runs admitted for launch, including those without a process yet."""
@@ -878,22 +1478,12 @@ class AutonomousRegistry(AutonomousRegistryStartMixin, AutonomousRegistryStateMi
     except AutonomousControlAppendError as exc:
       if exc.stream_recovered:
         raise
-      record.cancellation_requested = True
-      record.error = (
-        f"Unrecoverable autonomous {endpoint} append failure"
+      self._stop_run_immediate(
+        record,
+        reason="control_append_failure",
+        error=f"Unrecoverable autonomous {endpoint} append failure",
+        signal_group=record.proc is not None and record.proc.returncode is None,
       )
-      self._close_owner_lifeline(record)
-      if record.proc is not None and record.proc.returncode is None:
-        try:
-          self._signal_owned_process_group(
-            record,
-            signal.SIGTERM,
-          )
-        except RuntimeError as signal_error:
-          record.error = (
-            f"{record.error}; process-group fence failed: "
-            f"{signal_error}"
-          )
       raise
 
   async def _drain_event_channel(
@@ -909,13 +1499,17 @@ class AutonomousRegistry(AutonomousRegistryStartMixin, AutonomousRegistryStateMi
       admit_delegated_executable_capture,
       create_delegated_autonomous_approval,
       record_continued_executable_result,
+      settle_owner_prepared_authorization,
     )
 
     pending_captures: dict[tuple[str, str, str], Any] = {}
+    child_completion: ChildCompletion | None = None
     first_receive = True
     try:
       while True:
-        if record.cancellation_requested:
+        # A fenced run discards the child's output; an open cancel window
+        # still receives and acknowledges its terminal.
+        if record.cancellation_requested and not record.cancel_window_open:
           raise asyncio.CancelledError(
             "autonomous event channel drain cancelled by run owner"
           )
@@ -928,6 +1522,36 @@ class AutonomousRegistry(AutonomousRegistryStartMixin, AutonomousRegistryStateMi
         else:
           result = await asyncio.to_thread(endpoint.receive_next)
         if isinstance(result, AutonomousPrivateExecutableCapture):
+          call_row = result.payload.get(CALL_ROW_PAYLOAD_KEY)
+          if call_row is not None:
+            # The child's report of one call: the lane writes the row in
+            # arrival order and answers on the approval channel when asked.
+            try:
+              from .call_row_lane import InputContinuationFacts
+              continuation = None
+              if record.resumed_input_decision_id is not None:
+                chain: list[str] = []
+                current_id: str | None = record.control_run_id
+                while current_id is not None and current_id not in chain:
+                  chain.append(current_id)
+                  current_id = self.input_request_parent(current_id)
+                if current_id is None:
+                  continuation = InputContinuationFacts(
+                    decision_id=record.resumed_input_decision_id, chain=tuple(chain),
+                  )
+              await handle_call_row_frame(
+                call_row,
+                store=self._run_store,
+                control_run_id=record.control_run_id,
+                continuation=continuation,
+                acknowledge=functools.partial(
+                  self._acknowledge_call_intent, record,
+                ),
+              )
+            finally:
+              call_row = None
+              result.payload.clear()
+            continue
           completed_result = result.payload.get("completed_executable_result")
           if completed_result is not None:
             # The successor ran its parent-claimed call; the parent alone
@@ -941,13 +1565,46 @@ class AutonomousRegistry(AutonomousRegistryStartMixin, AutonomousRegistryStateMi
             finally:
               result.payload.clear()
             continue
+          owner_settled_custody = result.payload.get("owner_settled_custody")
+          if owner_settled_custody is not None:
+            # A settled request the child cannot record: this parent alone
+            # writes its row and prepared bytes, then delivers the decision
+            # the child waits on before it applies.
+            try:
+              settled = await settle_owner_prepared_authorization(
+                registry=self,
+                store=self._approval_store,
+                policy=self._approval_policy,
+                record=record,
+                custody=owner_settled_custody,
+                app_state=self.app_state,
+              )
+              if (
+                isinstance(settled, ChildContinueOutcome)
+                and settled.status == "commercial_reauthorization_refused"
+                and settled.refusal is not None
+              ):
+                refusal = settled.refusal
+                await self._record_and_publish_event(record, event_to_dict(
+                  CommercialReauthorizationRefusedEvent(
+                    approval_id=owner_settled_custody["approval_id"],
+                    reason_code=refusal.reason_code,
+                    message=refusal.message,
+                    workflow_state=refusal.workflow_state,
+                    next_call=refusal.next_call,
+                  )
+                ))
+            finally:
+              owner_settled_custody = None
+              result.payload.clear()
+            continue
           try:
             capture = admit_delegated_executable_capture(record, result.payload)
           finally:
             result.payload.clear()
           identity = (capture.approval_id, capture.tool_call_id, capture.nonce)
           if any(
-            existing[0] == identity[0] or existing[1] == identity[1]
+            existing[0] == identity[0]
             for existing in pending_captures
           ):
             raise ApprovalExecutableBindingError("call_identity_mismatch")
@@ -998,7 +1655,6 @@ class AutonomousRegistry(AutonomousRegistryStartMixin, AutonomousRegistryStateMi
             private_capture = pending_captures.pop(capture_identity, None)
             if private_capture is None and any(
               identity[0] == capture_identity[0]
-              or identity[1] == capture_identity[1]
               for identity in pending_captures
             ):
               raise ApprovalExecutableBindingError("call_identity_mismatch")
@@ -1011,7 +1667,7 @@ class AutonomousRegistry(AutonomousRegistryStartMixin, AutonomousRegistryStateMi
                   event=request_event,
                   private_executable_capture=private_capture,
                 )
-                if record.approval_continuation is not None:
+                if task_approval_continuations(record):
                   if not self._write_task_manifest(record, checked=True):
                     raise RuntimeError("failed to persist autonomous approval continuation")
             finally:
@@ -1021,6 +1677,11 @@ class AutonomousRegistry(AutonomousRegistryStartMixin, AutonomousRegistryStateMi
           event = result.event
           if event.get("type") == "session_recap":
             event = await _recap_with_parent_measurements(record, event)
+          if is_root_terminal_event(event):
+            # The child's runner facts ride its sole root terminal, under the
+            # ACK below. They are kept on the record only once that ACK
+            # lands, and never in the event this run projects.
+            child_completion = take_child_completion(event)
           projected_event = await self._record_and_publish_event(
             record,
             event,
@@ -1055,7 +1716,7 @@ class AutonomousRegistry(AutonomousRegistryStartMixin, AutonomousRegistryStateMi
         record.event_channel_stream = result
         if pending_captures:
           raise ApprovalExecutableBindingError("call_identity_mismatch")
-        if record.cancellation_requested:
+        if record.cancellation_requested and not record.cancel_window_open:
           raise asyncio.CancelledError(
             "autonomous event channel acknowledgement cancelled by run owner"
           )
@@ -1065,6 +1726,7 @@ class AutonomousRegistry(AutonomousRegistryStartMixin, AutonomousRegistryStateMi
           result,
         )
         record.event_channel_acknowledgement = acknowledgement
+        record.child_completion = child_completion
         return result
     except BaseException:
       pending_captures.clear()
@@ -1081,13 +1743,19 @@ class AutonomousRegistry(AutonomousRegistryStartMixin, AutonomousRegistryStateMi
           "Autonomous approval channel close failed after event failure"
         )
       if record.proc is not None:
-        try:
-          self._signal_owned_process_group(record, signal.SIGTERM)
-        except RuntimeError as signal_error:
-          record.error = (
+        self._stop_run_immediate(
+          record,
+          reason="event_channel_failed",
+          error=None,
+          signal_group=True,
+          mark_cancelled=False,
+          close_lifeline=False,
+          abort_reserved=False,
+          signal_error_prefix=(
             "autonomous event channel failed and process-group ownership "
-            f"could not be confirmed: {signal_error}"
-          )
+            "could not be confirmed"
+          ),
+        )
       raise
 
   async def _read_owned_process_sentinel_status(
@@ -1190,6 +1858,7 @@ class AutonomousRegistry(AutonomousRegistryStartMixin, AutonomousRegistryStateMi
     self,
     record: AutonomousTask,
   ) -> bool:
+    record.terminal_writer = "owner_reap"
     record.terminal_manifest_committed = False
     intended_state = record.state
     if self._checked_manifest_write(
@@ -1337,13 +2006,15 @@ class AutonomousRegistry(AutonomousRegistryStartMixin, AutonomousRegistryStateMi
         record,
         record.exit_code,
       )
-      crash_failure = (
-        f"reaper crashed: {type(reaper_crash).__name__}: {reaper_crash}"
+      crash_failure = _bound_reason_text(
+        f"reaper crashed: {_exc_reason(reaper_crash)}"
       )
       if child_failure is None:
         record.error = crash_failure
       else:
-        record.error = f"{child_failure}; {crash_failure}"
+        record.error = _bound_reason_text(
+          f"{child_failure}; {crash_failure}"
+        )
       record.completed_at = time.time()
     else:
       record.completed_at = record.completed_at or time.time()
@@ -1354,6 +2025,8 @@ class AutonomousRegistry(AutonomousRegistryStartMixin, AutonomousRegistryStateMi
       record.log_handle.close()
       record.log_handle = None
     await self._release_slot(record)
+    if record.state in AUTONOMOUS_TERMINAL_STATES:
+      await self._close_pending_approvals(record)
     if terminal_manifest_committed:
       try:
         terminal_state = self._terminal_state_for_record(record)
@@ -1435,7 +2108,6 @@ class AutonomousRegistry(AutonomousRegistryStartMixin, AutonomousRegistryStateMi
     process_settled = False
     channel_settled = channel_task is None
     group_fence_attempted = False
-    group_fence_confirmed = False
 
     def harvest(tasks: set[asyncio.Task[Any]]) -> None:
       nonlocal channel_error, channel_settled, exit_code
@@ -1466,8 +2138,11 @@ class AutonomousRegistry(AutonomousRegistryStartMixin, AutonomousRegistryStateMi
             if channel_error is None and not collateral:
               channel_error = exc
 
+    # A cancel whose shutdown window is open is not yet accepted for teardown:
+    # the child may still deliver its terminal. The cancel closes the window.
     accepted_cancellation = (
       record.cancellation_requested
+      and not record.cancel_window_open
       and not record.event_channel_ack_started
     )
     while not accepted_cancellation:
@@ -1489,6 +2164,7 @@ class AutonomousRegistry(AutonomousRegistryStartMixin, AutonomousRegistryStateMi
       harvest(done)
       accepted_cancellation = (
         record.cancellation_requested
+        and not record.cancel_window_open
         and not record.event_channel_ack_started
       )
       if accepted_cancellation:
@@ -1496,10 +2172,7 @@ class AutonomousRegistry(AutonomousRegistryStartMixin, AutonomousRegistryStateMi
       if process_settled and process_error is None:
         group_fence_attempted = True
         try:
-          group_fence_confirmed = self._signal_owned_process_group(
-            record,
-            signal.SIGKILL,
-          )
+          self._signal_owned_process_group(record, signal.SIGKILL)
         except RuntimeError as exc:
           if cleanup_error is None:
             cleanup_error = exc
@@ -1550,10 +2223,7 @@ class AutonomousRegistry(AutonomousRegistryStartMixin, AutonomousRegistryStateMi
     sentinel_was_live_for_cleanup = record.proc.returncode is None
     if not group_fence_attempted and record.proc.returncode is None:
       try:
-        group_fence_confirmed = self._signal_owned_process_group(
-          record,
-          signal.SIGKILL,
-        )
+        self._signal_owned_process_group(record, signal.SIGKILL)
       except RuntimeError as exc:
         if cleanup_error is None:
           cleanup_error = exc
@@ -1595,7 +2265,7 @@ class AutonomousRegistry(AutonomousRegistryStartMixin, AutonomousRegistryStateMi
 
     if (
       sentinel_was_live_for_cleanup
-      and not group_fence_confirmed
+      and not record.process_group_kill_delivered
       and record.proc.returncode != -signal.SIGKILL
       and cleanup_error is None
     ):
@@ -1618,7 +2288,33 @@ class AutonomousRegistry(AutonomousRegistryStartMixin, AutonomousRegistryStateMi
       if cleanup_error is None:
         cleanup_error = exc
 
+    # The process group is ended: the rows its child reported are final. Read
+    # before the terminal state is set, so no read sees a terminal run whose
+    # manifest is not yet committed.
+    unresolved_calls = await read_unresolved_calls(
+      self._run_store,
+      record.control_run_id,
+      approval_of=lambda call: self._call_approval(record, call),
+    )
+
     await self._expire_autonomous_gateway_session(record)
+
+    # What this reaper itself established about the process it ended, kept
+    # with the terminal manifest whether or not the child reported. A leader
+    # reaped with no group kill delivered (the child exited by itself, or the
+    # kill found the group already gone) may have left descendants: the bounded
+    # probe of the recorded group says whether any remain. Only "no such
+    # process" is recorded. The probe also answers ``observed_reboot`` when the
+    # recorded boot is not this host's, which a live reap of a child this
+    # process spawned cannot meet; it is not this reap's observation, so None.
+    # It is awaited here, with the other awaited work, before the terminal state
+    # is set below: no read sees a terminal run whose manifest is not committed.
+    process_reaped = record.proc.returncode is not None
+    group_kill_confirmed = record.process_group_kill_delivered
+    group_observation: Literal["observed_empty"] | None = None
+    if process_reaped and not group_kill_confirmed:
+      if await asyncio.to_thread(self._observe_recorded_group, record) == "observed_empty":
+        group_observation = "observed_empty"
 
     record.exit_code = exit_code
     if self._is_active_process_state(record):
@@ -1639,10 +2335,10 @@ class AutonomousRegistry(AutonomousRegistryStartMixin, AutonomousRegistryStateMi
         # child's disposition is the diagnostic that matters to the caller.
         child_failure = self._child_failure_disposition(record, exit_code)
         if child_failure is None:
-          record.error = f"reaper failed: {cleanup_error}"
+          record.error = _bound_reason_text(f"reaper failed: {_err_detail(cleanup_error)}")
         else:
-          record.error = (
-            f"{child_failure}; reaper also failed: {cleanup_error}"
+          record.error = _bound_reason_text(
+            f"{child_failure}; reaper also failed: {_err_detail(cleanup_error)}"
           )
       elif channel_error is not None:
         record.state = "failed"
@@ -1650,22 +2346,23 @@ class AutonomousRegistry(AutonomousRegistryStartMixin, AutonomousRegistryStateMi
         # child process dies before sending any events; the child's own
         # disposition is the diagnostic that matters and must not be masked.
         child_failure = self._child_failure_disposition(record, exit_code)
-        channel_failure = (
-          "autonomous event channel failed: "
-          f"{type(channel_error).__name__}: {channel_error}"
+        channel_failure = _bound_reason_text(
+          f"autonomous event channel failed: {_exc_reason(channel_error)}"
         )
         if child_failure is None:
           record.error = channel_failure
         else:
-          record.error = f"{child_failure}; {channel_failure}"
+          record.error = _bound_reason_text(
+            f"{child_failure}; {channel_failure}"
+          )
       elif process_error is not None:
         record.state = "failed"
         child_failure = self._child_failure_disposition(record, exit_code)
         if child_failure is None:
-          record.error = f"reaper failed: {process_error}"
+          record.error = _bound_reason_text(f"reaper failed: {_err_detail(process_error)}")
         else:
-          record.error = (
-            f"{child_failure}; reaper also failed: {process_error}"
+          record.error = _bound_reason_text(
+            f"{child_failure}; reaper also failed: {_err_detail(process_error)}"
           )
       elif exit_code == 0:
         record.state = "completed"
@@ -1693,6 +2390,16 @@ class AutonomousRegistry(AutonomousRegistryStartMixin, AutonomousRegistryStateMi
       and not approval_delivery_quarantined
     ):
       self._apply_terminal_event_state(record)
+    record.process_reap = ProcessReap(
+      schema_version=3,
+      child_exit_status=_sentinel_child_status(process_status_task),
+      process_reaped=process_reaped,
+      group_kill_confirmed=group_kill_confirmed,
+      group_observation=group_observation,
+      unresolved_calls=unresolved_calls,
+    )
+    if record.state == "awaiting_approval":
+      await _hold_parked_journal_on_replica(record.control_run_id, record.approval_continuation)
     terminal_manifest_committed = self._commit_terminal_manifest_or_fence(
       record
     )
@@ -1704,6 +2411,8 @@ class AutonomousRegistry(AutonomousRegistryStartMixin, AutonomousRegistryStateMi
     await self._release_slot(record)
     close_event_channel()
     close_approval_channel()
+    if record.state in AUTONOMOUS_TERMINAL_STATES:
+      await self._close_pending_approvals(record)
     if terminal_manifest_committed:
       terminal_state = self._terminal_state_for_record(record)
       if (
@@ -1713,6 +2422,346 @@ class AutonomousRegistry(AutonomousRegistryStartMixin, AutonomousRegistryStateMi
         await self._publish_run_state(record, terminal_state)
       if record.state in AUTONOMOUS_TERMINAL_STATES:
         await self._cleanup_run_buffer(record)
+      if record.state == "awaiting_approval" and self.app_state is not None:
+        from .control_plane.autonomous_approval_drainer import (
+          wake_autonomous_approval_delivery,
+        )
+
+        wake_autonomous_approval_delivery(self.app_state)
+
+  async def _call_approval(self, record: AutonomousTask, call: StoredCall) -> CallApproval:
+    """What this run's approval row says about one of its calls, read from the store by the row's approval id.
+
+    A call row names its approval when its child reported the park; a provider's
+    tool call id can repeat within a run and is never the match. The store answers
+    only this run's row under that id: another run's or user's is no row. A row
+    naming none is not gated: no approval-store read, and a call whose park
+    report was lost reads as undecided, never wrongly decided.
+    """
+    if call.approval_id is None:
+      return "not_gated"
+    store = self._approval_store
+    if store is None:
+      return "unavailable"
+    try:
+      row = await store.get_for_run(
+        call.approval_id,
+        owner_user_id=_record_owner_user_id(record),
+        request_id=record.control_run_id,
+      )
+    except Exception:
+      _LOGGER.exception(
+        "Approval row %s of call %s of reaped run %s could not be read",
+        call.approval_id,
+        call.tool_call_id,
+        record.control_run_id,
+      )
+      return "unavailable"
+    if row is None:
+      return "not_gated"
+    return "let_run" if row.state in ("approved", "auto_approved") else "not_run"
+
+  async def _close_pending_approvals(
+    self,
+    record: AutonomousTask,
+    *,
+    approval_store: Any | None = None,
+    schedule_retry: bool = True,
+    cancel_requested: bool = False,
+  ) -> str | None:
+    """Close a run's pending asks and retain failures for in-process retry."""
+    store = self._approval_store if approval_store is None else approval_store
+    if store is None:
+      self._pending_approval_close_cancel_requested.discard(record.task_id)
+      err = "approval store unavailable"
+      self._pending_approval_close_errors[record.task_id] = err
+      return err
+    canonical_state = canonical_control_run_state(record.state)
+    is_cancelled_run = (
+      canonical_state == "cancelled"
+      or (record.cancellation_requested and canonical_state != "completed")
+    )
+    cancel_close_requested = (
+      cancel_requested or record.task_id in self._pending_approval_close_cancel_requested
+    )
+    if cancel_requested:
+      existing_retry = self._pending_approval_close_retry_tasks.get(record.task_id)
+      if existing_retry is not None and not existing_retry.done():
+        self._pending_approval_close_cancel_requested.add(record.task_id)
+    reason = (
+      RUN_CANCELLED_REASON
+      if is_cancelled_run or (cancel_close_requested and canonical_state != "completed")
+      else RUN_ENDED_REASON
+    )
+    try:
+      owner_user_id = _record_owner_user_id(record)
+      pending = await store.list_pending_requests_for_run(
+        user_id=owner_user_id,
+        request_id=record.control_run_id,
+        run_id=record.control_run_id,
+        session_id=record.session_id,
+      )
+    except Exception as exc:
+      _LOGGER.error(
+        "Pending approvals of ended autonomous run %s were not closed: "
+        "could not read pending rows: %s",
+        record.control_run_id,
+        exc,
+        exc_info=True,
+      )
+      err = _exc_reason(exc)
+      self._pending_approval_close_errors[record.task_id] = err
+      if schedule_retry:
+        if cancel_close_requested:
+          self._pending_approval_close_cancel_requested.add(record.task_id)
+        self._ensure_pending_approval_close_retry(record, approval_store=store)
+      return err
+    errors: list[str] = []
+    for request in pending:
+      try:
+        # The read pinned the run by user, request, run and session. The
+        # row's own tool call and channel only satisfy the transition's
+        # compare; its state check is what still guards the write.
+        cancel_fn: Callable[..., Awaitable[Any]] | None = getattr(store, "cancel_undecided", None)
+        if callable(cancel_fn):
+          outcome = await cancel_fn(
+            request.approval_id,
+            cancellation_id=f"cancel:run-end:{record.control_run_id}:{request.approval_id}",
+            expected_tool_call_id=request.tool_call_id,
+            expected_user_id=owner_user_id,
+            expected_request_id=record.control_run_id,
+            expected_run_id=record.control_run_id,
+            expected_session_id=record.session_id,
+            expected_channel=request.channel,
+            decider_id=owner_user_id,
+            decision_reason=reason,
+            requested_by=owner_user_id,
+          )
+          updated = getattr(outcome, "request", None) or request
+          matched = getattr(outcome, "outcome", None) != "refused"
+        else:
+          updated, _transitioned, matched = await store.terminalize_pending_for_cancellation(
+            request.approval_id,
+            expected_tool_call_id=request.tool_call_id,
+            expected_user_id=owner_user_id,
+            expected_request_id=record.control_run_id,
+            expected_run_id=record.control_run_id,
+            expected_session_id=record.session_id,
+            expected_channel=request.channel,
+            decider_id=owner_user_id,
+            decision_reason=reason,
+          )
+        if not matched or updated.state == "pending_user":
+          err = f"Pending approval {request.approval_id} remained {updated.state}"
+          errors.append(err)
+          _LOGGER.error("%s of ended autonomous run %s", err, record.control_run_id)
+      except Exception as exc:
+        _LOGGER.exception(
+          "Pending approval %s of ended autonomous run %s was not closed",
+          request.approval_id,
+          record.control_run_id,
+        )
+        errors.append(_exc_reason(exc))
+    if is_cancelled_run and not record.shutdown_requested:
+      try:
+        unacknowledged = await store.list_unacknowledged_approved_requests_for_run(
+          user_id=owner_user_id,
+          request_id=record.control_run_id,
+          run_id=record.control_run_id,
+          session_id=record.session_id,
+        )
+      except Exception as exc:
+        _LOGGER.exception(
+          "Undelivered approvals of cancelled autonomous run %s could not be read",
+          record.control_run_id,
+        )
+        errors.append(_exc_reason(exc))
+      else:
+        for existing_req in unacknowledged:
+          try:
+            quarantine_fn: Callable[..., Awaitable[Any]] | None = getattr(store, "quarantine_ask", None)
+            if callable(quarantine_fn):
+              q_outcome = await quarantine_fn(
+                existing_req.approval_id,
+                cancellation_id=f"quarantine:run-end:{record.control_run_id}:{existing_req.approval_id}",
+                expected_tool_call_id=existing_req.tool_call_id,
+                expected_user_id=owner_user_id,
+                expected_request_id=record.control_run_id,
+                expected_run_id=record.control_run_id,
+                expected_session_id=record.session_id,
+                expected_channel=existing_req.channel,
+                decider_id=owner_user_id,
+                decision_reason=reason,
+                requested_by=owner_user_id,
+              )
+              if getattr(q_outcome, "outcome", None) == "refused":
+                refusal_code = getattr(q_outcome, "refusal_code", None) or "refused"
+                _LOGGER.warning(
+                  "Quarantine of approval %s for cancelled autonomous run %s was refused (%s)",
+                  existing_req.approval_id,
+                  record.control_run_id,
+                  refusal_code,
+                )
+                errors.append(f"quarantine_refused:{existing_req.approval_id}:{refusal_code}")
+            else:
+              await store.fence_persistent_grants_for_cancellation(
+                existing_req.approval_id,
+                expected_tool_call_id=existing_req.tool_call_id,
+                expected_user_id=owner_user_id,
+                expected_request_id=record.control_run_id,
+                expected_run_id=record.control_run_id,
+                expected_session_id=record.session_id,
+                expected_channel=existing_req.channel,
+              )
+          except Exception as exc:
+            _LOGGER.exception(
+              "Persistent grant fence for approval %s of cancelled autonomous run %s failed",
+              existing_req.approval_id,
+              record.control_run_id,
+            )
+            errors.append(_exc_reason(exc))
+    if errors:
+      err = _bound_reason_text("; ".join(errors))
+      self._pending_approval_close_errors[record.task_id] = err
+      if schedule_retry:
+        if cancel_close_requested:
+          self._pending_approval_close_cancel_requested.add(record.task_id)
+        self._ensure_pending_approval_close_retry(record, approval_store=store)
+      return err
+    self._pending_approval_close_errors.pop(record.task_id, None)
+    self._pending_approval_close_cancel_requested.discard(record.task_id)
+    return None
+
+  def _ensure_pending_approval_close_retry(
+    self,
+    record: AutonomousTask,
+    *,
+    approval_store: Any | None = None,
+  ) -> None:
+    existing = self._pending_approval_close_retry_tasks.get(record.task_id)
+    if existing is not None and not existing.done():
+      return
+
+    async def retry() -> None:
+      attempt = 0
+      try:
+        while True:
+          delay = (
+            self._approval_close_retry_max_sec
+            if attempt >= 10
+            else min(
+              self._approval_close_retry_max_sec,
+              self._approval_close_retry_base_sec * (2 ** attempt),
+            )
+          )
+          await asyncio.sleep(delay)
+          err = await self._close_pending_approvals(
+            record,
+            approval_store=approval_store,
+            schedule_retry=False,
+          )
+          if err is None:
+            break
+          attempt = min(attempt + 1, 10)
+      finally:
+        if self._pending_approval_close_retry_tasks.get(record.task_id) is asyncio.current_task():
+          self._pending_approval_close_retry_tasks.pop(record.task_id, None)
+          self._pending_approval_close_cancel_requested.discard(record.task_id)
+
+    self._pending_approval_close_retry_tasks[record.task_id] = asyncio.create_task(retry())
+
+  async def close_pending_approvals_for_cancel(
+    self,
+    record: AutonomousTask,
+    *,
+    approval_store: Any | None = None,
+  ) -> str | None:
+    return await self._close_pending_approvals(
+      record,
+      approval_store=approval_store,
+      schedule_retry=True,
+      cancel_requested=True,
+    )
+
+  async def close_pending_approvals_of_terminal_runs(self) -> None:
+    """Startup pass: no run that ended before this process started keeps a pending ask.
+
+    Reconciles against the owner's open-ask set once per owner when the store
+    supports ``list_pending_run_identities_for_owner``, avoiding one store read
+    per historical ended run without weakening owner isolation.
+    """
+    terminal_records = [
+      record for record in list(self._tasks.values())
+      if record.state in AUTONOMOUS_TERMINAL_STATES
+    ]
+    if not terminal_records:
+      return
+    store = self._approval_store
+    list_owner_runs = (
+      getattr(store, "list_pending_run_identities_for_owner", None)
+      if store is not None else None
+    )
+    if list_owner_runs is None:
+      for record in terminal_records:
+        await self._close_pending_approvals(record)
+      return
+    by_owner: dict[str, list[AutonomousTask]] = {}
+    for record in terminal_records:
+      owner_user_id = str(record.owner_user_id or "").strip()
+      by_owner.setdefault(owner_user_id, []).append(record)
+    for owner_user_id, records in by_owner.items():
+      if not owner_user_id:
+        for record in records:
+          await self._close_pending_approvals(record)
+        continue
+      try:
+        pending_identities = await list_owner_runs(user_id=owner_user_id)
+      except Exception:
+        _LOGGER.exception(
+          "Startup pending-approval reconciliation query failed for owner %s; falling back per run",
+          owner_user_id,
+        )
+        for record in records:
+          await self._close_pending_approvals(record)
+        continue
+      for record in records:
+        identity = (record.control_run_id, record.control_run_id, record.session_id)
+        if identity in pending_identities:
+          await self._close_pending_approvals(record)
+
+  async def close_pending_approvals_of_ended_run(
+    self,
+    control_run_id: str,
+    owner_user_id: str,
+    *,
+    approval_store: Any | None = None,
+  ) -> bool:
+    """Close the pending asks of an ended run a vote just met; the doors' entry.
+
+    True when the run is this owner's and terminal, and its close ran; False
+    for an unknown run, another owner's run, or a run that has not ended. The
+    close is the one writer of an ended run's ask: a door asks for it here
+    instead of recording a vote on a row no process is left to receive.
+    """
+    ended, _ = await self.close_pending_approvals_of_ended_run_for_read(
+      control_run_id,
+      owner_user_id,
+      approval_store=approval_store,
+    )
+    return ended
+
+  async def close_pending_approvals_of_ended_run_for_read(
+    self,
+    control_run_id: str,
+    owner_user_id: str,
+    *,
+    approval_store: Any | None = None,
+  ) -> tuple[bool, str | None]:
+    """Close the pending asks of an ended run met by a job read, returning `(ended, close_error)`."""
+    record = self.run_for_owner(control_run_id, owner_user_id)
+    if record is None or record.state not in AUTONOMOUS_TERMINAL_STATES:
+      return False, None
+    return True, await self._close_pending_approvals(record, approval_store=approval_store)
 
   def status(self, task_id: str) -> dict[str, Any]:
     return self._status_payload(self._get(task_id))
@@ -1736,6 +2785,66 @@ class AutonomousRegistry(AutonomousRegistryStartMixin, AutonomousRegistryStateMi
       "total_lines": total_lines,
     }
 
+  async def send_operator_answer(self, control_run_id: str, *, user_id: str,
+                                 channel: str | None = None, answer: Any) -> dict[str, Any]:
+    from agent_workflow_contracts.input_requests import RequestedInputAdapter, AnswerValueAdapter, answer_fits
+    from agent_workflow_contracts.models import sha256_digest
+    record = self._find_by_control_run_id(control_run_id)
+    if record is None or _record_owner_user_id(record) != user_id:
+      raise PermissionError("Run not found")
+    normalized_channel = channel.strip().lower() if isinstance(channel, str) and channel.strip() else None
+    if record.channel is not None and normalized_channel != record.channel:
+      raise PermissionError("Run not found")
+    if record.state not in {"running", "waiting", "approval_pending"} or (
+      record.proc is not None and record.proc.returncode is not None
+    ) or (record.event_lines is not None and any(
+      is_root_terminal_event(event) and event.get("type") == "stream_complete" for event in record.event_lines
+    )):
+      raise RuntimeError("Autonomous run is not accepting answers")
+    if record.operator_inbox_path is None:
+      raise RuntimeError("Autonomous operator inbox unavailable")
+    async with record.operator_message_lock:
+      rows = self._run_store.input_requests(control_run_id)
+      row = next((row for row in rows if row["decision_id"] == answer.decision_id), None)
+      if row is None or row["tool_call_id"] != answer.tool_call_id or (
+        row["outcome"] is not None and row["acknowledged_at"] is None
+      ):
+        raise ValueError("autonomous_input_request_not_answerable")
+      value = AnswerValueAdapter.validate_json(json.dumps(answer.answer))
+      answer_fits(RequestedInputAdapter.validate_json(row["request_json"]), value)
+      payload = value.model_dump(mode="json")
+      digest = sha256_digest(payload)
+      if row["answer_digest"] is not None and row["answer_digest"] != digest:
+        raise ValueError("input_answer_digest_mismatch")
+      inbox_records, inbox_bytes = _control_record_snapshot(
+        record, endpoint="operator_inbox", kinds=AUTONOMOUS_OPERATOR_INBOX_RECORD_KINDS,
+      )
+      existing = next((item for item in inbox_records if item["kind"] == "operator_answer"
+                       and item["decision_id"] == answer.decision_id), None)
+      if existing is not None:
+        if existing["answer"] != payload or existing["tool_call_id"] != answer.tool_call_id:
+          raise ValueError("input_answer_digest_mismatch")
+        status = "duplicate"
+      else:
+        inbox_record = {
+          "version": 1, "kind": "operator_answer", "task_id": record.task_id,
+          "control_run_id": record.control_run_id, "session_id": record.session_id,
+          "channel_id": record.channel_id, "decision_id": answer.decision_id,
+          "tool_call_id": answer.tool_call_id, "answer": payload, "sent_at_ns": time.time_ns(),
+        }
+        if inbox_bytes + len(encode_closed_control_record(inbox_record)) > AUTONOMOUS_OPERATOR_AGGREGATE_BYTES_LIMIT:
+          raise RuntimeError("autonomous operator inbox exceeds its aggregate byte quota")
+        self._append_control_record_or_fence(record, endpoint="operator_inbox", payload=inbox_record)
+        status = "delivered"
+      # No `await` between the inbox append and `deliver_input_answer`: the parent loop must not run
+      # `handle_call_row_frame` for the child's `input_answer_received` before `delivered_at` is set.
+      # A crash between them leaves the record in the inbox; a resend takes the `existing` branch above
+      # and commits `deliver_input_answer`.
+      if not self._run_store.deliver_input_answer(answer.decision_id, digest, time.time()):
+        raise ValueError("input_answer_digest_mismatch")
+      return {"task_id": record.task_id, "run_id": record.control_run_id,
+              "decision_id": answer.decision_id, "delivery_status": status}
+
   async def send_operator_message(
     self,
     control_run_id: str,
@@ -1745,6 +2854,8 @@ class AutonomousRegistry(AutonomousRegistryStartMixin, AutonomousRegistryStateMi
     message: str,
     message_id: str | None = None,
   ) -> dict[str, Any]:
+    from .control_plane.runs_models import validate_operator_message_id
+
     record = self._find_by_control_run_id(control_run_id)
     if record is None:
       raise ValueError(f"Unknown control_run_id: {control_run_id}")
@@ -1769,25 +2880,25 @@ class AutonomousRegistry(AutonomousRegistryStartMixin, AutonomousRegistryStateMi
     text = message.strip() if isinstance(message, str) else ""
     if not text:
       raise ValueError("message is required")
+    if message_id is not None:
+      validate_operator_message_id(message_id)
 
     if record.operator_inbox_path is None:
       raise RuntimeError("Autonomous operator inbox unavailable")
 
     async with record.operator_message_lock:
-      resolved_message_id = message_id.strip() if isinstance(message_id, str) and message_id.strip() else None
-      resolved_message_id = resolved_message_id or f"op_{secrets.token_hex(8)}"
+      resolved_message_id = message_id if message_id is not None else f"op_{secrets.token_hex(8)}"
       inbox_records, inbox_bytes = _control_record_snapshot(
         record,
         endpoint="operator_inbox",
-        kind="operator_message",
-        fields=AUTONOMOUS_OPERATOR_RECORD_FIELDS,
+        kinds=AUTONOMOUS_OPERATOR_INBOX_RECORD_KINDS,
       )
       records_by_message_id: dict[str, dict[str, Any]] = {}
       for inbox_record in inbox_records:
-        existing_message_id = _required_control_text(
-          inbox_record.get("message_id"),
-          field_name="message_id",
-        )
+        if inbox_record["kind"] != "operator_message":
+          # A pause request shares the inbox and names no message.
+          continue
+        existing_message_id = validate_operator_message_id(inbox_record.get("message_id"))
         _required_control_text(
           inbox_record.get("text"),
           field_name="text",
@@ -1877,6 +2988,87 @@ class AutonomousRegistry(AutonomousRegistryStartMixin, AutonomousRegistryStateMi
         "delivery_status": "delivered",
       }
 
+  async def pause(self, task_id: str) -> Literal["requested", "duplicate", "not_accepting"]:
+    """Ask the run's live child to stop at its next safe boundary.
+
+    ``pause`` owns the pause intent. It is recorded on the task once its one
+    ``operator_pause`` record is on the operator inbox, with no await between
+    the two, so the intent always names a request the child can read: an
+    append that fails leaves no intent and a retry appends. The manifest then
+    persists it; a failed write there is logged, and the run's next manifest
+    write (at the latest its terminal commit) carries it. The
+    child's tailer sets its pause event (``Runner.request_operator_pause``);
+    the runner stops and emits its paused root terminal. The reaper settles
+    ``paused`` only from that acknowledged terminal when this intent is
+    recorded; an OS signal alone does not. A repeat finds the recorded intent
+    and appends nothing, including after the child has already emitted its
+    terminal. A child that no longer tails the inbox cannot be reached, and
+    nothing is appended.
+    """
+    record = self._get(task_id)
+    if record.operator_inbox_path is None:
+      raise RuntimeError("Autonomous operator inbox unavailable")
+    async with record.operator_message_lock:
+      if record.pause_requested_at_ns is not None:
+        return "duplicate"
+      if (
+        record.state not in {"running", "waiting", "approval_pending"}
+        or (record.proc is not None and record.proc.returncode is not None)
+        or any(
+          is_root_terminal_event(event)
+          and event.get("type") == "stream_complete"
+          for event in record.event_lines or ()
+        )
+      ):
+        return "not_accepting"
+      _inbox_records, inbox_bytes = _control_record_snapshot(
+        record,
+        endpoint="operator_inbox",
+        kinds=AUTONOMOUS_OPERATOR_INBOX_RECORD_KINDS,
+      )
+      requested_at_ns = time.time_ns()
+      pause_record = {
+        "version": 1,
+        "kind": "operator_pause",
+        "task_id": record.task_id,
+        "control_run_id": record.control_run_id,
+        "session_id": record.session_id,
+        "channel_id": record.channel_id,
+        "requested_at_ns": requested_at_ns,
+      }
+      if (
+        inbox_bytes + len(encode_closed_control_record(pause_record))
+        > AUTONOMOUS_OPERATOR_AGGREGATE_BYTES_LIMIT
+      ):
+        raise RuntimeError(
+          "autonomous operator inbox exceeds its aggregate byte quota"
+        )
+      self._append_control_record_or_fence(
+        record,
+        endpoint="operator_inbox",
+        payload=pause_record,
+      )
+      record.pause_requested_at_ns = requested_at_ns
+      self._checked_manifest_write(record, phase="pause intent")
+      return "requested"
+
+  def _chain_tip(
+    self,
+    source: AutonomousTask,
+  ) -> AutonomousTask:
+    tip = source
+    seen: set[str] = {source.control_run_id}
+    while tip.resumed_as:
+      next_run_id = tip.resumed_as[-1]
+      if next_run_id in seen:
+        break
+      seen.add(next_run_id)
+      successor = self._find_by_control_run_id(next_run_id)
+      if successor is None:
+        break
+      tip = successor
+    return tip
+
   async def continue_approval(
     self,
     *,
@@ -1894,30 +3086,54 @@ class AutonomousRegistry(AutonomousRegistryStartMixin, AutonomousRegistryStateMi
       return None
     request, locator, nonce = located
     source = self._tasks.get(request.session_id) if request.session_id is not None else None
-    if source is None or source.approval_continuation is None:
-      return None
-    continuation = source.approval_continuation
-    if continuation["approval_id"] != approval_id:
+    if source is None or approval_id not in task_approval_continuations(source):
       return None
     job_id, tool_call_id = locator.job_id, locator.tool_call_id
-    def outcome(status: ContinueStatus) -> ChildContinueOutcome:
-      return ChildContinueOutcome(status, job_id, tool_call_id)
+    def outcome(
+      status: ContinueStatus, *, refusal: ContinuationRefusal | None = None,
+    ) -> ChildContinueOutcome:
+      return ChildContinueOutcome(status, job_id, tool_call_id, refusal=refusal)
     if tenant_storage_id != _record_owner_user_id(source):
       return outcome("tenant_mismatch")
     assert job_id is not None and nonce is not None
     if source.state == "starting":
       await source.launch_ready.wait()
+    approval_cause = LaunchCause.approval(approval_id)
     async with source.resume_lock:
+      tip = self._chain_tip(source)
+      launch_res = self._run_store.launch_for(tenant_storage_id, approval_cause)
+      if isinstance(launch_res, StoredLaunch) and launch_res.phase in ("reserved", "handing"):
+        in_flight_ids = getattr(self, "_in_flight_launch_task_ids", ())
+        in_flight = self._tasks.get(launch_res.task_id) if launch_res.task_id in in_flight_ids else None
+        if in_flight is not None:
+          await in_flight.launch_ready.wait()
+        else:
+          self.close_abandoned_launches(non_blocking=True)
+        launch_res = self._run_store.launch_for(tenant_storage_id, approval_cause)
       # One decision launches one successor, whatever state that successor has
       # since reached (it may itself have parked on a later ask or been cancelled).
-      if any(
-        task.resumed_from == source.control_run_id
-        and task.resumed_approval_id == approval_id
-        for task in self._tasks.values()
-      ):
+      if isinstance(launch_res, StoredLaunch) and launch_res.phase == "delivered":
+        if tip.state == "awaiting_approval":
+          successor_task = self._find_by_control_run_id(launch_res.control_run_id)
+          self._reconcile_continued_parked_parent(
+            tip,
+            launch_res.control_run_id,
+            started_at=(
+              successor_task.started_at
+              if successor_task is not None and successor_task.started_at
+              else (launch_res.settled_at or launch_res.reserved_at)
+            ),
+          )
         return outcome("already_delivered")
+      if isinstance(launch_res, LegacyLaunches) or (
+        isinstance(launch_res, StoredLaunch) and launch_res.phase == "unknown"
+      ):
+        return outcome("outcome_unknown")
+      if isinstance(launch_res, StoredLaunch) and launch_res.phase in ("reserved", "handing"):
+        return outcome("successor_running")
       try:
         binding, decision = await store._read_executable_binding_for_executor(
+          approval_id=approval_id,
           job_id=job_id, tool_call_id=tool_call_id, nonce=nonce,
           tenant_storage_id=tenant_storage_id,
         )
@@ -1931,37 +3147,117 @@ class AutonomousRegistry(AutonomousRegistryStartMixin, AutonomousRegistryStateMi
         )
       if completed is not None:
         return outcome("already_delivered")
+      if decision.decision == "denied" and decision.decision_reason == RUN_CANCELLED_REASON:
+        return outcome("not_restorable")
       # A card can be answered immediately after publication, while the child
       # is still flushing its terminal stream. Its reaper owns process release.
-      if source.reaper_task is not None and not source.reaper_task.done():
-        await asyncio.shield(source.reaper_task)
-      if source.state != "awaiting_approval":
+      if tip is source:
+        if tip.reaper_task is not None and not tip.reaper_task.done():
+          await asyncio.shield(tip.reaper_task)
+      elif tip.state != "awaiting_approval" and (
+        self._is_active_process_state(tip)
+        or (tip.reaper_task is not None and not tip.reaper_task.done())
+      ):
+        return outcome("successor_running")
+      if tip.state != "awaiting_approval":
+        return outcome("not_restorable")
+      tip_continuations = task_approval_continuations(tip)
+      continuation = tip_continuations.get(approval_id)
+      if continuation is None:
         return outcome("not_restorable")
       from .control_plane.autonomous_approval_delivery import (
         decided_approval_continuation,
       )
 
-      signed = decided_approval_continuation(
+      decided = decided_approval_continuation(
         parked=continuation, binding=binding, decision=decision,
       )
-      if isinstance(signed, str):
-        return outcome(signed)
+      if isinstance(decided, str):
+        return outcome(decided)
+      if decided.claim_token is not None and cancel_instruction_lapsed(
+        decision, utc_now(),
+      ):
+        # An approved cancel whose recorded instruction expired before this
+        # approval is refused here, before start() spawns a successor: nothing is
+        # spawned or claimed, and the binding stays unclaimed. No retry can run
+        # it, so the refusal is recorded and the parked source ends as a failed run.
+        lapsed = ContinuationRefusal(
+          reason_code=INSTRUCTION_LAPSED,
+          message=(
+            "The cancel instruction lapsed before this approval. Nothing was "
+            "cancelled; ask to cancel the order again for a new instruction."
+          ),
+        )
+        await store.record_continuation_refusal(
+          approval_id=approval_id,
+          reason_code=lapsed.reason_code,
+          message=lapsed.message,
+          resolvable_by_retry=False,
+        )
+        tip.state = "failed"
+        tip.error = f"{INSTRUCTION_LAPSED}: {lapsed.message}"
+        tip.completed_at = time.time()
+        if not self._commit_terminal_manifest_or_fence(tip):
+          raise RuntimeError("failed to persist autonomous approval refusal")
+        await self._publish_run_state(tip, "failed")
+        await self._cleanup_run_buffer(tip)
+        return outcome("not_restorable", refusal=lapsed)
+      verifier = getattr(self.app_state, "commercial_resume_verifier", None)
+      verified_work_start = None
+      if verifier is not None:
+        verified_work_start, refusal = await verifier(
+          autonomous_run_id=tip.control_run_id,
+          owner_runner_id=tip.task_id,
+          expected_billing_mode=tip.commercial_billing_mode,
+          job_id=job_id,
+          approval_id=approval_id,
+        )
+        if refusal is not None:
+          await store.record_continuation_refusal(
+            approval_id=approval_id,
+            reason_code=refusal.reason_code,
+            message=refusal.message,
+            resolvable_by_retry=(refusal.next_call or {}).get("action") == "retry_approve",
+          )
+          return outcome("commercial_reauthorization_refused", refusal=refusal)
+      inherited = {
+        key: value
+        for key, value in tip_continuations.items()
+        if key != approval_id
+      }
       try:
         started = await self.start(
-          profile=source.profile, mode=source.mode,
-          user_id=source.raw_user_id or source.user_id,
-          user_email=source.user_email, role=source.role,
-          owner_user_id=tenant_storage_id, user_slug=source.user_slug,
-          risk_user_id=source.risk_user_id, user_aliases=source.user_aliases,
-          identity_status=source.identity_status,
-          task=source.task, skill=source.skill, pack=source.pack,
-          deliver=source.deliver, context=source.context, ticker=source.ticker,
-          research_file_id=source.research_file_id, channel=source.channel,
-          dispatch_start_decision_id=source.dispatch_start_decision_id,
-          dispatch_scope=source.dispatch_scope,
-          resumed_from=source.control_run_id,
-          approval_continuation=signed,
+          profile=tip.profile, mode=tip.mode,
+          user_id=tip.raw_user_id or tip.user_id,
+          user_email=tip.user_email, role=tip.role,
+          owner_user_id=tenant_storage_id, user_slug=tip.user_slug,
+          risk_user_id=tip.risk_user_id, user_aliases=tip.user_aliases,
+          identity_status=tip.identity_status,
+          capabilities=tip.capabilities,
+          task=tip.task, skill=tip.skill, pack=tip.pack,
+          deliver=tip.deliver, context=tip.context, ticker=tip.ticker,
+          research_file_id=tip.research_file_id, channel=tip.channel,
+          dispatch_start_decision_id=tip.dispatch_start_decision_id,
+          dispatch_scope=tip.dispatch_scope,
+          resumed_from=tip.control_run_id,
+          run_attribution=tip.run_attribution,
+          approval_continuation=decided.signed,
+          inherited_approval_continuations=inherited,
+          approval_claim_token=decided.claim_token,
+          commercial_work_start=verified_work_start,
+          inherited_commercial_billing_mode=tip.commercial_billing_mode,
+          launch_cause=approval_cause,
         )
+      except LaunchCauseAlreadyReserved as exc:
+        if exc.launch.phase == "delivered":
+          if tip.state == "awaiting_approval":
+            self._reconcile_continued_parked_parent(
+              tip,
+              exc.launch.control_run_id,
+              started_at=exc.launch.settled_at or exc.launch.reserved_at,
+            )
+          return outcome("already_delivered")
+        return outcome("outcome_unknown")
       except ApprovalExecutableBindingError as exc:
         # start() refuses when its claim finds the call already attempted or
         # its decision moved; no successor was left running.
@@ -1969,6 +3265,25 @@ class AutonomousRegistry(AutonomousRegistryStartMixin, AutonomousRegistryStateMi
           "outcome_unknown"
           if exc.code == "execution_outcome_unknown" else "not_restorable"
         )
+      except ToolAnswerPinError as exc:
+        # The source's answer cannot carry this continuation (none recorded, or
+        # the product defaults changed). No retry can run it: the refusal is
+        # recorded and the parked source ends, as a lapsed instruction does.
+        pinned = ContinuationRefusal(reason_code=exc.code, message=str(exc))
+        await store.record_continuation_refusal(
+          approval_id=approval_id,
+          reason_code=pinned.reason_code,
+          message=pinned.message,
+          resolvable_by_retry=False,
+        )
+        tip.state = "failed"
+        tip.error = f"{exc.code}: {pinned.message}"
+        tip.completed_at = time.time()
+        if not self._commit_terminal_manifest_or_fence(tip):
+          raise RuntimeError("failed to persist autonomous approval refusal")
+        await self._publish_run_state(tip, "failed")
+        await self._cleanup_run_buffer(tip)
+        return outcome("not_restorable", refusal=pinned)
       except ApprovalSettingsPinError as exc:
         # start() refused before spawning anything: the park carries no launch
         # approval settings. The source stays parked; the operator re-runs it.
@@ -1976,14 +3291,79 @@ class AutonomousRegistry(AutonomousRegistryStartMixin, AutonomousRegistryStateMi
         return ChildContinueOutcome(
           "not_restorable", job_id, tool_call_id, detail=str(exc),
         )
-      source.resumed_as.append(started["run_id"])
-      source.state = "continued"
-      source.completed_at = time.time()
-      if not self._commit_terminal_manifest_or_fence(source):
+      except Exception:
+        after_err = self._run_store.launch_for(tenant_storage_id, approval_cause)
+        if isinstance(after_err, StoredLaunch) and after_err.phase == "unknown":
+          return outcome("outcome_unknown")
+        raise
+      # Update forward link and terminal state together in one manifest commit
+      # so a crash cannot persist resumed_as while leaving state=awaiting_approval.
+      if started["run_id"] not in tip.resumed_as:
+        list.append(tip.resumed_as, started["run_id"])
+      tip.state = "continued"
+      tip.completed_at = time.time()
+      if not self._commit_terminal_manifest_or_fence(tip):
         raise RuntimeError("failed to persist autonomous approval successor")
-      await self._publish_run_state(source, "continued")
-      await self._cleanup_run_buffer(source)
+      if (
+        tip.pause_requested_at_ns is not None
+        and started["task_id"] in self._tasks
+        and self._tasks[started["task_id"]].operator_inbox_path is not None
+      ):
+        # Carry an unacknowledged pause requested while the source was parking
+        # onto the successor's inbox so it settles paused after the decided call.
+        await self.pause(started["task_id"])
+      await self._publish_run_state(tip, "continued")
+      await self._cleanup_run_buffer(tip)
       return outcome("delivered")
+
+  async def _acknowledge_call_intent(
+    self,
+    record: AutonomousTask,
+    call_seq: int,
+    refusal: str | None,
+  ) -> None:
+    """Answer a child's reported call intent on its approval channel; never raises.
+
+    The send is bounded and runs under the run's decision lock: the endpoint
+    aborts on a concurrent owner, so an acknowledgement and a decision take
+    turns. A child with no approval channel waits for nothing. A send that fails
+    is logged, and the child's own wait bound refuses the call.
+    """
+    endpoint = record.approval_channel
+    launch_nonce = record.launch_nonce
+    if (
+      type(endpoint) is not AutonomousApprovalChannelParent
+      or type(launch_nonce) is not str
+    ):
+      return
+    try:
+      acknowledgement = AutonomousCallAcknowledgement(
+        authority=AutonomousApprovalChannelAuthority(
+          launch_nonce=launch_nonce,
+          task_id=record.task_id,
+          control_run_id=record.control_run_id,
+          session_id=record.session_id,
+          channel_id=record.channel_id,
+        ),
+        call_seq=call_seq,
+        recorded=refusal is None,
+        refusal=refusal,
+      )
+      # A decision waits behind one acknowledgement for at most the send bound,
+      # CALL_ACKNOWLEDGEMENT_SEND_SECONDS.
+      async with record.approval_decision_lock:
+        await asyncio.to_thread(
+          endpoint.send_call_acknowledgement,
+          acknowledgement,
+          timeout_seconds=CALL_ACKNOWLEDGEMENT_SEND_SECONDS,
+        )
+    except Exception:
+      _LOGGER.warning(
+        "Call intent acknowledgement was not delivered | run_id=%s call_seq=%s",
+        record.control_run_id,
+        call_seq,
+        exc_info=True,
+      )
 
   async def send_approval_decision(
     self,
@@ -2139,6 +3519,371 @@ class AutonomousRegistry(AutonomousRegistryStartMixin, AutonomousRegistryStateMi
       "delivery_status": delivery_status,
     }
 
+  def _mark_parked_cancelled_sync(self, record: AutonomousTask) -> None:
+    record.cancellation_requested = True
+    record.state = "killed"
+    record.error = "Process terminated by user"
+    record.completed_at = time.time()
+    record.terminal_writer = "owner_rehydrate"
+    record.terminal_manifest_committed = True
+    if not self._write_task_manifest(record):
+      record.terminal_writer = None
+      record.terminal_manifest_committed = False
+      _LOGGER.warning(
+        "Autonomous run %s cancelled by its denied approval, but its terminal record was not written, so its receipt reads missing",
+        record.task_id,
+      )
+
+  def _stop_run_immediate(
+    self,
+    record: AutonomousTask,
+    *,
+    reason: str,
+    error: str | None,
+    signal_group: bool = True,
+    preserve_existing_error: bool = False,
+    mark_cancelled: bool = True,
+    close_lifeline: bool = True,
+    abort_reserved: bool = True,
+    signal_error_prefix: str | None = None,
+  ) -> None:
+    """Single canonical immediate-stop core shared by ``stop_run`` and synchronous fences."""
+    if abort_reserved:
+      launch = self._run_store.launch_of(
+        _record_owner_user_id(record),
+        record.control_run_id,
+      )
+      if isinstance(launch, StoredLaunch) and launch.phase == "reserved":
+        res = self._run_store.abort_launch(launch.launch_id, reason=reason)
+        if isinstance(res, Applied):
+          if error is not None:
+            record.error = record.error or error if preserve_existing_error else error
+          return
+    if mark_cancelled:
+      record.cancellation_requested = True
+    if error is not None:
+      record.error = record.error or error if preserve_existing_error else error
+    if close_lifeline:
+      self._close_owner_lifeline(record)
+    if signal_group:
+      try:
+        self._signal_owned_process_group(record, signal.SIGTERM)
+      except RuntimeError as signal_error:
+        if signal_error_prefix is not None:
+          record.error = _bound_reason_text(
+            f"{signal_error_prefix}: {_err_detail(signal_error)}"
+          )
+        else:
+          suffix = (
+            "process-group terminate failed"
+            if reason == "handoff_failed"
+            else "process-group fence failed"
+          )
+          record.error = _bound_reason_text(
+            f"{record.error}; {suffix}: {_err_detail(signal_error)}"
+          )
+
+  async def stop_run(
+    self,
+    record: AutonomousTask,
+    reason: str,
+    *,
+    error: str | None = None,
+  ) -> bool:
+    """The one registry operation to stop a run: cancel, shutdown, quarantine, or handoff failure.
+
+    Reads the launch lifecycle from ``launch_of`` to decide who takes the stop:
+    - ``reserved``: aborts the launch before handoff and waits for start cleanup.
+    - ``aborted``: waits for start cleanup; never enters the reaper path.
+    - ``handing``: waits for ``launch_ready`` (never aborts or erases), then acts
+      as a delivered/unknown launch.
+    - ``delivered``, ``unknown``, ``legacy`` (or unrecorded): takes the parked
+      cancel or reaper path.
+    """
+    if reason == "handoff_failed":
+      # Called by the launcher itself during handoff failure cleanup: never wait
+      # on `launch_ready` even if `fail_handoff` failed and left phase='handing'.
+      self._stop_run_immediate(
+        record,
+        reason=reason,
+        error=error or "autonomous credential handoff failed",
+        signal_group=record.proc is not None and record.proc.returncode is None,
+        preserve_existing_error=True,
+        abort_reserved=False,
+      )
+      return True
+
+    if reason == "cancelled" and await self._cancel_parked_record(record):
+      return True
+
+    launch = self._run_store.launch_of(
+      _record_owner_user_id(record),
+      record.control_run_id,
+    )
+    if isinstance(launch, StoredLaunch) and launch.phase == "reserved":
+      res = self._run_store.abort_launch(launch.launch_id, reason=reason)
+      if isinstance(res, Applied):
+        await record.launch_ready.wait()
+        return True
+      launch = res.current if res.current is not None else NoLaunch()
+
+    if isinstance(launch, StoredLaunch) and launch.phase == "aborted":
+      await record.launch_ready.wait()
+      return True
+
+    if isinstance(launch, StoredLaunch) and launch.phase == "handing":
+      await record.launch_ready.wait()
+
+    if reason == "approval_delivery_quarantined":
+      if not self._is_active_process_state(record):
+        return False
+      normalized_error = _required_control_text(
+        error or "approval delivery quarantined",
+        field_name="approval delivery error",
+      )
+      record.cancellation_requested = True
+      record.approval_delivery_quarantined = True
+      record.state = "failed"
+      record.terminal_reason = None
+      record.error = (
+        "approval_delivery_quarantined: "
+        f"{normalized_error}"
+      )
+      record.completed_at = record.completed_at or time.time()
+      committed = self._commit_terminal_manifest_or_fence(record)
+      self._close_owner_lifeline(record)
+      try:
+        self._close_approval_channel(record)
+      except Exception as exc:
+        record.error = _bound_reason_text(
+          f"{record.error}; approval channel close failed: {_err_detail(exc)}"
+        )
+        committed = (
+          self._commit_terminal_manifest_or_fence(record)
+          and committed
+        )
+      if record.proc is not None and record.proc.returncode is None:
+        try:
+          self._signal_owned_process_group(record, signal.SIGTERM)
+        except RuntimeError as exc:
+          record.error = _bound_reason_text(
+            "approval_delivery_quarantined: "
+            f"{normalized_error}; process termination failed: {_err_detail(exc)}"
+          )
+          committed = (
+            self._commit_terminal_manifest_or_fence(record)
+            and committed
+          )
+      if committed:
+        await self._publish_run_state(record, "failed")
+      return True
+
+    if reason == "shutdown":
+      if self._is_active_process_state(record):
+        if record.event_channel_ack_started:
+          return True
+        if not record.cancellation_requested:
+          record.shutdown_requested = True
+        record.cancellation_requested = True
+        record.error = record.error or "Process terminated during gateway shutdown"
+        self._checked_manifest_write(
+          record,
+          phase="gateway shutdown request",
+        )
+      self._close_owner_lifeline(record)
+      try:
+        self._close_approval_channel(record)
+      except Exception:
+        _LOGGER.exception(
+          "Autonomous approval channel close failed during shutdown"
+        )
+      if record.proc is not None and record.proc.returncode is None:
+        try:
+          self._signal_owned_process_group(record, signal.SIGTERM)
+        except RuntimeError as exc:
+          record.state = "failed"
+          record.error = _bound_reason_text(
+            f"process-group ownership failure during shutdown: {_err_detail(exc)}"
+          )
+          self._checked_manifest_write(
+            record,
+            phase="gateway shutdown ownership failure",
+          )
+      return True
+
+    # Default: user/operator cancel of an active or parked run.
+    if await self._cancel_parked_record(record):
+      return True
+    if self._is_active_process_state(record):
+      await self._cancel_active_process(record)
+    await self._cancel_parked_record(record)
+    return True
+
+  async def _cancel_active_process(self, record: AutonomousTask) -> None:
+    post_exit_settle_sec = max(_POST_EXIT_SETTLE_SECONDS, _SPAWN_CLEANUP_GRACE_SEC)
+    if (
+      not self._child_terminal_held(record)
+      and record.shutdown_window_expiry is None
+    ):
+      # The window opens once. A cancel that finds it already recorded
+      # does not reopen it or signal; it waits with the held-terminal
+      # path. Request shutdown once, then give the child one bounded
+      # window to deliver its acknowledged root terminal.
+      if not record.cancel_window_open:
+        record.cancellation_requested = True
+        record.cancel_window_open = True
+        record.error = record.error or "Process terminated by user"
+        self._checked_manifest_write(
+          record,
+          phase="cancellation request",
+        )
+        # A parked child's turn is already over: its one remaining act is
+        # the parked terminal, which a shutdown signal would only race.
+        if (
+          record.approval_continuation is None
+          and record.proc is not None
+          and record.proc.returncode is None
+        ):
+          try:
+            self._signal_owned_process_group(record, signal.SIGTERM)
+          except RuntimeError as exc:
+            # A signalling failure (e.g. Darwin EPERM against a mid-exit
+            # group, or the child already gone) must not fail the cancel
+            # request; the reaper settles the terminal disposition below.
+            record.error = _bound_reason_text(
+              f"{record.error}; process-group terminate failed: {_err_detail(exc)}"
+            )
+      if record.reaper_task is None:
+        raise RuntimeError("active autonomous run has no direct-process reaper")
+      try:
+        await asyncio.wait_for(
+          asyncio.shield(record.reaper_task),
+          timeout=_CANCEL_SHUTDOWN_WINDOW_SECONDS,
+        )
+      except asyncio.TimeoutError:
+        pass
+      else:
+        return
+      if (
+        self._is_active_process_state(record)
+        and not self._child_terminal_held(record)
+        and record.cancel_window_open
+      ):
+        # Only the cancel that still finds the window open records the
+        # expiry and ends the group. A concurrent cancel must not
+        # re-record it or signal again.
+        record.cancel_window_open = False
+        record.shutdown_window_expiry = ShutdownWindowExpiry(
+          schema_version=2,
+          window_seconds=_CANCEL_SHUTDOWN_WINDOW_SECONDS,
+        )
+        self._checked_manifest_write(
+          record,
+          phase="cancel shutdown window expiry",
+        )
+        self._close_owner_lifeline(record)
+        try:
+          self._close_approval_channel(record)
+        except Exception as exc:
+          record.error = _bound_reason_text(
+            f"{record.error}; approval channel close failed: {_err_detail(exc)}"
+          )
+        if record.event_channel is not None:
+          record.event_channel.interrupt()
+        if record.proc is not None and record.proc.returncode is None:
+          try:
+            self._signal_owned_process_group(record, signal.SIGTERM)
+          except RuntimeError as exc:
+            record.error = _bound_reason_text(
+              f"{record.error}; process-group terminate failed: {_err_detail(exc)}"
+            )
+        try:
+          await asyncio.wait_for(
+            asyncio.shield(record.reaper_task),
+            timeout=_SPAWN_CLEANUP_GRACE_SEC,
+          )
+        except asyncio.TimeoutError:
+          try:
+            self._signal_owned_process_group(record, signal.SIGKILL)
+          except RuntimeError as exc:
+            record.error = _bound_reason_text(
+              f"{record.error}; process-group kill failed: {_err_detail(exc)}"
+            )
+          if record.proc is not None and record.proc.returncode is None:
+            try:
+              await asyncio.wait_for(
+                record.proc.wait(),
+                timeout=_SPAWN_CLEANUP_GRACE_SEC,
+              )
+            except asyncio.TimeoutError as exc:
+              pid = getattr(record.proc, "pid", None)
+              raise AutonomousCancelUnsettledError(
+                "cancel_process_unsettled",
+                "cancelled autonomous run did not settle after final process-group kill "
+                f"(run_id={record.control_run_id}, pid={pid}, pgid={record.process_group_id}); "
+                f"poll GET /control/runs/{record.control_run_id}",
+                run_id=record.control_run_id,
+                pid=pid,
+                process_group_id=record.process_group_id,
+                settlement_pending=False,
+              ) from exc
+          try:
+            await asyncio.wait_for(
+              asyncio.shield(record.reaper_task),
+              timeout=post_exit_settle_sec,
+            )
+          except asyncio.TimeoutError as exc:
+            raise AutonomousCancelUnsettledError(
+              "cancel_settlement_pending",
+              f"cancelled autonomous run {record.control_run_id} exited but post-exit reaper settlement is still pending; poll GET /control/runs/{record.control_run_id}",
+              run_id=record.control_run_id,
+              pid=getattr(record.proc, "pid", None),
+              process_group_id=record.process_group_id,
+              settlement_pending=True,
+            ) from exc
+        return
+    # The drain holds the child's terminal, the window was already used,
+    # or another cancel owns the expiry: this call sends no signal and
+    # waits for the reaper.
+    if record.reaper_task is None:
+      raise RuntimeError(
+        "acknowledged autonomous run has no direct-process reaper"
+      )
+    try:
+      await asyncio.wait_for(
+        asyncio.shield(record.reaper_task),
+        timeout=post_exit_settle_sec,
+      )
+    except asyncio.TimeoutError as exc:
+      pid = getattr(record.proc, "pid", None)
+      if record.proc is not None and record.proc.returncode is None:
+        # A kill was sent only by the cancel that closed an unanswered
+        # window. A held terminal was not killed.
+        unsettled = (
+          "after final process-group kill"
+          if record.shutdown_window_expiry is not None
+          else "after its terminal was received"
+        )
+        raise AutonomousCancelUnsettledError(
+          "cancel_process_unsettled",
+          "cancelled autonomous run did not settle "
+          f"{unsettled} "
+          f"(run_id={record.control_run_id}, pid={pid}, pgid={record.process_group_id}); "
+          f"poll GET /control/runs/{record.control_run_id}",
+          run_id=record.control_run_id,
+          pid=pid,
+          process_group_id=record.process_group_id,
+          settlement_pending=False,
+        ) from exc
+      raise AutonomousCancelUnsettledError(
+        "cancel_settlement_pending",
+        f"cancelled autonomous run {record.control_run_id} exited but post-exit reaper settlement is still pending; poll GET /control/runs/{record.control_run_id}",
+        run_id=record.control_run_id,
+        pid=pid,
+        process_group_id=record.process_group_id,
+        settlement_pending=True,
+      ) from exc
+
   async def fail_autonomous_approval_delivery(
     self,
     task_id: str,
@@ -2155,165 +3900,43 @@ class AutonomousRegistry(AutonomousRegistryStartMixin, AutonomousRegistryStateMi
     record = self._tasks.get(task_id)
     if record is None or not self._is_active_process_state(record):
       return False
-    normalized_error = _required_control_text(
-      error,
-      field_name="approval delivery error",
+    return await self.stop_run(
+      record,
+      "approval_delivery_quarantined",
+      error=error,
     )
-    record.cancellation_requested = True
-    record.approval_delivery_quarantined = True
-    record.state = "failed"
-    record.terminal_reason = None
-    record.error = (
-      "approval_delivery_quarantined: "
-      f"{normalized_error}"
-    )
-    record.completed_at = record.completed_at or time.time()
-    committed = self._commit_terminal_manifest_or_fence(record)
-    self._close_owner_lifeline(record)
-    try:
-      self._close_approval_channel(record)
-    except Exception as exc:
-      record.error = (
-        f"{record.error}; approval channel close failed: {exc}"
-      )
-      committed = (
-        self._commit_terminal_manifest_or_fence(record)
-        and committed
-      )
-    if record.proc is not None and record.proc.returncode is None:
-      try:
-        self._signal_owned_process_group(record, signal.SIGTERM)
-      except RuntimeError as exc:
-        record.error = (
-          "approval_delivery_quarantined: "
-          f"{normalized_error}; process termination failed: {exc}"
-        )
-        committed = (
-          self._commit_terminal_manifest_or_fence(record)
-          and committed
-        )
-    if committed:
-      await self._publish_run_state(record, "failed")
-    return True
+
+  async def _cancel_parked_record(self, record: AutonomousTask) -> bool:
+    async with record.resume_lock:
+      if record.state != "awaiting_approval":
+        return False
+      record.cancellation_requested = True
+      record.state = "killed"
+      record.error = "Process terminated by user"
+      record.completed_at = time.time()
+      if self._commit_terminal_manifest_or_fence(record):
+        await self._publish_run_state(record, "cancelled")
+        await self._cleanup_run_buffer(record)
+      return True
+
+  def input_request_parent(self, control_run_id: str) -> str | None:
+    current = self._find_by_control_run_id(control_run_id)
+    if current is not None:
+      return current.resumed_from
+    stored = self._run_store.run_by_control_run_id(control_run_id, include_quarantined=True)
+    if stored is None:
+      raise KeyError(control_run_id)
+    value = stored.payload.get("resumed_from")
+    if value is not None and not isinstance(value, str):
+      raise ValueError("stored resumed_from must be a string or null")
+    return self._coerce_manifest_str(stored.payload, "resumed_from")
+
+  def withdraw_input_requests(self, control_run_id: str) -> list[str]:
+    return self._run_store.withdraw_input_requests(control_run_id, time.time())
 
   async def cancel(self, task_id: str) -> dict[str, Any]:
     record = self._get(task_id)
-    async with record.resume_lock:
-      if record.state == "awaiting_approval":
-        record.cancellation_requested = True
-        record.state = "killed"
-        record.error = "Process terminated by user"
-        record.completed_at = time.time()
-        if self._commit_terminal_manifest_or_fence(record):
-          await self._publish_run_state(record, "cancelled")
-          await self._cleanup_run_buffer(record)
-        return self._status_payload(record)
-    if self._is_active_process_state(record):
-      post_exit_settle_sec = max(_POST_EXIT_SETTLE_SECONDS, _SPAWN_CLEANUP_GRACE_SEC)
-      if record.event_channel_ack_started:
-        if record.reaper_task is None:
-          raise RuntimeError(
-            "acknowledged autonomous run has no direct-process reaper"
-          )
-        try:
-          await asyncio.wait_for(
-            asyncio.shield(record.reaper_task),
-            timeout=post_exit_settle_sec,
-          )
-        except asyncio.TimeoutError as exc:
-          pid = getattr(record.proc, "pid", None)
-          if record.proc is not None and record.proc.returncode is None:
-            raise AutonomousCancelUnsettledError(
-              "cancel_process_unsettled",
-              "cancelled autonomous run did not settle after final process-group kill "
-              f"(run_id={record.control_run_id}, pid={pid}, pgid={record.process_group_id}); "
-              f"poll GET /control/runs/{record.control_run_id}",
-              run_id=record.control_run_id,
-              pid=pid,
-              process_group_id=record.process_group_id,
-              settlement_pending=False,
-            ) from exc
-          raise AutonomousCancelUnsettledError(
-            "cancel_settlement_pending",
-            f"cancelled autonomous run {record.control_run_id} exited but post-exit reaper settlement is still pending; poll GET /control/runs/{record.control_run_id}",
-            run_id=record.control_run_id,
-            pid=pid,
-            process_group_id=record.process_group_id,
-            settlement_pending=True,
-          ) from exc
-        return self._status_payload(record)
-      if not record.event_channel_ack_started:
-        record.cancellation_requested = True
-        record.error = record.error or "Process terminated by user"
-        self._checked_manifest_write(
-          record,
-          phase="cancellation request",
-        )
-        self._close_owner_lifeline(record)
-        try:
-          self._close_approval_channel(record)
-        except Exception as exc:
-          record.error = (
-            f"{record.error}; approval channel close failed: {exc}"
-          )
-        if record.event_channel is not None:
-          record.event_channel.interrupt()
-        if record.proc is not None and record.proc.returncode is None:
-          try:
-            self._signal_owned_process_group(record, signal.SIGTERM)
-          except RuntimeError as exc:
-            # A signalling failure (e.g. Darwin EPERM against a mid-exit
-            # group, or the child already gone) must not fail the cancel
-            # request; the reaper settles the terminal disposition below.
-            record.error = (
-              f"{record.error}; process-group terminate failed: {exc}"
-            )
-      if record.reaper_task is None:
-        raise RuntimeError("active autonomous run has no direct-process reaper")
-      try:
-        await asyncio.wait_for(
-          asyncio.shield(record.reaper_task),
-          timeout=_SPAWN_CLEANUP_GRACE_SEC,
-        )
-      except asyncio.TimeoutError:
-        try:
-          self._signal_owned_process_group(record, signal.SIGKILL)
-        except RuntimeError as exc:
-          record.error = (
-            f"{record.error}; process-group kill failed: {exc}"
-          )
-        if record.proc is not None and record.proc.returncode is None:
-          try:
-            await asyncio.wait_for(
-              record.proc.wait(),
-              timeout=_SPAWN_CLEANUP_GRACE_SEC,
-            )
-          except asyncio.TimeoutError as exc:
-            pid = getattr(record.proc, "pid", None)
-            raise AutonomousCancelUnsettledError(
-              "cancel_process_unsettled",
-              "cancelled autonomous run did not settle after final process-group kill "
-              f"(run_id={record.control_run_id}, pid={pid}, pgid={record.process_group_id}); "
-              f"poll GET /control/runs/{record.control_run_id}",
-              run_id=record.control_run_id,
-              pid=pid,
-              process_group_id=record.process_group_id,
-              settlement_pending=False,
-            ) from exc
-        try:
-          await asyncio.wait_for(
-            asyncio.shield(record.reaper_task),
-            timeout=post_exit_settle_sec,
-          )
-        except asyncio.TimeoutError as exc:
-          raise AutonomousCancelUnsettledError(
-            "cancel_settlement_pending",
-            f"cancelled autonomous run {record.control_run_id} exited but post-exit reaper settlement is still pending; poll GET /control/runs/{record.control_run_id}",
-            run_id=record.control_run_id,
-            pid=getattr(record.proc, "pid", None),
-            process_group_id=record.process_group_id,
-            settlement_pending=True,
-          ) from exc
+    await self.stop_run(record, "cancelled")
     return self._status_payload(record)
 
   async def revoke_user(
@@ -2409,36 +4032,15 @@ class AutonomousRegistry(AutonomousRegistryStartMixin, AutonomousRegistryStateMi
   async def shutdown(self, *, grace_sec: float = 10.0) -> None:
     live_records = [
       record
-      for record in self._tasks.values()
-      if record.proc is not None and record.proc.returncode is None
+      for record in list(self._tasks.values())
+      if (
+        (record.proc is not None and record.proc.returncode is None)
+        or self._is_active_process_state(record)
+      )
     ]
 
     for record in live_records:
-      if self._is_active_process_state(record):
-        if record.event_channel_ack_started:
-          continue
-        record.cancellation_requested = True
-        record.error = record.error or "Process terminated during gateway shutdown"
-        self._checked_manifest_write(
-          record,
-          phase="gateway shutdown request",
-        )
-      self._close_owner_lifeline(record)
-      try:
-        self._close_approval_channel(record)
-      except Exception:
-        _LOGGER.exception(
-          "Autonomous approval channel close failed during shutdown"
-        )
-      try:
-        self._signal_owned_process_group(record, signal.SIGTERM)
-      except RuntimeError as exc:
-        record.state = "failed"
-        record.error = f"process-group ownership failure during shutdown: {exc}"
-        self._checked_manifest_write(
-          record,
-          phase="gateway shutdown ownership failure",
-        )
+      await self.stop_run(record, "shutdown")
 
     waiters = [record.reaper_task for record in live_records if record.reaper_task is not None]
     if waiters:
@@ -2472,6 +4074,10 @@ class AutonomousRegistry(AutonomousRegistryStartMixin, AutonomousRegistryStateMi
           "Autonomous approval channel final close failed"
         )
       self._close_owner_lifeline(record)
+    retry_tasks = list(self._pending_approval_close_retry_tasks.values())
+    for retry_task in retry_tasks:
+      retry_task.cancel()
+    await asyncio.gather(*retry_tasks, return_exceptions=True)
 
 
 __all__ = [

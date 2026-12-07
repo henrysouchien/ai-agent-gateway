@@ -1,4 +1,7 @@
 from __future__ import annotations
+from functools import partial
+from agent.autonomous.launch_admission import answer_tool_question
+from api.product_tool_registration import product_tool_registration_composition
 from agent_gateway.registry_scope import RegistryScope
 from gateway_test_support.run_context_test_support import run_context_for_test
 from gateway_test_support.autonomous_launch_test_support import TEST_CAPABILITY_BIND
@@ -17,6 +20,7 @@ import pytest
 from pydantic import JsonValue, ValidationError
 
 from agent_gateway import AgentRunner, ToolDispatcher
+from agent_gateway.sub_agent_helpers import _extract_ticker_from_task
 from agent_gateway.admission import (
   ParentContext,
   capture_job_context,
@@ -219,6 +223,17 @@ class _InvestmentMcpClient(_McpClient):
   def get_tool_definitions(self) -> list[dict[str, Any]]:
     return self.get_server_tool_definitions({"idea-workbench-mcp"})
 
+  def get_server_tool_route_bindings(
+    self, server_names: set[str],
+  ) -> tuple[LiveToolRouteBinding, ...]:
+    if "idea-workbench-mcp" not in server_names:
+      return ()
+    return (_mcp_route_binding(
+      server_id="idea-workbench-mcp",
+      logical_name="start_quant_research",
+      exposed_name="start_quant_research",
+    ),)
+
 
 @dataclass(frozen=True)
 class _CapabilityResolver(CapabilityExecutionResolver):
@@ -365,7 +380,7 @@ class _Runner:
     self.background_result_calls: list[dict[str, Any]] = []
     # sub_agent reads the child's scope from the parent's declared run_context.
     self._dispatcher = SimpleNamespace(
-      run_context=run_context_for_test(
+      run_context=run_context_for_test(profile_name="analyst",
         registry_scope=RegistryScope("run", "test-run", "/tmp/test-store"),
       ),
     )
@@ -426,6 +441,8 @@ def _handler(
   declared_local_tool_definitions: Any | None = None,
   parent_sessions: list[GatewaySession] | None = None,
   workflow_handle_membership: Any | None = None,
+  declared_research_door_handlers: Any | None = None,
+  excluded_tools: set[str] | None = None,
 ):
   handlers = {"web_search": _tool}
   handlers.update(background_handlers or {})
@@ -452,6 +469,7 @@ def _handler(
     )
   return make_run_agent_handler(
     [runner],
+    tool_answerer=partial(answer_tool_question, catalog=product_tool_registration_composition().catalog, claim_signing_authority=None, storage_root=None, commercial_work_start=None),
     parent_session=parent_session,
     skill_loader=loader,
     operation_catalog=operation_catalog,
@@ -465,6 +483,8 @@ def _handler(
     trusted_research_file_id=trusted_research_file_id,
     declared_local_tool_definitions=declared_local_tool_definitions,
     workflow_handle_membership=workflow_handle_membership,
+    declared_research_door_handlers=declared_research_door_handlers,
+    excluded_tools=excluded_tools,
   )
 
 
@@ -631,7 +651,7 @@ def test_run_agent_spawn_uses_current_rotated_parent_credential(
       session_id=parent_session.session_id,
       role="owner",
       get_tool_definitions=lambda: definitions,
-      run_context=run_context_for_test(registry_scope=RegistryScope('run', 'test-run', '/tmp/test-store')),
+      run_context=run_context_for_test(profile_name="analyst", registry_scope=RegistryScope('run', 'test-run', '/tmp/test-store')),
     )
     runner = AgentRunner(
       event_log=EventLog(),
@@ -656,6 +676,7 @@ def test_run_agent_spawn_uses_current_rotated_parent_credential(
     monkeypatch.setattr(runner, "spawn_sub_agent", record_spawn)
     handler = make_run_agent_handler(
       [runner],
+      tool_answerer=partial(answer_tool_question, catalog=product_tool_registration_composition().catalog, claim_signing_authority=None, storage_root=None, commercial_work_start=None),
       parent_session=parent_session,
       skill_loader=loader,
       mcp_client=_McpClient(),
@@ -996,7 +1017,7 @@ def delegation_tool_policy(owner_session_host_policy):
   """Describe this module's fake local handlers and live MCP surfaces."""
   local_effects = {
     "web_search": "read",
-    "propose_record": "preview",
+    "fms_propose_position_initiation_predecision": "preview",
     "file_read": "read",
     "write_record": "state_write",
     "code_execute": "read",
@@ -1042,17 +1063,23 @@ def _dispatch_grant_for_runtime(runtime: ResolvedOperationRuntime) -> frozenset[
   return granted_tool_ids(authority)
 
 
-def test_catalog_dispatch_grant_filters_child_surface_not_ceiling() -> None:
+def test_catalog_dispatch_grant_filters_child_surface_not_ceiling(owner_session_host_policy) -> None:
+  # The answer owner needs a registered product tool, not the fixture-only
+  # write_record name. Describe its effect at this test's host-policy boundary.
+  local_effect = owner_session_host_policy.get_local_tool_effect
+  owner_session_host_policy.get_local_tool_effect = lambda name: (
+    "state_write" if name == "file_write" else local_effect(name)
+  )
   class _CeilingRunner(_Runner):
     def _get_tool_definitions(self) -> list[dict[str, Any]]:
       return [{
         "name": name,
         "description": f"Definition for {name}.",
         "input_schema": {"type": "object"},
-      } for name in ("file_read", "web_search", "write_record")]
+      } for name in ("file_read", "web_search", "file_write", "effectless_record")]
 
   runtime = _catalog_runtime(
-    exact_tool_ids=frozenset({"file_read", "web_search", "write_record"}),
+    exact_tool_ids=frozenset({"file_read", "web_search", "file_write", "effectless_record"}),
     required_capabilities=(
       SemanticCapabilityRequirement(
         name="web.read/v1",
@@ -1071,7 +1098,7 @@ def test_catalog_dispatch_grant_filters_child_surface_not_ceiling() -> None:
     runner,
     loader=None,
     operation_catalog=_Catalog(runtime),
-    background_handlers={"file_read": _tool, "write_record": _tool},
+    background_handlers={"file_read": _tool, "file_write": _tool, "effectless_record": _tool},
   )({
     "operation": runtime.snapshot.operation.model_dump(mode="json"),
     "objective": "Review canonical evidence.",
@@ -1091,8 +1118,9 @@ def test_catalog_dispatch_grant_filters_child_surface_not_ceiling() -> None:
     definition["name"]
     for definition in spawn["dispatcher"].get_tool_definitions()
   } == expected
-  assert "write_record" in runtime.policy.exact_tool_ids
-  assert "write_record" not in admitted
+  assert "file_write" in admitted
+  assert "effectless_record" in runtime.policy.exact_tool_ids
+  assert "effectless_record" not in admitted
 
 
 def test_declared_local_propose_route_is_admitted_when_parent_has_not_loaded_it() -> None:
@@ -1102,7 +1130,7 @@ def test_declared_local_propose_route_is_admitted_when_parent_has_not_loaded_it(
   declared the tool and the parent can route it, so admission must not treat
   the missing advertisement as a missing route.
   """
-  propose = "propose_record"
+  propose = "fms_propose_position_initiation_predecision"
 
   class _DeferredParent(_Runner):
     def _get_tool_definitions(self) -> list[dict[str, Any]]:
@@ -1158,6 +1186,48 @@ def test_declared_local_propose_route_is_admitted_when_parent_has_not_loaded_it(
     for definition in spawn["dispatcher"].get_tool_definitions()
   } >= {propose}
 
+
+@pytest.mark.parametrize("withheld", [False, True], ids=["held", "withheld"])
+def test_run_agent_child_never_gets_a_declared_door_its_parent_withholds(
+  owner_session_host_policy: Any, withheld: bool,
+) -> None:
+  """The declared-door handlers give a child routes, never past its parent's
+  withheld set: a door the parent withholds (a setting or authority refusal)
+  stays out of the child's grant even though the operation declares it."""
+  owner_session_host_policy.get_local_tool_effect = lambda _name: "read"
+  door = "get_historical_foundation_context"
+  runtime = _catalog_runtime(exact_tool_ids=frozenset({"web_search", door}))
+  runner = _Runner()
+  result, error = asyncio.run(_handler(
+    runner,
+    loader=None,
+    operation_catalog=_Catalog(runtime),
+    declared_research_door_handlers=lambda names: (
+      {door: _tool} if door in names else {}
+    ),
+    declared_local_tool_definitions=lambda names: (
+      [{
+        "name": door,
+        "description": "Read the historical foundation context.",
+        "input_schema": {"type": "object"},
+      }]
+      if door in names
+      else []
+    ),
+    excluded_tools={door} if withheld else None,
+  )({
+    "operation": runtime.snapshot.operation.model_dump(mode="json"),
+    "objective": "Review canonical evidence.",
+    "background": False,
+  }))
+
+  assert error is None, error
+  assert result is not None
+  admitted = frozenset(
+    entry.tool_id for entry in runner.spawn_calls[0]["admitted_task"].tool_grant.tools
+  )
+  assert "web_search" in admitted
+  assert (door in admitted) is not withheld
 
 
 def test_run_agent_handler_rejects_catalog_and_loader_together(
@@ -2140,6 +2210,52 @@ def test_named_child_refs_are_scoped_to_current_turn_successful_results(
   assert len(runner.spawn_calls) == 1
 
 
+def test_named_child_refs_project_model_version_from_context_header_and_summary(
+  tmp_path: Path,
+) -> None:
+  loader = _write_operation(
+    tmp_path, operation_name="scenario-multiple-pricing", required_context=("model_version_ref",),
+    execution_class="node.implement",
+  )
+  runner = _Runner()
+  handler = _handler(runner, loader=loader)
+  call = {
+    "operation": _operation(loader), "objective": "Price PCTY scenarios", "background": False,
+  }
+  # get_postcompile_valuation_context returns ExactModelVersionBinding at header.model_version
+  runner._log.append({
+    "type": "tool_call_complete",
+    "result": {
+      "header": {
+        "research_file_id": 1,
+        "ticker": "PCTY",
+        "model_version": {
+          "model_id": "model-1",
+          "version": 3,
+          "workbook_sha256": "a" * 64,
+        },
+      },
+    },
+  })
+  _, error = asyncio.run(handler(call))
+  assert error is None
+  binding = next(
+    binding for binding in runner.spawn_calls[0]["admitted_task"].inputs
+    if binding.name == "model_version_ref"
+  )
+  assert binding.context.content == {"model_id": "model-1", "version": 3}
+
+  # Malformed model_version must not bind model_version_ref (fail-closed)
+  runner._log = EventLog()
+  runner._log.append({
+    "type": "tool_call_complete",
+    "result": {"header": {"model_version": {"model_id": "", "version": 0}}},
+  })
+  _, error = asyncio.run(handler(call))
+  assert error is not None
+  assert error["code"] == "required_context_missing"
+
+
 _SCENARIO_KEYS = (
   "ticker", "research_file_id", "forecast_assumption_set_ref", "critical_factors_ref",
 )
@@ -2682,9 +2798,9 @@ _TER_OBJECTIVE = (
 def test_single_issuer_objective_with_imperative_capitals_admits_its_declared_subject(
   tmp_path: Path,
 ) -> None:
-  """The recorded TER objective (journal seq 1936, 2026-10-30): imperative and metric capitals
-  (DO, HARD, STEP, HIGH, EV, EBITDA) are not subjects; the declared `TER (Teradyne)` /
-  `ticker "TER"` is."""
+  """An abridged TER objective (the opening, constraints and STEP lines of journal seq 1936,
+  2026-10-30, not its full text): imperative and metric capitals (DO, HARD, STEP, HIGH, EV,
+  EBITDA) are not subjects; the declared `ticker "TER"` is."""
   loader = _write_operation(tmp_path, required_context=("ticker",), execution_class="node.implement")
   runner = _Runner()
   resolver = _CapabilityResolver()
@@ -2704,6 +2820,54 @@ def test_single_issuer_objective_with_imperative_capitals_admits_its_declared_su
   admitted = runner.background_calls[0]["admitted_task"]
   binding = next(item for item in admitted.inputs if item.name == "ticker")
   assert binding.context.content == "TER"
+
+
+@pytest.mark.parametrize(
+  ("objective", "expected"),
+  [
+    ('Use ticker "TER", verdict "X". Peer: AAPL.', "TER"),
+    ("Use ticker=TER and compare with HIGH conviction names.", "TER"),
+    ('ticker "TER"\nSTEP 1. Read the filing.', "TER"),
+    # A declaration is read as the typed `ticker` field reads it.
+    ('Build the Tencent model: ticker "0700.HK". Peer: TER (Teradyne). Confidence HIGH.', "0700"),
+    ("ticker=2330.TW and TER (Teradyne)", "2330"),
+  ],
+)
+def test_declared_ticker_decides_as_the_typed_field_reads_it(
+  objective: str, expected: str,
+) -> None:
+  assert _extract_ticker_from_task(objective) == expected
+
+
+@pytest.mark.parametrize(
+  ("objective", "message", "candidates"),
+  [
+    ('Use ticker "TER" and tickers AAPL, MSFT.', "declares several", ("TER", "AAPL", "MSFT")),
+    ("Compare tickers AAPL and MSFT.", "declares several", ("AAPL", "MSFT")),
+    ("Compare AAPL and MSFT (Microsoft).", "multiple plausible", ("AAPL", "MSFT")),
+    ("Compare AAPL (Apple) and MSFT.", "multiple plausible", ("AAPL", "MSFT")),
+    # A parenthetical is an acronym expansion as often as a declaration.
+    ("Complete the TER model build. Use EV (Enterprise Value) multiples.", "multiple plausible", ("TER", "EV")),
+    ("Size NVDA exposure to AI (Artificial Intelligence) capex.", "multiple plausible", ("NVDA", "AI")),
+    # `ticker` does not reach across a line.
+    ("Complete the TER (Teradyne) model. Keep the same ticker\nSTEP 1. Read the filing.", "multiple plausible", ("TER", "STEP")),
+    # A present declaration the typed field refuses is a refusal, never a weaker rank.
+    ('Use ticker "AND". Peer: TER (Teradyne).', "ordinary word", ("AND",)),
+    ("ticker ABCDEFGHIJKLMNOPQRSTUV and TER (Teradyne)", "not a valid ticker", ("ABCDEFGHIJKLMNOPQRSTUV",)),
+    # A declared token is read whole; one the typed field would refuse never yields the peer.
+    ("Build the model for ticker TER-adjusted margins; peer comp AAPL.", "not written as a ticker", ("TER-adjusted",)),
+    ("Use ticker TERa. Peer AAPL.", "not written as a ticker", ("TERa",)),
+    ('Use ticker "TER_US". Peer: AAPL.', "not a valid ticker", ("TER_US",)),
+    ("Compare tickers AAPL, MSFT, and GOOG.", "declares several", ("AAPL", "MSFT", "GOOG")),
+  ],
+)
+def test_ambiguous_or_unreadable_ticker_objective_refuses_with_candidates(
+  objective: str, message: str, candidates: tuple[str, ...],
+) -> None:
+  with pytest.raises(ValueError) as refusal:
+    _extract_ticker_from_task(objective)
+  assert message in str(refusal.value)
+  assert all(candidate in str(refusal.value) for candidate in candidates)
 
 
 def test_malformed_ticker_on_ticker_required_operation_names_ticker_to_add(
@@ -3652,6 +3816,179 @@ def test_registered_foreground_operation_inherits_parent_approval_lifecycle(
   assert dispatcher._run_context.profile == "filing-review"
 
 
+def test_child_job_id_survives_physical_attempt_rotation(
+  tmp_path: Path,
+) -> None:
+  from agent_gateway.sub_agent import _child_job_id
+  from api.research.build_model_tools import tool_context_run_identity
+
+  loader = _write_operation(tmp_path, execution_class="node.implement")
+  runner = _Runner()
+
+  result, error = asyncio.run(_handler(runner, loader=loader)({
+    "operation": _operation(loader),
+    "objective": "Review MSFT filing evidence.",
+    "background": False,
+  }))
+
+  assert error is None and result is not None
+  first = runner.spawn_calls[0]
+  started = [
+    event for event in runner.durable_events
+    if event.get("type") == "skill_run_started"
+  ]
+  assert [event["skill_run_id"] for event in started] == [first["skill_run_id"]]
+  job_id = first["job_id"]
+  assert isinstance(job_id, str) and job_id
+
+  # The approval continuation mints a fresh physical attempt id but resolves the
+  # logical job_id from the same parent, so both legs bind one logical operation.
+  continuation_skill_run_id = "continuation-attempt-skill-run-id"
+  resumed_job_id = _child_job_id(
+    tool_ctx=None,
+    runner=SimpleNamespace(_job_id=None, _skill_run_id=None),
+    fallback=job_id,
+  )
+  assert continuation_skill_run_id != first["skill_run_id"]
+  assert resumed_job_id == job_id
+  before = SimpleNamespace(
+    job_id=job_id, skill_run_id=first["skill_run_id"],
+  )
+  after = SimpleNamespace(
+    job_id=resumed_job_id, skill_run_id=continuation_skill_run_id,
+  )
+  assert tool_context_run_identity(before) == job_id
+  assert tool_context_run_identity(after) == job_id
+  assert tool_context_run_identity(
+    SimpleNamespace(job_id=None, skill_run_id=continuation_skill_run_id),
+    session=SimpleNamespace(job_id=job_id),
+  ) == job_id
+  assert _child_job_id(
+    tool_ctx=SimpleNamespace(job_id="parent-job-id"),
+    runner=SimpleNamespace(_job_id=None),
+    fallback="nested-task-id",
+  ) == "parent-job-id"
+  # Across a second park on _r1 (where physical_task_id is f"{job_id}_r1"),
+  # ToolDispatcher captures run_context.job_id ("parent-job-id") into
+  # ExecutableCapture.dispatch_context["job_id"] while keying the approval store
+  # row under physical_task_id, and _admit_binding pops "job_id" (and legacy
+  # "build_run_id") from AdmittedApprovedBinding.dispatch_context while preserving
+  # binding.dispatch_context["job_id"] for child_continue restoration.
+  from agent_gateway.approval_policy import ApprovalRequest
+  from agent_gateway.approval_store import ExecutableApprovalBinding, SQLiteApprovalStore
+  from agent_gateway.single_user_policy import SingleUserApprovalPolicy
+
+  captured_park: dict[str, Any] = {}
+
+  class _ParkCaptureDispatcher(ToolDispatcher):
+    def _executing_context(self) -> Any:
+      return SimpleNamespace(
+        job_id=f"{job_id}_r1",
+        children=object(),
+        tenant=SimpleNamespace(tenant_id="tenant-test", storage_id="actor-test", role="owner"),
+      )
+
+    async def _run_approval_lifecycle(self, **kwargs: Any) -> dict[str, Any]:
+      captured_park.update(kwargs)
+      return {
+        "approved": True,
+        "allow_tool_type": False,
+        "tool_input": kwargs["tool_input"],
+        "request": SimpleNamespace(
+          state="approved", approval_id="approval-r1", decision_reason=None, decided_at=None,
+        ),
+      }
+
+  async def _exercise_second_park_capture_and_admit() -> None:
+    r1_physical_id = f"{job_id}_r1"
+    parent_session = GatewaySession(
+      session_id="sess-child-r1",
+      api_key_hash="hash",
+      created_at=1,
+      expires_at=2,
+      user_id="actor-test",
+      owner_user_id="actor-test",
+      user_email="actor@example.com",
+      role="owner",
+      tenant_id="tenant-test",
+      channel="cli",
+    )
+    store = SQLiteApprovalStore(tmp_path / "r1_approvals.db")
+    policy = SingleUserApprovalPolicy(store=store)
+    bind_session_approval_route(parent_session, store, policy)
+    r1_dispatcher = _ParkCaptureDispatcher(
+      capability_bind=TEST_CAPABILITY_BIND,
+      mcp_client=cast(Any, _McpClient()),
+      local_tool_handlers={"web_search": _tool},
+      event_log=EventLog(),
+      session_id=parent_session.session_id,
+      role="owner",
+      get_tool_definitions=lambda: [{"name": "web_search", "input_schema": {"type": "object"}}],
+      run_context=run_context_for_test(profile_name="analyst",
+        job_id="parent-job-id",
+        run_id=r1_physical_id,
+        registry_scope=RegistryScope("run", "parent-job-id", str(tmp_path)),
+      ),
+      needs_approval=lambda *_args: True,
+    )
+    r1_dispatcher._approval_route = parent_session.approval_route
+    r1_dispatcher._session = parent_session
+    out, err = await r1_dispatcher.dispatch(
+      "call-r1",
+      "web_search",
+      {"q": "MSFT"},
+      skill_run_id=continuation_skill_run_id,
+    )
+    assert err is None and out is not None
+    capture = captured_park["executable_capture"]
+    assert capture.job_id == r1_physical_id
+    assert capture.dispatch_context["job_id"] == "parent-job-id"
+    assert capture.dispatch_context["skill_run_id"] == continuation_skill_run_id
+
+    binding = ExecutableApprovalBinding(
+      approval_id="approval-r1",
+      job_id=r1_physical_id,
+      tool_call_id="call-r1",
+      nonce="nonce-r1",
+      tenant_storage_id="actor-test",
+      tool_name="web_search",
+      prepared_input={"q": "MSFT"},
+      exact_backend=None,
+      dispatch_context={**capture.dispatch_context, "build_run_id": "legacy-id"},
+      credential_generation_ref=None,
+      operand_digest="digest-r1",
+    )
+    decision = cast(
+      ApprovalRequest,
+      SimpleNamespace(
+        approval_id="approval-r1",
+        state="approved",
+        tool_call_id="call-r1",
+        nonce="nonce-r1",
+      ),
+    )
+    admitted, admit_err = r1_dispatcher._admit_binding(
+      context=r1_dispatcher._executing_context(),
+      binding=binding,
+      decision=decision,
+      completed=None,
+    )
+    assert admit_err is None
+    assert admitted is not None
+    assert "job_id" not in admitted.dispatch_context
+    assert "build_run_id" not in admitted.dispatch_context
+    restored_job_id = admitted.binding.dispatch_context.get("job_id")
+    assert restored_job_id == "parent-job-id"
+    assert _child_job_id(
+      tool_ctx=None,
+      runner=SimpleNamespace(_job_id=restored_job_id, _skill_run_id="attempt-2-skill"),
+      fallback=r1_physical_id,
+    ) == "parent-job-id"
+
+  asyncio.run(_exercise_second_park_capture_and_admit())
+
+
+
 def test_registered_operation_never_rebinds_fms_from_objective_prose(
   tmp_path: Path,
 ) -> None:
@@ -4132,6 +4469,7 @@ def test_run_agent_threads_parent_source_registry_scope(
     setattr(runner, "_dispatcher", SimpleNamespace(
       run_context=SimpleNamespace(
         run_id=f" {parent_run_id} ",
+        profile_name="analyst",
         registry_scope=RegistryScope("run", "test-run", "/tmp/test-store"),
       ),
     ))
@@ -4409,7 +4747,7 @@ def test_child_kernel_is_isolated_and_disposed_through_real_run_lifetime(
       role="owner",
       approval_key_qualifier=parent_bundle.approval_qualifier,
       get_tool_definitions=lambda: parent_bundle.tool_definitions,
-      run_context=run_context_for_test(registry_scope=RegistryScope('run', 'test-run', '/tmp/test-store')),
+      run_context=run_context_for_test(profile_name="analyst", registry_scope=RegistryScope('run', 'test-run', '/tmp/test-store')),
     )
     parent_bundle.bind_dispatcher(
       parent_dispatcher,
@@ -4453,7 +4791,7 @@ def test_child_kernel_is_isolated_and_disposed_through_real_run_lifetime(
       child_workdirs.append(Path(bundle.ensure_work_dir()))
       return bundle
 
-    def bind_child(bundle: Any, dispatcher: ToolDispatcher) -> None:
+    def bind_child(bundle: Any, dispatcher: ToolDispatcher, tool_source: Any) -> None:
       # The exact operation grants only execution; building the child's
       # bundle must not widen that grant.
       assert {item["name"] for item in dispatcher.get_tool_definitions()} == {
@@ -4505,6 +4843,7 @@ def test_child_kernel_is_isolated_and_disposed_through_real_run_lifetime(
           child_kwargs["approval_key_qualifier"] = parent_bundle.approval_qualifier
         handler = make_run_agent_handler(
           [runner],
+          tool_answerer=partial(answer_tool_question, catalog=product_tool_registration_composition().catalog, claim_signing_authority=None, storage_root=None, commercial_work_start=None),
           skill_loader=loader,
           declared_local_tool_definitions=declared_definitions,
           **child_kwargs,
@@ -4521,6 +4860,7 @@ def test_child_kernel_is_isolated_and_disposed_through_real_run_lifetime(
         seed._get_tool_definitions = lambda: parent_bundle.tool_definitions
         seed_handler = make_run_agent_handler(
           [seed],
+          tool_answerer=partial(answer_tool_question, catalog=product_tool_registration_composition().catalog, claim_signing_authority=None, storage_root=None, commercial_work_start=None),
           parent_session=parent_session,
           skill_loader=loader,
           mcp_client=mcp_client,
@@ -4737,7 +5077,7 @@ def test_child_background_cell_is_a_code_job_on_the_child_registry(tmp_path: Pat
       session_id=parent_session.session_id, role="owner",
       approval_key_qualifier=parent_bundle.approval_qualifier,
       get_tool_definitions=lambda: parent_bundle.tool_definitions,
-      run_context=run_context_for_test(registry_scope=RegistryScope('run', 'test-run', '/tmp/test-store')),
+      run_context=run_context_for_test(profile_name="analyst", registry_scope=RegistryScope('run', 'test-run', '/tmp/test-store')),
     )
     runner = AgentRunner(
       event_log=EventLog(), dispatcher=parent_dispatcher, session_id=parent_session.session_id,
@@ -4759,11 +5099,12 @@ def test_child_background_cell_is_a_code_job_on_the_child_registry(tmp_path: Pat
       child_job_runners.append(job_runner)
       return build_code_execution(session, config=config, job_runner=job_runner)
 
-    def bind_child(bundle: Any, dispatcher: ToolDispatcher) -> None:
+    def bind_child(bundle: Any, dispatcher: ToolDispatcher, tool_source: Any) -> None:
       bundle.bind_dispatcher(dispatcher, tool_definitions=dispatcher.get_tool_definitions)
 
     handler = make_run_agent_handler(
       [runner],
+      tool_answerer=partial(answer_tool_question, catalog=product_tool_registration_composition().catalog, claim_signing_authority=None, storage_root=None, commercial_work_start=None),
       parent_session=parent_session,
       skill_loader=loader,
       mcp_client=mcp_client,
@@ -4878,7 +5219,7 @@ async def _assert_foreground_terminal_restore(
   assert canonical.execution.status == expected_status
   assert canonical.attempt.physical_task_id == registration["task_id"]
   restored = TaskRegistry()
-  restored.load_from_events(events)
+  restored.load_from_events(events, complete=False)
   tasks = restored.list_tasks()
   assert len(tasks) == 1
   task = tasks[0]
@@ -5276,7 +5617,7 @@ def test_registered_child_settlement_ambiguous_append_retries_identical_event_an
     ]
     assert events[1] == events[2]
     restored = TaskRegistry()
-    restored.load_from_events(events)
+    restored.load_from_events(events, complete=False)
     tasks = restored.list_tasks()
     assert len(tasks) == 1
     assert tasks[0].reconstructed_from_log
@@ -5369,7 +5710,7 @@ def test_foreground_final_settlement_failure_preserves_original_outcome(
     )
     assert [item.event["type"] for item in entries] == ["task_registered"]
     restored = TaskRegistry()
-    restored.load_from_events([item.event for item in entries])
+    restored.load_from_events([item.event for item in entries], complete=False)
     assert len(restored.list_tasks()) == 1
     live_entry = foreground_entries[0]
     if boundary != "cancelled_during_append":
@@ -5712,7 +6053,7 @@ def test_prior_turn_child_is_not_reused(
       runner._task_registry = TaskRegistry()
       runner._task_registry.load_from_events([
         {**event, "event_schema_version": 2} for event in runner.durable_events
-      ])
+      ], complete=False)
       entry = runner._task_registry.get(
         runner.spawn_calls[0]["attempt"].physical_task_id,
       )
@@ -6012,3 +6353,112 @@ def test_cancelled_background_registration_failed_setup_releases_unstarted_claim
     assert len(runner.background_calls) == 1
 
   asyncio.run(exercise())
+
+
+def _money_child(parent: Any, *, job_id: str | None) -> Any:
+  """The in-process child's dispatcher, as ``fork_child`` builds it from its parent's."""
+  from agent_gateway.approval_route import child_approval_route
+  from agent_gateway.execution_identity import DispatchIdentity
+
+  route = child_approval_route(parent.session.approval_route)
+  context = replace(
+    parent.session.admitted_job_context,
+    job_id=job_id, children=(), approval_route=route,
+  )
+  return parent.dispatcher.fork_child(
+    event_log=EventLog(), session_id="child-session",
+    capability_bind=TEST_CAPABILITY_BIND,
+    spawning_turn=parent.dispatcher.capture_spawning_turn(),
+    identity=DispatchIdentity(context=context, session=parent.session, user_id="alice"),
+    session=parent.session, approval_route=route,
+  )
+
+
+def test_in_process_child_with_a_job_holds_its_own_claim_for_an_approved_money_call(
+  tmp_path: Path,
+  owner_session_host_policy: Any,
+) -> None:
+  """The child parks its own executable binding in the parent's ledger (it holds no
+  parent claim); once the owner decides, its continuation sends with both keys."""
+  from agent_gateway.approval_route import InProcessDelegatedApprovalRoute
+  from agent_gateway.tool_dispatcher_approval_lifecycle import ApprovalPark
+  from agent_gateway.tool_policy_registry import PreparedToolCall
+  from gateway_test_support.money_call_claim_support import (
+    MONEY_TOOL, declare_money_policy, money_call_harness,
+  )
+
+  declare_money_policy(owner_session_host_policy)
+
+  async def scenario() -> None:
+    parent = money_call_harness(tmp_path)
+    child = _money_child(parent, job_id="child-job")
+    assert isinstance(child._approval_route, InProcessDelegatedApprovalRoute)
+    with pytest.raises(ApprovalPark) as parked:
+      await child.dispatch_prepared(
+        "call-child", MONEY_TOOL, PreparedToolCall({"preview_id": "p1"}),
+      )
+    park = parked.value
+    assert park.job_id == "child-job"
+    assert parent.mcp.sent == []
+    await parent.decide(park)
+    await child.execute_approved_binding(
+      approval_id=park.approval_id, job_id=park.job_id,
+      tool_call_id=park.original_tool_call_id, nonce=park.nonce,
+      abort_event=None, on_executed_prepared_call=None,
+    )
+    [sent] = parent.mcp.sent
+    token = parent.ledger_claim_token(park.approval_id)
+    assert token
+    assert sent["meta"]["hank/approval-id"] == park.approval_id
+    assert sent["meta"]["hank/approval-claim"] == token
+
+  asyncio.run(scenario())
+
+
+def test_in_process_child_without_a_job_cannot_hold_a_claim_so_an_approved_money_call_is_refused(
+  tmp_path: Path,
+  owner_session_host_policy: Any,
+) -> None:
+  """No job, no executable capture: the owner's live approve leaves no claim, so the
+  gateway refuses the money call before send and the person's yes is spent on nothing."""
+  from agent_gateway.tool_policy_registry import PreparedToolCall
+  from gateway_test_support.money_call_claim_support import (
+    MONEY_TOOL, declare_money_policy, money_call_harness,
+  )
+
+  declare_money_policy(owner_session_host_policy)
+
+  async def scenario() -> None:
+    parent = money_call_harness(tmp_path)
+    child = _money_child(parent, job_id=None)
+    task = asyncio.create_task(
+      child.dispatch_prepared(
+        "call-child", MONEY_TOOL, PreparedToolCall({"preview_id": "p1"}),
+      )
+    )
+    for _ in range(200):
+      await asyncio.sleep(0.02)
+      if task.done() or parent.session.approval_queues:
+        break
+    assert not task.done()
+    [approval_id] = list(parent.session.approval_queues)
+    request = await parent.store.get(approval_id)
+    assert request is not None
+    # The owner approves as a fresh web sign-in: the one decision an order may execute on.
+    from agent_gateway.approval_policy import ApprovalVote, utc_now
+    from gateway_test_support.trade_decision_support import promote_money_call_action_grade
+
+    await parent.store.record_vote(approval_id, ApprovalVote(
+      vote_id=f"vote-{approval_id}", approval_id=approval_id, decider_id="alice",
+      decider_role="owner", decision="approved", decision_reason=None, decided_at=utc_now(),
+      caller_kind="human", decider_signed_in=True,
+    ))
+    promote_money_call_action_grade(parent.store.path, approval_id)
+    parent.session.approval_queues[approval_id].put_nowait({"approved": True})
+    result, error = await asyncio.wait_for(task, timeout=5)
+    assert result is None
+    assert error is not None
+    assert error["code"] == "money_call_without_captured_approval"
+    assert parent.mcp.sent == []
+
+  asyncio.run(scenario())

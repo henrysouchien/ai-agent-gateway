@@ -2,13 +2,13 @@ from __future__ import annotations
 from agent_gateway.registry_scope import RegistryScope
 
 import asyncio
+from contextlib import closing
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import timedelta
 import fcntl
 import json
 import multiprocessing
-from multiprocessing.synchronize import Barrier as ProcessBarrier
 import os
 from pathlib import Path
 import sqlite3
@@ -20,6 +20,7 @@ from agent_workflow_contracts import models as workflow_models
 
 import pytest
 
+from agent_gateway import approval_store_rows
 from agent_gateway.approval_policy import (
   ApprovalRequest,
   ApprovalState,
@@ -280,12 +281,10 @@ def test_private_binding_cold_reopen_preserves_secret_and_current_decision(
     path = tmp_path / "approvals.sqlite3"
     request, prepared = await _persist_binding(SQLiteApprovalStore(path))
     reopened = SQLiteApprovalStore(path)
-    binding, pending = await reopened._read_executable_binding_for_executor(
-      job_id="job-original",
-      tool_call_id=request.tool_call_id,
-      nonce="nonce-original",
-      tenant_storage_id="alice",
-    )
+    binding, pending = await reopened._read_executable_binding_for_executor(approval_id=request.approval_id, job_id="job-original",
+    tool_call_id=request.tool_call_id,
+    nonce="nonce-original",
+    tenant_storage_id="alice",)
     assert pending.state == "pending_user"
     assert pending.decision is None
     await reopened.record_vote(
@@ -298,16 +297,15 @@ def test_private_binding_cold_reopen_preserves_secret_and_current_decision(
         decision="approved",
         decision_reason=None,
         decided_at=utc_now(),
+        decider_signed_in=True,
       ),
     )
     binding, approved = await SQLiteApprovalStore(
       path,
-    )._read_executable_binding_for_executor(
-      job_id="job-original",
-      tool_call_id=request.tool_call_id,
-      nonce="nonce-original",
-      tenant_storage_id="alice",
-    )
+    )._read_executable_binding_for_executor(approval_id=request.approval_id, job_id="job-original",
+    tool_call_id=request.tool_call_id,
+    nonce="nonce-original",
+    tenant_storage_id="alice",)
     executable = PreparedToolCall(
       prepared_input=binding.prepared_input,
       exact_backend=binding.exact_backend,
@@ -332,7 +330,11 @@ def test_private_binding_cold_reopen_preserves_secret_and_current_decision(
 
     for public in (
       await reopened.get(request.approval_id),
-      await reopened.get_by_tool_call_id(request.tool_call_id),
+      await reopened.get_for_run(
+        request.approval_id,
+        owner_user_id=request.user_id,
+        request_id=request.request_id,
+      ),
     ):
       assert public is not None
       projection = _approval_request_to_dict(public)
@@ -352,8 +354,8 @@ def test_private_binding_cold_reopen_preserves_secret_and_current_decision(
   [
     ({"nonce": "nonce-other"}, "nonce_mismatch"),
     ({"tenant_storage_id": "bob"}, "tenant_mismatch"),
-    ({"job_id": "job-other"}, "missing_binding"),
-    ({"tool_call_id": "call-other"}, "missing_binding"),
+    ({"job_id": "job-other"}, "call_identity_mismatch"),
+    ({"tool_call_id": "call-other"}, "call_identity_mismatch"),
   ],
 )
 def test_private_binding_checks_scope_before_decoding_operands(
@@ -380,7 +382,7 @@ def test_private_binding_checks_scope_before_decoding_operands(
       **scope,
     }
     with pytest.raises(ApprovalExecutableBindingError) as error:
-      await store._read_executable_binding_for_executor(**lookup)
+      await store._read_executable_binding_for_executor(approval_id=request.approval_id, **lookup)
     assert error.value.code == code
     assert "secret-original-operand" not in str(error.value)
     assert "secret-original-operand" not in repr(error.value)
@@ -433,12 +435,10 @@ def test_private_binding_contradiction_does_not_replace_original(
     with pytest.raises(ApprovalExecutableBindingError) as error:
       await store.record_executable_binding(**{**arguments, field: replacement})
     assert error.value.code == code
-    binding, current = await store._read_executable_binding_for_executor(
-      job_id="job-original",
-      tool_call_id=request.tool_call_id,
-      nonce="nonce-original",
-      tenant_storage_id="alice",
-    )
+    binding, current = await store._read_executable_binding_for_executor(approval_id=request.approval_id, job_id="job-original",
+    tool_call_id=request.tool_call_id,
+    nonce="nonce-original",
+    tenant_storage_id="alice",)
     assert PreparedToolCall(binding.prepared_input).materialize_input() == prepared.materialize_input()
     assert binding.exact_backend == "remote"
     assert binding.credential_generation_ref == "grant-generation-original"
@@ -474,12 +474,10 @@ def test_private_binding_detects_operand_or_identity_corruption(
         (replacement, request.approval_id),
       )
     with pytest.raises(ApprovalExecutableBindingError) as error:
-      await store._read_executable_binding_for_executor(
-        job_id="job-original",
-        tool_call_id=request.tool_call_id,
-        nonce="nonce-corrupted" if column == "nonce" else "nonce-original",
-        tenant_storage_id="alice",
-      )
+      await store._read_executable_binding_for_executor(approval_id=request.approval_id, job_id="job-original",
+      tool_call_id=request.tool_call_id,
+      nonce="nonce-corrupted" if column == "nonce" else "nonce-original",
+      tenant_storage_id="alice",)
     assert error.value.code == "operand_mismatch"
     assert "different-secret" not in str(error.value)
     assert "secret-original-operand" not in str(error.value)
@@ -530,26 +528,22 @@ def test_first_private_binding_cannot_reassign_approval_tenant(
       )
     assert error.value.code == "tenant_mismatch"
     with pytest.raises(ApprovalExecutableBindingError) as missing:
-      await store._read_executable_binding_for_executor(
-        job_id="job-original",
-        tool_call_id=request.tool_call_id,
-        nonce="nonce-original",
-        tenant_storage_id="bob",
-      )
-    assert missing.value.code == "missing_binding"
-    await store.record_executable_binding(**arguments)
-    binding, _ = await store._read_executable_binding_for_executor(
-      job_id="job-original",
+      await store._read_executable_binding_for_executor(approval_id=request.approval_id, job_id="job-original",
       tool_call_id=request.tool_call_id,
       nonce="nonce-original",
-      tenant_storage_id="alice",
-    )
+      tenant_storage_id="bob",)
+    assert missing.value.code == "missing_binding"
+    await store.record_executable_binding(**arguments)
+    binding, _ = await store._read_executable_binding_for_executor(approval_id=request.approval_id, job_id="job-original",
+    tool_call_id=request.tool_call_id,
+    nonce="nonce-original",
+    tenant_storage_id="alice",)
     assert binding.prepared_input["token"] == "secret-original-operand"
 
   asyncio.run(case())
 
 
-def test_private_binding_cannot_replace_original_approval_identity(
+def test_private_bindings_keep_distinct_approval_identities(
   tmp_path: Path,
 ) -> None:
   async def case() -> None:
@@ -561,15 +555,18 @@ def test_private_binding_cannot_replace_original_approval_identity(
       approval_chain_id="approval-other",
     )
     await store.create(other)
-    with pytest.raises(ApprovalExecutableBindingError) as error:
-      await store.record_executable_binding(**_binding_arguments(other, prepared))
-    assert error.value.code == "call_identity_mismatch"
-    binding, decision = await store._read_executable_binding_for_executor(
-      job_id="job-original",
-      tool_call_id=request.tool_call_id,
-      nonce="nonce-original",
-      tenant_storage_id="alice",
+    await store.record_executable_binding(**{
+      **_binding_arguments(other, prepared), "nonce": "nonce-other",
+    })
+    second, _ = await store._read_executable_binding_for_executor(
+      approval_id=other.approval_id, job_id="job-original",
+      tool_call_id=other.tool_call_id, nonce="nonce-other", tenant_storage_id="alice",
     )
+    assert second.approval_id == other.approval_id
+    binding, decision = await store._read_executable_binding_for_executor(approval_id=request.approval_id, job_id="job-original",
+    tool_call_id=request.tool_call_id,
+    nonce="nonce-original",
+    tenant_storage_id="alice",)
     assert binding.approval_id == request.approval_id
     assert decision.approval_id == request.approval_id
     assert binding.prepared_input["token"] == "secret-original-operand"
@@ -588,67 +585,58 @@ def _binding_identities(store: SQLiteApprovalStore) -> list[tuple[str, str, str,
 
 
 @pytest.mark.parametrize(
-  ("job_id", "tool_call_id", "published_nonce"),
+  ("field", "value", "code"),
   [
-    ("job-original", "call-original", "nonce-original"),
-    ("job-original", "call-pending", "nonce-repark"),
-    ("job-successor", "call-pending", "nonce-repark"),
+    ("job_id", "job-successor", "call_identity_mismatch"),
+    ("tool_call_id", "call-pending", "call_identity_mismatch"),
+    (
+      "prepared_call",
+      PreparedToolCall({"token": "different-secret"}, exact_backend="remote"),
+      "operand_mismatch",
+    ),
+    ("credential_generation_ref", "grant-generation-other", "operand_mismatch"),
+    ("dispatch_context", {"different": True}, "operand_mismatch"),
   ],
 )
-def test_park_binding_moves_an_undecided_approval_to_the_pending_call(
-  tmp_path: Path,
-  job_id: str,
-  tool_call_id: str,
-  published_nonce: str,
+def test_park_binding_cannot_rewrite_the_same_ask(
+  tmp_path: Path, field: str, value: Any, code: str,
 ) -> None:
   async def case() -> None:
     store = SQLiteApprovalStore(tmp_path / "approvals.sqlite3")
     request, prepared = await _persist_binding(store)
-    arguments = {
-      **_binding_arguments(request, prepared),
-      "job_id": job_id,
-      "tool_call_id": tool_call_id,
-      "nonce": "nonce-repark",
-      "dispatch_context": {
-        "call_index": 5,
-        "registry_scope": {"scope_type": "run", "scope_id": "test-run", "store_dir": "/tmp/test-store"},
-      },
-    }
-    assert await store.park_executable_binding(**arguments) == published_nonce
+    with pytest.raises(ApprovalExecutableBindingError) as error:
+      await store.park_executable_binding(**{
+        **_binding_arguments(request, prepared), field: value,
+      })
+    assert error.value.code == code
+    assert await store.get(request.approval_id) == request
     assert _binding_identities(store) == [
-      (request.approval_id, job_id, tool_call_id, published_nonce),
+      (request.approval_id, "job-original", request.tool_call_id, "nonce-original"),
     ]
-    current = await store.get(request.approval_id)
-    assert current is not None
-    assert (current.tool_call_id, current.state, current.state_version) == (
-      tool_call_id, "pending_user", request.state_version,
+
+  asyncio.run(case())
+
+
+def test_park_binding_of_a_pending_ask_keeps_its_stored_nonce(tmp_path: Path) -> None:
+  async def case() -> None:
+    store = SQLiteApprovalStore(tmp_path / "approvals.sqlite3")
+    request, prepared = await _persist_binding(store)
+    arguments = _binding_arguments(request, prepared)
+    published = await store.park_executable_binding(**{
+      **arguments,
+      "nonce": "nonce-fresh",
+      "dispatch_context": {**arguments["dispatch_context"], "call_index": 7},
+    })
+    assert published == "nonce-original"
+    assert _binding_identities(store) == [
+      (request.approval_id, "job-original", request.tool_call_id, "nonce-original"),
+    ]
+    binding, _decision = await store._read_executable_binding_for_executor(
+      approval_id=request.approval_id, job_id="job-original",
+      tool_call_id=request.tool_call_id, nonce="nonce-original", tenant_storage_id="alice",
     )
-    binding, decision = await store._read_executable_binding_for_executor(
-      job_id=job_id,
-      tool_call_id=tool_call_id,
-      nonce=published_nonce,
-      tenant_storage_id="alice",
-    )
-    assert binding.dispatch_context == {
-      "call_index": 5,
-      "registry_scope": {"scope_type": "run", "scope_id": "test-run", "store_dir": "/tmp/test-store"},
-    }
+    assert binding.dispatch_context["call_index"] == 7
     assert binding.prepared_input["token"] == "secret-original-operand"
-    assert decision.approval_id == request.approval_id
-    located = await store.locate_request(
-      approval_id=request.approval_id, tenant_storage_id="alice",
-    )
-    assert located is not None
-    assert (located.job_id, located.tool_call_id) == (job_id, tool_call_id)
-    if tool_call_id != request.tool_call_id:
-      with pytest.raises(ApprovalExecutableBindingError) as stale:
-        await store._read_executable_binding_for_executor(
-          job_id="job-original",
-          tool_call_id=request.tool_call_id,
-          nonce="nonce-original",
-          tenant_storage_id="alice",
-        )
-      assert stale.value.code == "missing_binding"
 
   asyncio.run(case())
 
@@ -686,20 +674,9 @@ def test_park_binding_never_moves_a_decided_or_claimed_call(
   asyncio.run(case())
 
 
-@pytest.mark.parametrize(
-  ("holder_state", "takes_call"),
-  [
-    ("denied", True),
-    ("auto_denied", True),
-    ("expired", True),
-    ("pending_user", False),
-    ("approved", False),
-  ],
-)
-def test_park_binding_takes_a_call_only_from_an_approval_that_cannot_execute(
-  tmp_path: Path,
-  holder_state: ApprovalState,
-  takes_call: bool,
+@pytest.mark.parametrize("holder_state", ["denied", "auto_denied", "expired", "pending_user", "approved"])
+def test_park_binding_preserves_another_ask_even_with_the_same_provider_id(
+  tmp_path: Path, holder_state: ApprovalState,
 ) -> None:
   async def case() -> None:
     store = SQLiteApprovalStore(tmp_path / "approvals.sqlite3")
@@ -708,32 +685,80 @@ def test_park_binding_takes_a_call_only_from_an_approval_that_cannot_execute(
       await store.transition_state(
         holder.approval_id, holder_state, expected_state_version=holder.state_version,
       )
+    original = await store.get(holder.approval_id)
+    with store._connection() as conn:
+      original_binding = dict(conn.execute(
+        "SELECT * FROM approval_executable_bindings WHERE approval_id = ?", (holder.approval_id,),
+      ).fetchone())
     repark = replace(holder, approval_id="approval-repark", approval_chain_id="approval-repark")
     await store.create(repark)
-    arguments = {**_binding_arguments(repark, prepared), "nonce": "nonce-repark"}
-    if not takes_call:
-      with pytest.raises(ApprovalExecutableBindingError) as error:
-        await store.park_executable_binding(**arguments)
-      assert error.value.code == "call_identity_mismatch"
-      assert _binding_identities(store) == [
-        (holder.approval_id, "job-original", "call-original", "nonce-original"),
-      ]
-      return
-    assert await store.park_executable_binding(**arguments) == "nonce-original"
-    assert _binding_identities(store) == [
-      ("approval-repark", "job-original", "call-original", "nonce-original"),
-    ]
+    assert await store.park_executable_binding(**{
+      **_binding_arguments(repark, prepared), "nonce": "nonce-repark",
+    }) == "nonce-repark"
+    assert await store.get(holder.approval_id) == original
+    with store._connection() as conn:
+      assert dict(conn.execute(
+        "SELECT * FROM approval_executable_bindings WHERE approval_id = ?", (holder.approval_id,),
+      ).fetchone()) == original_binding
     binding, decision = await store._read_executable_binding_for_executor(
-      job_id="job-original",
-      tool_call_id="call-original",
-      nonce="nonce-original",
-      tenant_storage_id="alice",
+      approval_id=repark.approval_id, job_id="job-original",
+      tool_call_id=holder.tool_call_id, nonce="nonce-repark", tenant_storage_id="alice",
     )
-    assert binding.approval_id == decision.approval_id == "approval-repark"
+    assert binding.approval_id == decision.approval_id == repark.approval_id
     assert decision.state == "pending_user"
 
   asyncio.run(case())
 
+
+def test_list_job_approvals_lists_open_requests_and_bound_expired_ones_with_their_locator(
+  tmp_path: Path,
+) -> None:
+  async def case() -> None:
+    store = SQLiteApprovalStore(tmp_path / "approvals.sqlite3")
+    bound, prepared = await _persist_binding(store)
+    for approval_id, state in (
+      ("approval-open", "created"), ("approval-expired", "expired"), ("approval-denied", "denied"),
+    ):
+      await store.create(replace(
+        bound, approval_id=approval_id, tool_call_id=f"call-{approval_id}",
+        approval_chain_id=approval_id, state=state,
+      ))
+    about = frozenset({"job-original"})
+
+    def read(rows):
+      return [(request.approval_id, request.state, locator.job_id) for request, locator in rows]
+
+    listed = await store.list_job_approvals(tenant_storage_id="alice", job_ids=about)
+    assert sorted(read(listed)) == sorted([
+      (bound.approval_id, "pending_user", "job-original"), ("approval-open", "created", None),
+    ])
+    assert [request.approval_id for request, _ in listed] == sorted(
+      request.approval_id for request, _ in listed
+    )
+    await store.transition_state(
+      bound.approval_id, "expired", expected_state_version=bound.state_version,
+    )
+    assert sorted(read(await store.list_job_approvals(tenant_storage_id="alice", job_ids=about))) == sorted([
+      (bound.approval_id, "expired", "job-original"), ("approval-open", "created", None),
+    ])
+    assert await store.list_job_approvals(tenant_storage_id="bob", job_ids=frozenset()) == []
+    # Another tenant's binding that names a job the reader asks about refuses; no row crosses.
+    foreign = replace(
+      bound, approval_id="approval-bob", tool_call_id="call-bob", approval_chain_id="approval-bob",
+      user_id="bob", state="pending_user",
+    )
+    await store.create(foreign)
+    await store.record_executable_binding(**{
+      **_binding_arguments(foreign, prepared), "tenant_storage_id": "bob", "nonce": "nonce-bob",
+    })
+    with pytest.raises(ApprovalExecutableBindingError) as refused:
+      await store.list_job_approvals(tenant_storage_id="alice", job_ids=about)
+    assert refused.value.code == "tenant_mismatch"
+    assert sorted(read(await store.list_job_approvals(tenant_storage_id="alice", job_ids=frozenset()))) == sorted([
+      (bound.approval_id, "expired", "job-original"), ("approval-open", "created", None),
+    ])
+
+  asyncio.run(case())
 
 
 async def _approved_executable_binding(
@@ -750,14 +775,13 @@ async def _approved_executable_binding(
       decision="approved",
       decision_reason=None,
       decided_at=utc_now(),
+      decider_signed_in=True,
     ),
   )
-  return await store._read_executable_binding_for_executor(
-    job_id="job-original",
-    tool_call_id=request.tool_call_id,
-    nonce="nonce-original",
-    tenant_storage_id="alice",
-  )
+  return await store._read_executable_binding_for_executor(approval_id=request.approval_id, job_id="job-original",
+  tool_call_id=request.tool_call_id,
+  nonce="nonce-original",
+  tenant_storage_id="alice",)
 
 
 def test_original_call_claim_is_atomic_across_independent_store_connections(
@@ -928,12 +952,10 @@ def test_pending_and_stale_decision_claims_do_not_burn_original_attempt(
   async def case() -> None:
     store = SQLiteApprovalStore(tmp_path / "approvals.sqlite3")
     request, _ = await _persist_binding(store)
-    binding, pending = await store._read_executable_binding_for_executor(
-      job_id="job-original",
-      tool_call_id=request.tool_call_id,
-      nonce="nonce-original",
-      tenant_storage_id="alice",
-    )
+    binding, pending = await store._read_executable_binding_for_executor(approval_id=request.approval_id, job_id="job-original",
+    tool_call_id=request.tool_call_id,
+    nonce="nonce-original",
+    tenant_storage_id="alice",)
     with pytest.raises(ApprovalExecutableBindingError) as pending_error:
       await store._claim_executable_binding_for_executor(
         binding=binding,
@@ -941,10 +963,18 @@ def test_pending_and_stale_decision_claims_do_not_burn_original_attempt(
         claim_token="token-pending",
       )
     assert pending_error.value.code == "decision_mismatch"
-    approved = await store.transition_state(
-      request.approval_id, "approved",
-      expected_state_version=pending.state_version,
-      decider_id="alice",
+    approved = await store.record_vote(
+      request.approval_id,
+      ApprovalVote(
+        vote_id="vote-original",
+        approval_id=request.approval_id,
+        decider_id="alice",
+        decider_role=None,
+        decision="approved",
+        decision_reason=None,
+        decided_at=utc_now(),
+        decider_signed_in=True,
+      ),
     )
     with pytest.raises(ApprovalExecutableBindingError) as stale_error:
       await store._claim_executable_binding_for_executor(
@@ -1208,14 +1238,13 @@ def test_claimed_result_completes_after_expiry_clock_without_changing_approval(
         decision="approved",
         decision_reason=None,
         decided_at=clock,
+        decider_signed_in=True,
       ),
     )
-    binding, decision = await store._read_executable_binding_for_executor(
-      job_id="job-original",
-      tool_call_id=request.tool_call_id,
-      nonce="nonce-original",
-      tenant_storage_id="alice",
-    )
+    binding, decision = await store._read_executable_binding_for_executor(approval_id=request.approval_id, job_id="job-original",
+    tool_call_id=request.tool_call_id,
+    nonce="nonce-original",
+    tenant_storage_id="alice",)
     assert decision.expires_at == expires_at
     assert clock < expires_at
     assert await store._claim_executable_binding_for_executor(
@@ -1336,13 +1365,15 @@ async def _root_turn_arguments(
   }
 
 
-def _open_approval_store_at_schema_barrier(
+def _open_approval_store_holding_schema(
   path: str,
-  barrier: ProcessBarrier,
+  reached: Any,
+  first_inside: Any,
+  release_first: Any,
 ) -> None:
   real_connect = sqlite3.connect
 
-  class BarrierConnection(sqlite3.Connection):
+  class HoldingConnection(sqlite3.Connection):
     _started_schema_transaction = False
 
     def execute(
@@ -1353,13 +1384,18 @@ def _open_approval_store_at_schema_barrier(
     ) -> sqlite3.Cursor:
       if sql == "BEGIN IMMEDIATE" and not self._started_schema_transaction:
         self._started_schema_transaction = True
-        # Before the fix, both openers have already read the obsolete schema.
-        # With the fix, SQLite serializes their schema reads after this barrier.
-        barrier.wait(timeout=20)
+        with reached.get_lock():
+          reached.value += 1
+          first = reached.value == 1
+        if first:
+          # Hold the first opener inside its schema transaction.
+          first_inside.set()
+          if not release_first.wait(20):
+            raise TimeoutError("schema holder was never released")
       return super().execute(sql, parameters)
 
   def connect(*args: Any, **kwargs: Any) -> sqlite3.Connection:
-    return real_connect(*args, factory=BarrierConnection, **kwargs)
+    return real_connect(*args, factory=HoldingConnection, **kwargs)
 
   with pytest.MonkeyPatch.context() as patch:
     patch.setattr(sqlite3, "connect", connect)
@@ -1390,25 +1426,37 @@ def test_concurrent_process_opens_serialize_root_turn_schema_migrations(
   # This fcntl-backed store is POSIX-only. Fork also avoids pickling pytest's
   # importlib-loaded test module; setup has closed its SQLite connection.
   context = multiprocessing.get_context("fork")
-  barrier = context.Barrier(2)
-  workers = [
-    context.Process(
-      target=_open_approval_store_at_schema_barrier,
-      args=(str(path), barrier),
+  reached = context.Value("i", 0)
+  first_inside = context.Event()
+  release_first = context.Event()
+
+  def worker() -> Any:
+    return context.Process(
+      target=_open_approval_store_holding_schema,
+      args=(str(path), reached, first_inside, release_first),
     )
-    for _ in range(2)
-  ]
-  for worker in workers:
-    worker.start()
+
+  workers = [worker(), worker()]
   try:
-    for worker in workers:
-      worker.join(30)
-    assert [worker.exitcode for worker in workers] == [0, 0]
+    workers[0].start()
+    assert first_inside.wait(20)
+    workers[1].start()
+    # The second opener waits for the store's custody while the first is in
+    # its schema transaction: it never starts one of its own meanwhile.
+    workers[1].join(1.0)
+    assert workers[1].is_alive()
+    assert reached.value == 1
+    release_first.set()
+    for process in workers:
+      process.join(30)
+    assert [process.exitcode for process in workers] == [0, 0]
+    assert reached.value == 2
   finally:
-    for worker in workers:
-      if worker.is_alive():
-        worker.terminate()
-      worker.join(10)
+    release_first.set()
+    for process in workers:
+      if process.is_alive():
+        process.terminate()
+      process.join(10)
 
   async def case() -> None:
     reopened = SQLiteApprovalStore(path)
@@ -1424,6 +1472,113 @@ def test_concurrent_process_opens_serialize_root_turn_schema_migrations(
     assert record.selection_provenance_json == "null"
 
   asyncio.run(case())
+
+
+def test_an_open_past_the_custody_bound_is_a_named_refusal(
+  tmp_path: Path,
+  monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  from agent_gateway import approval_store
+
+  path = tmp_path / "approvals.sqlite3"
+  store = SQLiteApprovalStore(path)
+  monkeypatch.setattr(approval_store, "_CUSTODY_WAIT_SECONDS", 0.05)
+  holder = os.open(tmp_path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+  try:
+    # Another opener holds the ledger's custody (its schema init, say).
+    fcntl.flock(holder, fcntl.LOCK_EX)
+    with pytest.raises(approval_store.ApprovalLedgerUnavailable, match="approval ledger busy"):
+      with store._connection():
+        pass
+    with pytest.raises(approval_store.ApprovalLedgerUnavailable, match="approval ledger busy"):
+      SQLiteApprovalStore(path)
+  finally:
+    os.close(holder)
+  with store._connection() as conn:
+    assert conn.execute("SELECT count(*) FROM approval_requests").fetchone()[0] == 0
+
+
+def test_an_open_against_a_writer_held_past_sqlites_wait_is_a_named_refusal(
+  tmp_path: Path,
+  monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  from agent_gateway import approval_store
+
+  path = tmp_path / "approvals.sqlite3"
+  store = SQLiteApprovalStore(path)
+  monkeypatch.setattr(approval_store, "_SQLITE_BUSY_TIMEOUT_SECONDS", 0.05)
+  with store._connection() as writer:
+    # Another opener's write transaction, held outside the custody lock.
+    writer.execute("BEGIN IMMEDIATE")
+    with pytest.raises(approval_store.ApprovalLedgerUnavailable, match="approval ledger busy"):
+      SQLiteApprovalStore(path)
+    writer.execute("ROLLBACK")
+  with store._connection() as conn:
+    assert conn.execute("SELECT count(*) FROM approval_requests").fetchone()[0] == 0
+
+
+def test_an_ordinary_operation_on_a_busy_ledger_is_the_typed_retryable_refusal(
+  tmp_path: Path,
+  monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  from agent_gateway import approval_store
+
+  path = tmp_path / "approvals.sqlite3"
+  store = SQLiteApprovalStore(path)
+  monkeypatch.setattr(approval_store, "_SQLITE_BUSY_TIMEOUT_SECONDS", 0.05)
+  request = build_approval_request(
+    tool_call_id="call-busy-1",
+    tool_name="file_write",
+    tool_class="external_write",
+    tool_args_redacted={"path": "report.xlsx"},
+    args_hash=sha256_args({"path": "report.xlsx"}),
+    run_context=RunContext(
+      user_id="alice",
+      request_id="req-busy",
+      session_id="sess-busy",
+      run_id="run-busy",
+      tenant_id="tenant-1",
+      registry_scope=RegistryScope('run', 'test-run', '/tmp/test-store'),
+    ),
+    state="pending_user",
+  )
+
+  async def case() -> None:
+    # Another connection holds the ledger's write lock, outside the store.
+    holder = sqlite3.connect(path, isolation_level=None)
+    try:
+      holder.execute("BEGIN IMMEDIATE")
+      for refused in (
+        store.autonomous_approval_delivery_high_water(),
+        store.create(request),
+      ):
+        with pytest.raises(
+          approval_store.ApprovalLedgerUnavailable, match="approval ledger busy",
+        ) as raised:
+          await refused
+        assert raised.value.retryable is True
+        assert isinstance(raised.value.__cause__, sqlite3.OperationalError)
+    finally:
+      holder.close()
+    # The refusal was not a failure of the ledger: the same calls succeed once it is free.
+    assert await store.autonomous_approval_delivery_high_water() == 0
+    await store.create(request)
+    stored = await store.get(request.approval_id)
+    assert stored is not None and stored.approval_id == request.approval_id
+
+  asyncio.run(case())
+
+
+def test_a_ledger_refusal_that_is_not_busy_is_not_retryable(tmp_path: Path) -> None:
+  from agent_gateway import approval_store
+
+  path = tmp_path / "approvals.sqlite3"
+  store = SQLiteApprovalStore(path)
+  path.rename(tmp_path / "moved.sqlite3")
+  with pytest.raises(approval_store.ApprovalLedgerUnavailable) as raised:
+    with store._connection():
+      pass
+  assert raised.value.retryable is False
 
 
 @pytest.mark.parametrize(
@@ -1567,7 +1722,9 @@ def test_released_root_turn_schema_migrates_and_accepts_new_records(
           assert migrated["snapshot_digest"] != old_digest
         for key, value in expected.items():
           assert migrated[key] == value
-        assert migrated["executable_refs_json"] == retained["executable_refs_json"]
+        assert approval_store_rows.identity_json_loads(migrated["executable_refs_json"]) == [
+          {"approval_id": request.approval_id, "tool_call_id": request.tool_call_id, "nonce": "nonce-original"},
+        ]
     if with_row and not unverified:
       record = await reopened._read_root_turn_for_executor(
         job_id=arguments["job_id"], turn_id=arguments["turn_id"], tenant_storage_id="alice",
@@ -1646,11 +1803,9 @@ def test_root_turn_replay_preserves_creation_time_and_attached_call(
     arguments = await _root_turn_arguments(store)
     await store.record_root_turn(**arguments)
     request, _ = await _persist_binding(store)
-    await store.link_root_turn_executable_binding(
-      job_id="job-original", turn_id="turn-original",
-      tool_call_id=request.tool_call_id, nonce="nonce-original",
-      tenant_storage_id="alice",
-    )
+    await store.link_root_turn_executable_binding(approval_id=request.approval_id, job_id="job-original", turn_id="turn-original",
+    tool_call_id=request.tool_call_id, nonce="nonce-original",
+    tenant_storage_id="alice",)
     before = await store._read_root_turn_for_executor(
       job_id="job-original", turn_id="turn-original", tenant_storage_id="alice",
     )
@@ -1721,17 +1876,13 @@ def test_root_turn_approval_locator_derives_exact_cold_binding_and_turn(
     assert await store._locate_root_turn_for_approval(
       approval_id=request.approval_id, tenant_storage_id="alice",
     ) is None
-    await store.link_root_turn_executable_binding(
-      job_id="job-original", turn_id="turn-original",
-      tool_call_id=request.tool_call_id, nonce="nonce-original",
-      tenant_storage_id="alice",
-    )
+    await store.link_root_turn_executable_binding(approval_id=request.approval_id, job_id="job-original", turn_id="turn-original",
+    tool_call_id=request.tool_call_id, nonce="nonce-original",
+    tenant_storage_id="alice",)
     reopened = SQLiteApprovalStore(path)
-    await reopened.link_root_turn_executable_binding(
-      job_id="job-original", turn_id="turn-original",
-      tool_call_id=request.tool_call_id, nonce="nonce-original",
-      tenant_storage_id="alice",
-    )
+    await reopened.link_root_turn_executable_binding(approval_id=request.approval_id, job_id="job-original", turn_id="turn-original",
+    tool_call_id=request.tool_call_id, nonce="nonce-original",
+    tenant_storage_id="alice",)
     assert await reopened._locate_root_turn_for_approval(
       approval_id=request.approval_id, tenant_storage_id="alice",
     ) == ("job-original", request.tool_call_id, "nonce-original", "turn-original")
@@ -1744,11 +1895,9 @@ def test_root_turn_approval_locator_derives_exact_cold_binding_and_turn(
       approval_id="absent", tenant_storage_id="alice",
     ) is None
     with pytest.raises(RootTurnRecordError) as conflict:
-      await reopened.link_root_turn_executable_binding(
-        job_id="job-original", turn_id="turn-second",
-        tool_call_id=request.tool_call_id, nonce="nonce-original",
-        tenant_storage_id="alice",
-      )
+      await reopened.link_root_turn_executable_binding(approval_id=request.approval_id, job_id="job-original", turn_id="turn-second",
+      tool_call_id=request.tool_call_id, nonce="nonce-original",
+      tenant_storage_id="alice",)
     assert conflict.value.code == "turn_link_mismatch"
     public = await reopened.get(request.approval_id)
     assert public is not None
@@ -1776,10 +1925,8 @@ def test_root_turn_link_cannot_adopt_other_tenant_or_nonce(
     await store.record_root_turn(**await _root_turn_arguments(store))
     request, _ = await _persist_binding(store)
     with pytest.raises((RootTurnRecordError, ApprovalExecutableBindingError)) as error:
-      await store.link_root_turn_executable_binding(
-        job_id="job-original", turn_id="turn-original",
-        tool_call_id=request.tool_call_id, nonce=nonce, tenant_storage_id=tenant,
-      )
+      await store.link_root_turn_executable_binding(approval_id=request.approval_id, job_id="job-original", turn_id="turn-original",
+      tool_call_id=request.tool_call_id, nonce=nonce, tenant_storage_id=tenant,)
     assert error.value.code == code
     assert await store._locate_root_turn_for_approval(
       approval_id=request.approval_id, tenant_storage_id="alice",
@@ -1888,18 +2035,14 @@ def test_existing_approval_store_gains_root_tables_without_rebinding_calls(
       conn.execute("DROP TABLE approval_root_turns")
       conn.execute("DROP TABLE approval_policy_generations")
     reopened = SQLiteApprovalStore(path)
-    binding, decision = await reopened._read_executable_binding_for_executor(
-      job_id="job-original", tool_call_id=request.tool_call_id,
-      nonce="nonce-original", tenant_storage_id="alice",
-    )
+    binding, decision = await reopened._read_executable_binding_for_executor(approval_id=request.approval_id, job_id="job-original", tool_call_id=request.tool_call_id,
+    nonce="nonce-original", tenant_storage_id="alice",)
     assert binding.prepared_input == prepared.prepared_input
     assert decision.approval_id == request.approval_id
     await reopened.record_root_turn(**await _root_turn_arguments(reopened))
-    await reopened.link_root_turn_executable_binding(
-      job_id="job-original", turn_id="turn-original",
-      tool_call_id=request.tool_call_id, nonce="nonce-original",
-      tenant_storage_id="alice",
-    )
+    await reopened.link_root_turn_executable_binding(approval_id=request.approval_id, job_id="job-original", turn_id="turn-original",
+    tool_call_id=request.tool_call_id, nonce="nonce-original",
+    tenant_storage_id="alice",)
     cold = SQLiteApprovalStore(path)
     assert await cold._locate_root_turn_for_approval(
       approval_id=request.approval_id, tenant_storage_id="alice",
@@ -1924,11 +2067,9 @@ def test_safe_approval_locator_cold_reads_original_native_call_without_private_p
       arguments = await _root_turn_arguments(store)
       await store.record_root_turn(**arguments)
       await store.record_root_turn(**{**arguments, "turn_id": "turn-unrelated"})
-      await store.link_root_turn_executable_binding(
-        job_id="job-original", turn_id="turn-original",
-        tool_call_id=request.tool_call_id, nonce="nonce-original",
-        tenant_storage_id="alice",
-      )
+      await store.link_root_turn_executable_binding(approval_id=request.approval_id, job_id="job-original", turn_id="turn-original",
+      tool_call_id=request.tool_call_id, nonce="nonce-original",
+      tenant_storage_id="alice",)
     reopened = SQLiteApprovalStore(path)
     locator = await reopened.locate_request(
       approval_id=request.approval_id, tenant_storage_id="alice",
@@ -1940,6 +2081,7 @@ def test_safe_approval_locator_cold_reads_original_native_call_without_private_p
       "job_id": "job-original",
       "root_turn_id": "turn-original" if root_linked else None,
       "executable_binding_state": "captured",
+      "continuation_refusal": None,
     }
     decision_lookup = await reopened._locate_request_for_decision(
       tenant_storage_id="alice", tool_call_id=request.tool_call_id,
@@ -1953,14 +2095,15 @@ def test_safe_approval_locator_cold_reads_original_native_call_without_private_p
     assert await reopened._locate_request_for_decision(
       tenant_storage_id="alice", approval_id=request.approval_id,
     ) == decision_lookup
-    assert await reopened._locate_request_for_decision(
-      tenant_storage_id="alice", tool_call_id=request.tool_call_id,
-      nonce="replacement-nonce",
-    ) is None
-    assert await reopened._locate_request_for_decision(
-      tenant_storage_id="alice", tool_call_id="replacement-call",
-      nonce="nonce-original",
-    ) is None
+    for tool_call_id, nonce, code in (
+      (request.tool_call_id, "replacement-nonce", "unknown_nonce"),
+      ("replacement-call", "nonce-original", "call_identity_mismatch"),
+    ):
+      with pytest.raises(ApprovalExecutableBindingError) as error:
+        await reopened._locate_request_for_decision(
+          tenant_storage_id="alice", tool_call_id=tool_call_id, nonce=nonce,
+        )
+      assert error.value.code == code
     assert await reopened._locate_request_for_decision(
       tenant_storage_id="alice", approval_id="replacement-approval",
       tool_call_id=request.tool_call_id, nonce="nonce-original",
@@ -1969,18 +2112,18 @@ def test_safe_approval_locator_cold_reads_original_native_call_without_private_p
       assert await reopened.locate_request(
         approval_id=request.approval_id, tenant_storage_id=other_tenant,
       ) is None
-      assert await reopened._locate_request_for_decision(
-        tenant_storage_id=other_tenant, tool_call_id=request.tool_call_id,
-        nonce="nonce-original",
-      ) is None
+      with pytest.raises(ApprovalExecutableBindingError) as error:
+        await reopened._locate_request_for_decision(
+          tenant_storage_id=other_tenant, tool_call_id=request.tool_call_id,
+          nonce="nonce-original",
+        )
+      assert error.value.code == "unknown_nonce"
     assert await reopened.locate_request(
       approval_id="absent", tenant_storage_id="alice",
     ) is None
     assert locator.job_id == "job-original"
-    binding, original_request = await reopened._read_executable_binding_for_executor(
-      job_id=locator.job_id, tool_call_id=locator.tool_call_id,
-      nonce="nonce-original", tenant_storage_id="alice",
-    )
+    binding, original_request = await reopened._read_executable_binding_for_executor(approval_id=request.approval_id, job_id=locator.job_id, tool_call_id=locator.tool_call_id,
+    nonce="nonce-original", tenant_storage_id="alice",)
     assert binding.prepared_input == prepared.prepared_input
     assert binding.credential_generation_ref == "grant-generation-original"
     assert original_request.approval_id == request.approval_id
@@ -2018,11 +2161,9 @@ def test_safe_approval_locator_missing_capture_is_not_restorable_without_invente
     arguments = await _root_turn_arguments(store)
     await store.record_root_turn(**arguments)
     if root_linked:
-      await store.link_root_turn_executable_binding(
-        job_id="job-original", turn_id="turn-original",
-        tool_call_id=request.tool_call_id, nonce="nonce-sdk-original",
-        tenant_storage_id="alice",
-      )
+      await store.link_root_turn_executable_binding(approval_id=request.approval_id, job_id="job-original", turn_id="turn-original",
+      tool_call_id=request.tool_call_id, nonce="nonce-sdk-original",
+      tenant_storage_id="alice",)
     reopened = SQLiteApprovalStore(path)
     locator = await reopened.locate_request(
       approval_id=request.approval_id, tenant_storage_id="alice",
@@ -2034,6 +2175,7 @@ def test_safe_approval_locator_missing_capture_is_not_restorable_without_invente
       "job_id": "job-original" if root_linked else None,
       "root_turn_id": "turn-original" if root_linked else None,
       "executable_binding_state": "not_restorable",
+      "continuation_refusal": None,
     }
     decision_lookup = await reopened._locate_request_for_decision(
       tenant_storage_id="alice", approval_id=request.approval_id,
@@ -2043,15 +2185,16 @@ def test_safe_approval_locator_missing_capture_is_not_restorable_without_invente
     assert _approval_request_to_dict(durable_request) == _approval_request_to_dict(request)
     assert decision_locator == locator
     assert original_nonce == ("nonce-sdk-original" if root_linked else None)
-    chat_lookup = await reopened._locate_request_for_decision(
-      tenant_storage_id="alice", tool_call_id=request.tool_call_id,
-      nonce="nonce-sdk-original",
-    )
-    assert chat_lookup == (decision_lookup if root_linked else None)
-    assert await reopened._locate_request_for_decision(
-      tenant_storage_id="alice", tool_call_id=request.tool_call_id,
-      nonce="replacement-nonce",
-    ) is None
+    if root_linked:
+      assert await reopened._locate_request_for_decision(
+        tenant_storage_id="alice", tool_call_id=request.tool_call_id, nonce="nonce-sdk-original",
+      ) == decision_lookup
+    for missing_nonce in ("replacement-nonce",) if root_linked else ("replacement-nonce", "nonce-sdk-original"):
+      with pytest.raises(ApprovalExecutableBindingError) as error:
+        await reopened._locate_request_for_decision(
+          tenant_storage_id="alice", tool_call_id=request.tool_call_id, nonce=missing_nonce,
+        )
+      assert error.value.code == "unknown_nonce"
     assert await reopened._locate_request_for_decision(
       tenant_storage_id="bob", approval_id=request.approval_id,
     ) is None
@@ -2059,10 +2202,8 @@ def test_safe_approval_locator_missing_capture_is_not_restorable_without_invente
       approval_id=request.approval_id, tenant_storage_id="bob",
     ) is None
     with pytest.raises(ApprovalExecutableBindingError) as missing:
-      await reopened._read_executable_binding_for_executor(
-        job_id="job-original", tool_call_id=request.tool_call_id,
-        nonce="nonce-sdk-original", tenant_storage_id="alice",
-      )
+      await reopened._read_executable_binding_for_executor(approval_id=request.approval_id, job_id="job-original", tool_call_id=request.tool_call_id,
+      nonce="nonce-sdk-original", tenant_storage_id="alice",)
     assert missing.value.code == "missing_binding"
     public = await reopened.get(request.approval_id)
     assert public is not None
@@ -2074,10 +2215,10 @@ def test_safe_approval_locator_missing_capture_is_not_restorable_without_invente
   asyncio.run(case())
 
 
-def test_approval_store_get_and_get_by_tool_call_id_are_owner_scoped(
+def test_approval_store_get_and_get_for_run_are_owner_scoped(
   tmp_path: Path,
 ) -> None:
-  """Owner B gets None from get and get_by_tool_call_id for Owner A's approval."""
+  """Owner B gets None from get and get_for_run for Owner A's approval; another run gets None from get_for_run."""
   async def case() -> None:
     store = SQLiteApprovalStore(tmp_path / "owner-scoped.sqlite3")
     request = build_approval_request(
@@ -2102,19 +2243,366 @@ def test_approval_store_get_and_get_by_tool_call_id_are_owner_scoped(
     record = await store.get(request.approval_id, owner_user_id="alice")
     assert record is not None
     assert record.approval_id == request.approval_id
-    by_call = await store.get_by_tool_call_id(
-      request.tool_call_id, owner_user_id="alice"
+    own_run = await store.get_for_run(
+      request.approval_id, owner_user_id="alice", request_id="req-1",
     )
-    assert by_call is not None
-    assert by_call.approval_id == request.approval_id
+    assert own_run is not None
+    assert own_run.approval_id == request.approval_id
 
-    # Owner B gets None for Owner A's approval:
+    # Owner B gets None for Owner A's approval, and so does another run of Owner A:
     assert await store.get(request.approval_id, owner_user_id="bob") is None
-    assert (
-      await store.get_by_tool_call_id(
-        request.tool_call_id, owner_user_id="bob"
+    assert await store.get_for_run(
+      request.approval_id, owner_user_id="bob", request_id="req-1",
+    ) is None
+    assert await store.get_for_run(
+      request.approval_id, owner_user_id="alice", request_id="req-2",
+    ) is None
+
+  asyncio.run(case())
+
+
+@pytest.mark.parametrize("provider_id", ["call_0", ""])
+@pytest.mark.parametrize("writer", ["record_executable_binding", "park_executable_binding"])
+def test_repeated_provider_ids_execute_only_their_own_approved_bytes(
+  tmp_path: Path, provider_id: str, writer: str,
+) -> None:
+  async def case() -> None:
+    store = SQLiteApprovalStore(tmp_path / "asks.sqlite3")
+    source, prepared = await _persist_binding(store)
+    roots = await _root_turn_arguments(store)
+    await store.record_root_turn(**roots)
+    requests = []
+    for index in range(2):
+      prepared = PreparedToolCall({"value": index}, exact_backend="remote")
+      request = replace(
+        source, approval_id=f"ask-{index}", approval_chain_id=f"chain-{index}",
+        tool_call_id=provider_id,
+        args_hash=sha256_args(prepared.materialize_input()), tool_args_redacted={"value": index},
       )
-      is None
+      requests.append(request)
+      await store.create(request)
+      await getattr(store, writer)(**{
+        **_binding_arguments(request, prepared), "nonce": f"nonce-{index}",
+      })
+      await store.link_root_turn_executable_binding(
+        approval_id=request.approval_id, job_id="job-original", turn_id="turn-original",
+        tool_call_id=provider_id, nonce=f"nonce-{index}", tenant_storage_id="alice",
+      )
+    for index, request in enumerate(requests):
+      located = await store._locate_request_for_decision(
+        tenant_storage_id="alice", tool_call_id=provider_id, nonce=f"nonce-{index}",
+      )
+      assert located is not None and located[0].approval_id == request.approval_id
+      approved = await store.record_vote(
+        request.approval_id,
+        ApprovalVote(
+          vote_id=f"vote-{index}",
+          approval_id=request.approval_id,
+          decider_id="alice",
+          decider_role=None,
+          decision="approved",
+          decision_reason=None,
+          decided_at=utc_now(),
+          decider_signed_in=True,
+        ),
+      )
+      binding, decision = await store._read_executable_binding_for_executor(
+        approval_id=request.approval_id, job_id="job-original", tool_call_id=provider_id,
+        nonce=f"nonce-{index}", tenant_storage_id="alice",
+      )
+      assert decision.approval_id == binding.approval_id == request.approval_id
+      assert binding.prepared_input == {"value": index}
+      assert approved is not None
+      assert await store._claim_executable_binding_for_executor(
+        binding=binding, decision_state_version=decision.state_version, claim_token=f"claim-{index}",
+      ) is None
+      result = ({"result": index}, None)
+      await store._complete_executable_binding_for_executor(
+        binding=binding, decision_state_version=decision.state_version,
+        claim_token=f"claim-{index}", tool_result=result,
+      )
+      assert await store._claim_executable_binding_for_executor(
+        binding=binding, decision_state_version=decision.state_version, claim_token="retry",
+      ) == result
+      with pytest.raises(ApprovalExecutableBindingError) as stale:
+        await store._read_executable_binding_for_executor(
+          approval_id=request.approval_id, job_id="job-original", tool_call_id=provider_id,
+          nonce=f"nonce-{1-index}", tenant_storage_id="alice",
+        )
+      assert stale.value.code == "nonce_mismatch"
+    record = await store._read_root_turn_for_executor(job_id="job-original", turn_id="turn-original", tenant_storage_id="alice",)
+    assert record is not None
+    assert {ref.approval_id for ref in record.executable_refs} == {r.approval_id for r in requests}
+
+  asyncio.run(case())
+
+
+@pytest.mark.parametrize("claimed", [False, True])
+def test_explicit_generation_reissue_moves_only_unclaimed_predecessor_bytes(
+  tmp_path: Path, claimed: bool,
+) -> None:
+  async def case() -> None:
+    store = SQLiteApprovalStore(tmp_path / "reissue.sqlite3")
+    request, _ = await _persist_binding(store)
+    await store.record_root_turn(**await _root_turn_arguments(store))
+    await store.link_root_turn_executable_binding(
+      approval_id=request.approval_id, job_id="job-original", turn_id="turn-original",
+      tool_call_id=request.tool_call_id, nonce="nonce-original", tenant_storage_id="alice",
     )
+    if claimed:
+      await store.record_vote(
+        request.approval_id,
+        ApprovalVote(
+          vote_id="vote-original",
+          approval_id=request.approval_id,
+          decider_id="alice",
+          decider_role=None,
+          decision="approved",
+          decision_reason=None,
+          decided_at=utc_now(),
+          decider_signed_in=True,
+        ),
+      )
+      binding, decision = await store._read_executable_binding_for_executor(
+        approval_id=request.approval_id, job_id="job-original", tool_call_id=request.tool_call_id,
+        nonce="nonce-original", tenant_storage_id="alice",
+      )
+      await store._claim_executable_binding_for_executor(
+        binding=binding, decision_state_version=decision.state_version, claim_token="claimed-original",
+      )
+    with store._connection() as conn:
+      before = dict(conn.execute(
+        "SELECT * FROM approval_executable_bindings WHERE approval_id = ?", (request.approval_id,),
+      ).fetchone())
+    generation = await store.record_policy_generation(
+      policy_id="new-policy", policy_version="2", policy_bundle_hash="b" * 64,
+    )
+    async def reissue():
+      return await store.reissue_parked_approval(
+        approval_id=request.approval_id, job_id="job-original", tool_call_id=request.tool_call_id,
+        nonce="nonce-original", turn_id="turn-original", tenant_storage_id="alice", generation=generation,
+      )
+    if claimed:
+      with pytest.raises(ApprovalExecutableBindingError):
+        await reissue()
+      predecessor = await store.get(request.approval_id)
+      assert predecessor is not None and predecessor.state == "approved"
+    else:
+      successor, nonce, turn, created = await reissue()
+      assert created and successor.approval_id != request.approval_id
+      assert nonce != "nonce-original" and turn != "turn-original"
+      assert successor.parent_approval_id == request.approval_id
+      with store._connection() as conn:
+        copied = conn.execute(
+          "SELECT * FROM approval_executable_bindings WHERE approval_id = ?", (successor.approval_id,),
+        ).fetchone()
+        assert copied is not None
+        for key in ("prepared_input_json", "dispatch_context_json", "exact_backend", "credential_generation_ref", "request_args_hash"):
+          assert copied[key] == before[key]
+      predecessor = await store.get(request.approval_id)
+      assert predecessor is not None and predecessor.state == "expired"
+      assert await reissue() == (successor, nonce, turn, False)
+    with store._connection() as conn:
+      remaining = conn.execute(
+        "SELECT * FROM approval_executable_bindings WHERE approval_id = ?", (request.approval_id,),
+      ).fetchone()
+      if claimed:
+        assert remaining is not None and dict(remaining) == before
+      else:
+        assert remaining is None
+
+  asyncio.run(case())
+
+
+def _restore_legacy_binding_schema(store: SQLiteApprovalStore) -> None:
+  with store._connection() as conn:
+    schema = conn.execute(
+      "SELECT sql FROM sqlite_master WHERE name = 'approval_executable_bindings'"
+    ).fetchone()["sql"]
+    columns = schema.split("(", 1)[1].replace("UNIQUE(nonce)", "UNIQUE(job_id, tool_call_id)")
+    conn.execute("CREATE TABLE legacy_bindings (" + columns)
+    conn.execute("INSERT INTO legacy_bindings SELECT * FROM approval_executable_bindings")
+    conn.execute("DROP TABLE approval_executable_bindings")
+    conn.execute("ALTER TABLE legacy_bindings RENAME TO approval_executable_bindings")
+    conn.commit()
+
+
+def test_legacy_bound_refs_gain_ask_identity_and_unbound_refs_match_nothing(tmp_path: Path) -> None:
+  async def case() -> None:
+    path = tmp_path / "legacy.sqlite3"
+    store = SQLiteApprovalStore(path)
+    request, prepared = await _persist_binding(store)
+    await store.record_root_turn(**await _root_turn_arguments(store))
+    orphan = replace(request, approval_id="unbound-ask", approval_chain_id="unbound-chain")
+    await store.create(orphan)
+    with store._connection() as conn:
+      conn.execute(
+        "UPDATE approval_root_turns SET executable_refs_json = ?",
+        (approval_store_rows.identity_json_dumps([
+          {"tool_call_id": request.tool_call_id, "nonce": "nonce-original"},
+          {"tool_call_id": orphan.tool_call_id, "nonce": "nonce-unbound"},
+        ]),),
+      )
+      conn.commit()
+    _restore_legacy_binding_schema(store)
+    reopened = SQLiteApprovalStore(path)
+    root = await reopened._read_root_turn_for_executor(job_id="job-original", turn_id="turn-original", tenant_storage_id="alice",)
+    assert root is not None
+    assert [ref.approval_id for ref in root.executable_refs] == [request.approval_id, None]
+    locator = await reopened.locate_request(approval_id=orphan.approval_id, tenant_storage_id="alice")
+    assert locator is not None and locator.executable_binding_state == "not_restorable"
+    assert locator.root_turn_id is None
+    from agent_gateway.approval_continuation import ApprovalContinuationOwner, RootContinueOutcome, RootContinueRequest
+    outcome = await ApprovalContinuationOwner.locate_root_turn(
+      approval_store=reopened,
+      request=RootContinueRequest(orphan.approval_id, "alice"),
+      undelivered=lambda status, **fields: RootContinueOutcome(status, **fields),
+    )
+    assert isinstance(outcome, RootContinueOutcome) and outcome.status == "not_restorable"
+    with pytest.raises(ApprovalExecutableBindingError) as missing:
+      await reopened._locate_request_for_decision(
+        tenant_storage_id="alice", tool_call_id=orphan.tool_call_id, nonce="nonce-unbound",
+      )
+    assert missing.value.code == "unknown_nonce"
+    await reopened.record_executable_binding(**{
+      **_binding_arguments(orphan, prepared), "nonce": "new-nonce",
+    })
+    assert len(_binding_identities(reopened)) == 2
+
+  asyncio.run(case())
+
+
+def test_legacy_missing_request_refuses_without_changing_database_bytes(tmp_path: Path) -> None:
+  from agent_gateway.approval_store import ApprovalLedgerMigrationRefused
+
+  async def case() -> None:
+    path = tmp_path / "invalid-legacy.sqlite3"
+    store = SQLiteApprovalStore(path)
+    request, _ = await _persist_binding(store)
+    _restore_legacy_binding_schema(store)
+    with closing(sqlite3.connect(path)) as conn:
+      conn.execute("PRAGMA foreign_keys = OFF")
+      conn.execute("DELETE FROM approval_requests WHERE approval_id = ?", (request.approval_id,))
+      conn.execute("DROP INDEX idx_approval_requests_state_expires")
+      conn.commit()
+    with closing(sqlite3.connect(path)) as conn:
+      conn.execute("PRAGMA journal_mode = DELETE")
+    before = path.read_bytes()
+    with pytest.raises(ApprovalLedgerMigrationRefused) as refused:
+      SQLiteApprovalStore(path)
+    assert refused.value.table == "approval_executable_bindings"
+    assert refused.value.key == request.approval_id
+    assert path.read_bytes() == before
+
+  asyncio.run(case())
+
+
+@pytest.mark.parametrize("same_args", [False, True])
+def test_prepared_changes_with_repeated_call_ids_are_distinct_asks(
+  tmp_path: Path, same_args: bool,
+) -> None:
+  import hashlib
+  from agent_gateway.prepared_business_model_store import PreparedBusinessModelChange, PreparedBusinessModelLifecycle
+
+  async def case() -> None:
+    store = SQLiteApprovalStore(tmp_path / "prepared.sqlite3")
+    payload = b'{"change_set_id":"model-change"}'
+    asks = []
+    for index in range(2):
+      args = {"company": "AAPL" if same_args or index == 0 else "MSFT"}
+      request = build_approval_request(
+        tool_call_id="call_0", tool_name="build_model", tool_class="state_write",
+        tool_args_redacted=args, args_hash=sha256_args(args),
+        run_context=RunContext(
+          user_id="alice", request_id="one-turn", session_id="one-session", run_id="one-run",
+          registry_scope=RegistryScope("run", "test-run", "/tmp/test-store"),
+        ),
+        state="pending_user",
+      )
+      record = PreparedBusinessModelChange(
+        schema_version="prepared-business-model-change.v1", caller_kind="research_http",
+        user_scope="alice", idempotency_locator=f"plan-{index}",
+        intent_digest=sha256_args(args), prepared_payload=payload,
+        change_set_id="2" * 64, change_hash="3" * 64, base_vector_hash="4" * 64,
+        prepared_payload_digest=hashlib.sha256(payload).hexdigest(),
+        lifecycle=PreparedBusinessModelLifecycle.PENDING, created_at=request.requested_at.isoformat(),
+        expires_at=None, approval_id=request.approval_id, approval_chain_id=request.approval_chain_id,
+      )
+      stored, plan, created = await store.create_or_get_with_prepared_business_model_change(request, record)
+      assert created and stored.approval_id == request.approval_id == plan.approval_id
+      assert await store.create_or_get_with_prepared_business_model_change(request, record) == (stored, plan, False)
+      asks.append(stored)
+    assert asks[0].approval_id != asks[1].approval_id
+    assert await store.get(asks[0].approval_id) == asks[0]
+
+  asyncio.run(case())
+
+
+def test_a_nonce_cannot_bind_two_asks_and_ambiguous_legacy_refs_refuse(tmp_path: Path) -> None:
+  async def case() -> None:
+    store = SQLiteApprovalStore(tmp_path / "nonces.sqlite3")
+    original, prepared = await _persist_binding(store)
+    other = replace(original, approval_id="other-ask", approval_chain_id="other-chain", session_id="job-original")
+    await store.create(other)
+    with pytest.raises(sqlite3.IntegrityError):
+      await store.record_executable_binding(**_binding_arguments(other, prepared))
+    assert _binding_identities(store) == [
+      (original.approval_id, "job-original", original.tool_call_id, "nonce-original"),
+    ]
+    # Corrupt historical refs cannot make a nonce-only door choose an ask.
+    await store.record_root_turn(**await _root_turn_arguments(store))
+    with store._connection() as conn:
+      conn.execute("UPDATE approval_root_turns SET executable_refs_json = ?", (approval_store_rows.identity_json_dumps([
+        {"approval_id": original.approval_id, "tool_call_id": original.tool_call_id, "nonce": "nonce-original"},
+        {"approval_id": other.approval_id, "tool_call_id": other.tool_call_id, "nonce": "nonce-original"},
+      ]),))
+      conn.commit()
+    with pytest.raises(ApprovalExecutableBindingError) as ambiguous:
+      await store._locate_request_for_decision(
+        tenant_storage_id="alice", tool_call_id=original.tool_call_id, nonce="nonce-original",
+      )
+    assert ambiguous.value.code == "ambiguous_nonce"
+
+  asyncio.run(case())
+
+
+def test_denied_binding_cannot_claim_after_a_fresh_ask_is_approved(tmp_path: Path) -> None:
+  async def case() -> None:
+    store = SQLiteApprovalStore(tmp_path / "denied.sqlite3")
+    original, prepared = await _persist_binding(store)
+    await store.transition_state(original.approval_id, "denied", expected_state_version=original.state_version)
+    denied_binding, denied = await store._read_executable_binding_for_executor(
+      approval_id=original.approval_id, job_id="job-original", tool_call_id=original.tool_call_id,
+      nonce="nonce-original", tenant_storage_id="alice",
+    )
+    fresh = replace(original, approval_id="fresh-ask", approval_chain_id="fresh-chain")
+    await store.create(fresh)
+    await store.park_executable_binding(**{**_binding_arguments(fresh, prepared), "nonce": "fresh-nonce"})
+    await store.record_vote(
+      fresh.approval_id,
+      ApprovalVote(
+        vote_id="vote-fresh",
+        approval_id=fresh.approval_id,
+        decider_id="alice",
+        decider_role=None,
+        decision="approved",
+        decision_reason=None,
+        decided_at=utc_now(),
+        decider_signed_in=True,
+      ),
+    )
+    binding, decision = await store._read_executable_binding_for_executor(
+      approval_id=fresh.approval_id, job_id="job-original", tool_call_id=fresh.tool_call_id,
+      nonce="fresh-nonce", tenant_storage_id="alice",
+    )
+    assert await store._claim_executable_binding_for_executor(
+      binding=binding, decision_state_version=decision.state_version, claim_token="fresh-claim",
+    ) is None
+    with pytest.raises(ApprovalExecutableBindingError) as refused:
+      await store._claim_executable_binding_for_executor(
+        binding=denied_binding, decision_state_version=denied.state_version, claim_token="denied-claim",
+      )
+    assert refused.value.code == "decision_mismatch"
+    assert await store.get(original.approval_id) == denied
 
   asyncio.run(case())

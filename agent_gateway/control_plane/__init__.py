@@ -7,6 +7,7 @@ from fastapi import APIRouter
 from agent_gateway.auth import CredentialsResolver
 from agent_gateway.control_skill_catalog import ControlSkillCatalog
 from agent_gateway.session import AuthManager
+from agent_gateway.tool_settings_store import ToolSettingsStoreFor
 
 from .approvals import build_approvals_router
 from .batches import build_batches_router
@@ -15,9 +16,11 @@ from .health import build_health_router
 from .profiles import build_profiles_router
 from .readable_resources import build_readable_resources_router
 from .runs import build_runs_router
+from .runs_models import PendingApprovalsClose
 from .schedules import OperatorScheduleBackend, build_schedules_router
 from .session import build_session_router
 from .skills import build_skills_router
+from .tool_settings import build_tool_settings_router
 
 
 def create_control_plane_router(
@@ -38,6 +41,7 @@ def create_control_plane_router(
   approval_store: Any | None = None,
   approval_policy: Any | None = None,
   dispatch_scope_validator: Callable[[Any, dict[str, Any]], Any] | None = None,
+  tool_settings_store_for: ToolSettingsStoreFor | None = None,
 ) -> APIRouter:
   router = APIRouter()
   session_router = build_session_router(
@@ -66,7 +70,9 @@ def create_control_plane_router(
     agent_schedule_store_for=agent_schedule_store_for,
     agent_schedule_runner=agent_schedule_runner,
     dispatch_scope_validator=dispatch_scope_validator,
+    profile_names_provider=control_profile_names_provider,
   ))
+  router.include_router(build_tool_settings_router(auth=auth, store_for=tool_settings_store_for))
   router.include_router(build_runs_router(
     auth=auth,
     autonomous_registry=autonomous_registry,
@@ -83,4 +89,4 @@ def create_control_plane_router(
   return router
 
 
-__all__ = ["create_control_plane_router"]
+__all__ = ["PendingApprovalsClose", "create_control_plane_router"]

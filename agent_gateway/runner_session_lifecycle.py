@@ -41,6 +41,9 @@ from .runner_session_events import (
   build_skill_run_started_event as _build_skill_run_started_event,
   build_stream_retry_event as _build_stream_retry_event,
   build_user_message_event as _build_user_message_event,
+  USER_MESSAGE_ORIGIN_CLIENT,
+  USER_MESSAGE_ORIGIN_RUNNER,
+  UserMessageOrigin,
   build_workflow_output_attached_event as _build_workflow_output_attached_event,
   durable_event_payload as _durable_event_payload,
   release_write_lease as _release_write_lease,
@@ -55,13 +58,17 @@ from .skill_lifecycle import (
   drain_owned_lifecycle_task,
 )
 from .skill_completion_wal import (
+  COMPLETION_CLOSED_EFFECT_APPLIED,
   SkillCompletionEffectConflict,
   SkillCompletionWal,
+  SkillCompletionWalBlocked,
   SkillCompletionWalCorruptError,
+  SkillCompletionWorkspaceChanged,
   TopLevelSkillCompletionEffectPlan,
   apply_completion_effect,
   envelope_digest,
   ensure_completion_effect_parent,
+  unsettled_intent_refusal,
 )
 from .run_control import run_control_root
 from .runner_tool_audit import get_tool_risk_value as _get_tool_risk_value
@@ -73,8 +80,10 @@ from .session_recap import terminal_recap_payload
 
 if TYPE_CHECKING:
   from .agent_session_log import AgentSessionLog
+  from .call_row_lane import CallRowReporter
   from .event_log import EventLog
   from hank_model_transport.providers import ModelProvider
+  from hank_model_transport.capability_execution import BoundCapabilityExecution
   from .skill_lifecycle import TopLevelSkillResultPolicy
   from .session import GatewaySession
   from .tool_dispatcher_approval_lifecycle import ApprovalPark
@@ -127,6 +136,10 @@ def _exact_value_match(expected: Any, actual: Any) -> bool:
   return bool(actual == expected)
 
 
+class InputAnswerNotRecorded(RuntimeError):
+  """The owner did not acknowledge the call's durable answer."""
+
+
 class RunnerSessionLifecycleMixin:
   _run_closure_deferred: bool = False
   _terminal_closure_event: Dict[str, Any] | None = None
@@ -147,6 +160,8 @@ class RunnerSessionLifecycleMixin:
   if TYPE_CHECKING:
     _approval_park: ApprovalPark | None
     _agent_session_log: AgentSessionLog | None
+    _call_row_reporter: CallRowReporter | None
+    _capability_execution: BoundCapabilityExecution
     _client_kind: str
     _gateway_session_id: str
     _gateway_session: GatewaySession | None
@@ -952,6 +967,11 @@ class RunnerSessionLifecycleMixin:
       return None
     return run_control_root(Path(workspace_dir))
 
+  def _completion_effect_person(self) -> str | None:
+    """The storage identity this runner is authenticated as; none without a gateway session."""
+    session = getattr(self, "_gateway_session", None)
+    return session.owner_user_id if session is not None else None
+
   def _upgrade_pre_relocation_completion_intent(
     self,
     wal: SkillCompletionWal,
@@ -965,6 +985,8 @@ class RunnerSessionLifecycleMixin:
       record is None
       or record["record_type"] != "intent"
       or record["effect"]["kind"] != "canonical_json_replace_v1"
+      # Only a schema-1 effect carries the workspace identity this rebases.
+      or "workspace_identity" not in record["effect"]
       or self._workspace_dir is None
     ):
       return record
@@ -1477,9 +1499,18 @@ class RunnerSessionLifecycleMixin:
           )
         current = None
       elif current.get("record_type") == "ambiguous":
-        raise SkillCompletionEffectConflict(
-          "Completion WAL is blocked by an ambiguous effect"
+        raise SkillCompletionWalBlocked(
+          current,
+          session_log_path=wal.session_log_path,
         )
+      elif current.get("record_type") == "closed":
+        # An operator closed this run's record: its own failure settlement
+        # replaces it, and no other run's completion may.
+        if current.get("skill_run_id") != lifecycle.skill_run_id:
+          raise SkillCompletionWalCorruptError(
+            "Closed completion WAL belongs to another skill run"
+          )
+        current = None
       elif current.get("record_type") == "intent":
         self._validate_existing_completion_intent(
           current=current,
@@ -1499,7 +1530,15 @@ class RunnerSessionLifecycleMixin:
       apply_completion_effect(
         current["effect"],
         expected_workspace=self._completion_effect_root(),
+        expected_person=self._completion_effect_person(),
       )
+    except SkillCompletionWorkspaceChanged as refusal:
+      # Found before the target was opened: the intent stays the record.
+      raise unsettled_intent_refusal(
+        refusal,
+        skill_run_id=lifecycle.skill_run_id,
+        session_log_path=wal.session_log_path,
+      ) from refusal
     except SkillCompletionEffectConflict:
       self._append_completion_ambiguity_marker_sync(
         lifecycle=lifecycle,
@@ -1793,7 +1832,9 @@ class RunnerSessionLifecycleMixin:
       events: list[dict[str, Any]] = []
       registered_task_ids: set[str] = set()
       max_retained = max(0, getattr(self._task_registry, "_max_retained", 50))
+      replayed_entries = 0
       for entry in entries:
+        replayed_entries += 1
         event = entry.event
         task_id = str(event.get("task_id") or "")
         if not task_id:
@@ -1805,7 +1846,17 @@ class RunnerSessionLifecycleMixin:
           registered_task_ids.add(task_id)
           if len(registered_task_ids) >= max_retained:
             break
-      self._task_registry.load_from_events(events)
+      # Complete: the strict snapshot's current view starts at the log's first
+      # sequence (no erasure cutoff hides an older registration, and a torn
+      # line already failed the projection read) and the retention cap cut no
+      # older entry.
+      self._task_registry.load_from_events(
+        events,
+        complete=(
+          current_projection.cutoff_seq == 0
+          and replayed_entries == len(entries)
+        ),
+      )
       if self._role == "writer":
         required_skill_results = [
           task_entry
@@ -1885,7 +1936,8 @@ class RunnerSessionLifecycleMixin:
       return None
     registry_type = _runner_attr(self, "TaskRegistry", TaskRegistry)
     registry = registry_type(max_retained=max(1, getattr(self._task_registry, "_max_retained", 50)))
-    registry.load_from_events(events)
+    # One task's events into a throwaway registry, read only by ``get``.
+    registry.load_from_events(events, complete=False)
     return registry.get(task_id)
 
   def _lookup_task_in_log_current_sync(self, task_id: str) -> TaskEntry | None:
@@ -1935,7 +1987,8 @@ class RunnerSessionLifecycleMixin:
         getattr(self._task_registry, "_max_retained", 50),
       )
     )
-    registry.load_from_events(events)
+    # One task's events into a throwaway registry, read only by ``get``.
+    registry.load_from_events(events, complete=False)
     return registry.get(task_id)
 
   async def _emit_attach_event(self) -> None:
@@ -1957,6 +2010,11 @@ class RunnerSessionLifecycleMixin:
         api_key_hash=(
           gateway_session.api_key_hash if gateway_session is not None else None
         ),
+        run=gateway_session.run_attribution if gateway_session is not None else None,
+        caller_kind=gateway_session.caller_kind if gateway_session is not None else None,
+        control_run_id=(
+          gateway_session.autonomous_control_run_id if gateway_session is not None else None
+        ),
       )
     )
     self._durable_attach_emitted = entry is not None
@@ -1966,10 +2024,22 @@ class RunnerSessionLifecycleMixin:
     message: Dict[str, Any],
     *,
     analyst_turn: bool = False,
+    origin: UserMessageOrigin | None = None,
   ) -> Any | None:
+    msg_origin = message.get("origin")
+    effective_origin: UserMessageOrigin = (
+      origin
+      if origin is not None
+      else (
+        msg_origin
+        if msg_origin in (USER_MESSAGE_ORIGIN_CLIENT, USER_MESSAGE_ORIGIN_RUNNER)
+        else USER_MESSAGE_ORIGIN_CLIENT
+      )
+    )
     return await self._append_durable_event(
       _runner_attr(self, "_build_user_message_event", _build_user_message_event)(
         content=message.get("content"),
+        origin=effective_origin,
         analyst_content=(
           getattr(self, "_analyst_content", ANALYST_CONTENT_UNSET)
           if analyst_turn else ANALYST_CONTENT_UNSET
@@ -2319,6 +2389,21 @@ class RunnerSessionLifecycleMixin:
       )
       consumed_by_identity[identity] = [appended]
 
+  async def _acknowledge_input_answer(self, call_seq: int | None, decision_id: str, answer_digest: str) -> None:
+    import time
+    reporter = self._call_row_reporter
+    if reporter is None:
+      raise InputAnswerNotRecorded("input_answer_not_recorded: no call lane")
+    frame = {"kind": "input_answer_received", "decision_id": decision_id,
+             "answer_digest": answer_digest, "received_at": time.time()}
+    if call_seq is not None:
+      frame["call_seq"] = call_seq
+    refusal = await reporter.report_input_frame(frame)
+    if call_seq is None and refusal == "input_continuation_mismatch":
+      raise RuntimeError("not_restorable: input_continuation_mismatch")
+    if refusal is not None:
+      raise InputAnswerNotRecorded(f"input_answer_not_recorded: {refusal}")
+
   async def _acknowledge_parent_messages_consumed(
     self,
     parent_messages: list[ParentMessage],
@@ -2656,8 +2741,9 @@ class RunnerSessionLifecycleMixin:
       wal_record is not None
       and wal_record.get("record_type") == "ambiguous"
     ):
-      raise SkillCompletionEffectConflict(
-        "Completion WAL is blocked by an ambiguous effect"
+      raise SkillCompletionWalBlocked(
+        wal_record,
+        session_log_path=wal.session_log_path,
       )
     if (
       wal_record is not None
@@ -2889,6 +2975,21 @@ class RunnerSessionLifecycleMixin:
 
         if (
           matching_wal is not None
+          and matching_wal.get("record_type") == "closed"
+          and has_result
+          and matching_wal.get("reason")
+          != COMPLETION_CLOSED_EFFECT_APPLIED
+        ):
+          # A closure that proved nothing was applied settles its run as
+          # failed. A result already on the log cannot be taken back, so
+          # settling would report it beside an effect that is not there.
+          raise SkillCompletionWalCorruptError(
+            "Closed completion WAL records its effect as not applied, but "
+            "the skill run's result is already on the session log"
+          )
+
+        if (
+          matching_wal is not None
           and matching_wal.get("record_type") == "intent"
         ):
           if matching_wal.get("lifecycle") != lifecycle.identity_fields():
@@ -2947,6 +3048,14 @@ class RunnerSessionLifecycleMixin:
                 logical_terminal.get("error")
                 or logical_terminal.get("reason")
                 or "orphaned top-level skill run"
+              )
+            elif (
+              matching_wal is not None
+              and matching_wal.get("record_type") == "closed"
+            ):
+              recovery_error = (
+                "Top-level skill completion was closed by an operator "
+                f"({matching_wal['reason']}); its result was not recorded"
               )
             else:
               recovery_error = (
@@ -3085,6 +3194,11 @@ class RunnerSessionLifecycleMixin:
       committed, interrupted_event = closure
       # EventLog notification belongs to this loop, after the entire durable
       # closure, and before the terminal append closes the live stream.
+      # Each call the durable closure settled as interrupted ends on the turn's
+      # event log too, so a reader of that log never has a call left open.
+      for tool_interruption in getattr(self, "_settled_tool_interruptions", ()):
+        self._append(tool_interruption)
+      self._settled_tool_interruptions = []
       if interrupted_event is not None:
         self._append(interrupted_event)
       if committed.disposition == "success":
@@ -3279,6 +3393,10 @@ class RunnerSessionLifecycleMixin:
     self, terminal: Dict[str, Any],
   ) -> None:
     """Acknowledge the attempt terminal without completing its named skill."""
+    terminal = {
+      **terminal,
+      "capability_bind": self._capability_execution.bind.to_json(),
+    }
     entry = self._append_durable_event_sync(terminal)
     if entry is None:
       raise RuntimeError("Durable approval park terminal append is unavailable")
@@ -3362,12 +3480,19 @@ class RunnerSessionLifecycleMixin:
       after_seq=assistants[0].seq,
       order="asc",
     )
-    for event in _build_orphan_tool_call_interrupted_events(
+    settled = _build_orphan_tool_call_interrupted_events(
       entries,
       discovered_at=_runner_attr(self, "time", time).time(),
       tool_risk_for_tool=_runner_attr(self, "_get_tool_risk_value", _get_tool_risk_value),
-    ):
+    )
+    for event in settled:
       self._append_durable_event_sync(event)
+    # The turn's event log closes the same calls: the run's closure projects
+    # these on the loop, ahead of its interrupted record (`_settle_run_closure`).
+    self._settled_tool_interruptions = [
+      *getattr(self, "_settled_tool_interruptions", ()),
+      *settled,
+    ]
 
 
   def _emit_detach_event_sync(

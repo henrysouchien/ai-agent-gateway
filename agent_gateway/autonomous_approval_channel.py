@@ -9,7 +9,7 @@ import socket
 import struct
 import threading
 import time
-from typing import Any, Iterator, Mapping
+from typing import Any, Callable, Iterator, Mapping
 
 from .autonomous_event_channel import (
   AUTONOMOUS_EVENT_CHANNEL_DEFAULT_IO_TIMEOUT_SECONDS,
@@ -40,6 +40,19 @@ _DECISION_FIELDS = frozenset({
   "decided_at_ns",
 })
 _DECISION_KIND = "APPROVAL_DECISION"
+_ACKNOWLEDGEMENT_FIELDS = frozenset({
+  "kind",
+  "version",
+  "launch_nonce",
+  "task_id",
+  "control_run_id",
+  "session_id",
+  "channel_id",
+  "call_seq",
+  "recorded",
+  "refusal",
+})
+_ACKNOWLEDGEMENT_KIND = "CALL_ACKNOWLEDGEMENT"
 
 
 class AutonomousApprovalChannelError(RuntimeError):
@@ -261,6 +274,56 @@ class ReceivedAutonomousApprovalDecision:
       )
 
 
+@dataclass(frozen=True, slots=True)
+class AutonomousCallAcknowledgement:
+  """The run owner's answer to one reported call intent, matched by the child's ``call_seq``.
+
+  Not an approval decision: it has no approval id, nonce or delivery sequence,
+  and decides nothing about any approval.
+  """
+
+  authority: AutonomousApprovalChannelAuthority
+  call_seq: int
+  recorded: bool
+  refusal: str | None
+
+  def __post_init__(self) -> None:
+    if type(self.authority) is not AutonomousApprovalChannelAuthority:
+      raise TypeError(
+        "autonomous call acknowledgement requires exact channel authority"
+      )
+    object.__setattr__(
+      self,
+      "call_seq",
+      _positive_int(self.call_seq, field_name="call_seq"),
+    )
+    if type(self.recorded) is not bool:
+      raise ValueError(
+        "autonomous approval channel recorded is invalid"
+      )
+    if self.recorded:
+      if self.refusal is not None:
+        raise ValueError(
+          "autonomous approval channel refusal is invalid"
+        )
+    else:
+      object.__setattr__(
+        self,
+        "refusal",
+        _canonical_text(self.refusal, field_name="refusal"),
+      )
+
+  def frame(self) -> dict[str, Any]:
+    return {
+      "kind": _ACKNOWLEDGEMENT_KIND,
+      "version": AUTONOMOUS_APPROVAL_CHANNEL_VERSION,
+      **self.authority.receipt(),
+      "call_seq": self.call_seq,
+      "recorded": self.recorded,
+      "refusal": self.refusal,
+    }
+
+
 def _reject_duplicate_fields(
   pairs: list[tuple[str, Any]],
 ) -> dict[str, Any]:
@@ -369,6 +432,91 @@ def _decode_decision(
       "autonomous approval frame changed admitted authority"
     )
   return decision
+
+
+def _frame_kind(body: bytes) -> object:
+  """The kind a frame names, or ``None`` when it does not parse; its own decoder refuses it."""
+  try:
+    value = json.loads(
+      body.decode("utf-8", errors="strict"),
+      object_pairs_hook=_reject_duplicate_fields,
+      parse_constant=_reject_non_json_constant,
+    )
+  except (
+    UnicodeDecodeError,
+    TypeError,
+    ValueError,
+    json.JSONDecodeError,
+    RecursionError,
+  ):
+    return None
+  return value.get("kind") if isinstance(value, dict) else None
+
+
+def _encode_acknowledgement(
+  acknowledgement: AutonomousCallAcknowledgement,
+) -> bytes:
+  body = _canonical_body(acknowledgement.frame())
+  return _FRAME_HEADER.pack(len(body)) + body
+
+
+def _decode_acknowledgement(
+  body: bytes,
+  *,
+  authority: AutonomousApprovalChannelAuthority,
+) -> AutonomousCallAcknowledgement:
+  try:
+    value = json.loads(
+      body.decode("utf-8", errors="strict"),
+      object_pairs_hook=_reject_duplicate_fields,
+      parse_constant=_reject_non_json_constant,
+    )
+  except (
+    UnicodeDecodeError,
+    TypeError,
+    ValueError,
+    json.JSONDecodeError,
+    RecursionError,
+  ) as exc:
+    raise AutonomousApprovalChannelProtocolError(
+      "autonomous approval acknowledgement is malformed"
+    ) from exc
+  if (
+    not isinstance(value, dict)
+    or set(value) != _ACKNOWLEDGEMENT_FIELDS
+    or value.get("kind") != _ACKNOWLEDGEMENT_KIND
+    or type(value.get("version")) is not int
+    or value.get("version") != AUTONOMOUS_APPROVAL_CHANNEL_VERSION
+  ):
+    raise AutonomousApprovalChannelProtocolError(
+      "autonomous approval acknowledgement violates its closed contract"
+    )
+  if _canonical_body(value) != body:
+    raise AutonomousApprovalChannelProtocolError(
+      "autonomous approval acknowledgement is not canonically encoded"
+    )
+  try:
+    acknowledgement = AutonomousCallAcknowledgement(
+      authority=AutonomousApprovalChannelAuthority(
+        launch_nonce=value["launch_nonce"],
+        task_id=value["task_id"],
+        control_run_id=value["control_run_id"],
+        session_id=value["session_id"],
+        channel_id=value["channel_id"],
+      ),
+      call_seq=value["call_seq"],
+      recorded=value["recorded"],
+      refusal=value["refusal"],
+    )
+  except (TypeError, ValueError) as exc:
+    raise AutonomousApprovalChannelProtocolError(
+      "autonomous approval acknowledgement fields are invalid"
+    ) from exc
+  if acknowledgement.authority != authority:
+    raise AutonomousApprovalChannelProtocolError(
+      "autonomous approval acknowledgement changed admitted authority"
+    )
+  return acknowledgement
 
 
 def _validate_socket(sock: socket.socket) -> None:
@@ -663,6 +811,37 @@ class AutonomousApprovalChannelParent(_OwnedApprovalEndpoint):
         self._last_sequence = decision.delivery_sequence
       return decision
 
+  def send_call_acknowledgement(
+    self,
+    acknowledgement: AutonomousCallAcknowledgement,
+    *,
+    timeout_seconds: float,
+  ) -> AutonomousCallAcknowledgement:
+    """Send one acknowledgement of a call's recorded intent, bounded by ``timeout_seconds``.
+
+    It holds this endpoint's operation slot like a decision send, so the caller
+    serializes it with decision sends. It is neither recorded nor numbered: a
+    decision's sequence and replay state are untouched.
+    """
+
+    with self._operation():
+      if type(acknowledgement) is not AutonomousCallAcknowledgement:
+        raise TypeError(
+          "autonomous approval channel acknowledgement requires exact type"
+        )
+      if acknowledgement.authority != self._authority:
+        raise AutonomousApprovalChannelProtocolError(
+          "autonomous approval acknowledgement changed admitted authority"
+        )
+      _send_all(
+        self._require_socket(),
+        _encode_acknowledgement(acknowledgement),
+        deadline=_deadline(
+          _timeout(timeout_seconds, field_name="timeout_seconds")
+        ),
+      )
+      return acknowledgement
+
   @property
   def decisions_sent(self) -> int:
     """Distinct decisions this endpoint delivered; reported on the run record."""
@@ -715,6 +894,7 @@ class AutonomousApprovalChannelChild(_OwnedApprovalEndpoint):
     ] = {}
     self._sequence_by_delivery: dict[tuple[str, str, str], int] = {}
     self._last_sequence = 0
+    self._acknowledgement_handler: Callable[[AutonomousCallAcknowledgement], None] | None = None
 
   def take_inherited_fd(self) -> int:
     """Transfer this endpoint without shutting down the inherited socket."""
@@ -743,18 +923,24 @@ class AutonomousApprovalChannelChild(_OwnedApprovalEndpoint):
         )
       return inherited_fd
 
-  def receive(
+  def bind_acknowledgement_handler(
     self,
-    *,
-    timeout_seconds: float | None = None,
-  ) -> ReceivedAutonomousApprovalDecision:
-    with self._operation():
-      resolved_timeout = (
-        self._timeout_seconds
-        if timeout_seconds is None
-        else _timeout(timeout_seconds, field_name="timeout_seconds")
-      )
-      deadline = _deadline(resolved_timeout)
+    handler: Callable[[AutonomousCallAcknowledgement], None],
+  ) -> None:
+    """Name who receives the acknowledgements this reader decodes; it must not raise."""
+
+    self._acknowledgement_handler = handler
+
+  def _receive_decision_body(self, deadline: float | None) -> bytes:
+    """Read frames up to the next one that is not an acknowledgement.
+
+    The kind is read first, here, by the channel's one frame reader. An
+    acknowledgement is decoded and authority-checked, handed to the bound
+    handler (dropped when none is bound), and decides nothing about an
+    approval: it never reaches the decision's checks and takes no number from
+    their sequence.
+    """
+    while True:
       header = _receive_exact(
         self._require_socket(),
         _FRAME_HEADER.size,
@@ -772,6 +958,26 @@ class AutonomousApprovalChannelChild(_OwnedApprovalEndpoint):
         deadline=deadline,
         field_name="frame body",
       )
+      if _frame_kind(body) != _ACKNOWLEDGEMENT_KIND:
+        return body
+      acknowledgement = _decode_acknowledgement(body, authority=self._authority)
+      handler = self._acknowledgement_handler
+      if handler is not None:
+        handler(acknowledgement)
+
+  def receive(
+    self,
+    *,
+    timeout_seconds: float | None = None,
+  ) -> ReceivedAutonomousApprovalDecision:
+    with self._operation():
+      resolved_timeout = (
+        self._timeout_seconds
+        if timeout_seconds is None
+        else _timeout(timeout_seconds, field_name="timeout_seconds")
+      )
+      deadline = _deadline(resolved_timeout)
+      body = self._receive_decision_body(deadline)
       decision = _decode_decision(
         body,
         authority=self._authority,
@@ -945,6 +1151,7 @@ __all__ = [
   "AutonomousApprovalChannelTimeout",
   "AutonomousApprovalChannelTransportError",
   "AutonomousApprovalDecision",
+  "AutonomousCallAcknowledgement",
   "ReceivedAutonomousApprovalDecision",
   "adopt_inherited_autonomous_approval_channel",
   "create_autonomous_approval_channel",

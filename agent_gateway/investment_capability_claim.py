@@ -45,6 +45,20 @@ INVESTMENT_READBACK_FACADE_TOOLS: Final[frozenset[str]] = frozenset({
   "get_investment_artifact",
 })
 
+# macro-mcp's desk-owned store tools: the job-principal claim binds each call to
+# its caller's tenant, whose storage id selects the desk's partition.
+INVESTMENT_DESK_STATE_SERVER: Final = "macro-mcp"
+INVESTMENT_DESK_STATE_TOOLS: Final[frozenset[str]] = frozenset({
+  "get_macro_history",
+  "get_strategist_insights",
+  "query_macro_knowledge",
+  "record_macro_knowledge",
+})
+# Every exact tool a job-principal claim may name.
+INVESTMENT_PRINCIPAL_CLAIM_TOOLS: Final[frozenset[str]] = (
+  INVESTMENT_JOB_PRINCIPAL_TOOLS | INVESTMENT_DESK_STATE_TOOLS
+)
+
 _MAX_ID_CHARS = 256
 _MAX_CHANNEL_CHARS = 64
 _MAX_RESEARCH_FILE_ID = (1 << 63) - 1
@@ -368,7 +382,7 @@ def issue_investment_job_principal_claim(
   routed_tool = _required_text(tool_name, "tool_name")
   request = _required_text(request_id, "request_id")
   token_id = _required_text(jti, "jti")
-  if routed_tool not in INVESTMENT_JOB_PRINCIPAL_TOOLS:
+  if routed_tool not in INVESTMENT_PRINCIPAL_CLAIM_TOOLS:
     raise InvestmentCapabilityClaimError(
       "investment job principal claim cannot bind an unsupported control"
     )
@@ -483,6 +497,9 @@ __all__ = [
   "INVESTMENT_JOB_PRINCIPAL_CLAIM_KIND",
   "INVESTMENT_JOB_PRINCIPAL_CLAIM_VERSION",
   "INVESTMENT_JOB_PRINCIPAL_TOOLS",
+  "INVESTMENT_DESK_STATE_SERVER",
+  "INVESTMENT_DESK_STATE_TOOLS",
+  "INVESTMENT_PRINCIPAL_CLAIM_TOOLS",
   "InvestmentCapabilityGrant",
   "InvestmentCapabilityClaimError",
   "configure_investment_capability_grants",

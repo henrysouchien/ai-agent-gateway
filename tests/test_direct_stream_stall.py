@@ -6,6 +6,7 @@ import importlib
 import sys
 import time
 from collections.abc import AsyncIterator
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +24,7 @@ from hank_model_transport.providers import CostEstimate, ModelInfo, ModelProvide
 from hank_model_transport.rate_limit import AnthropicTokenBucket
 from hank_model_transport import streaming as runner_streaming
 from hank_model_transport.send_prompt import send_prompt
+from model_authority.bind import FailoverCapabilityBind
 from model_authority.binding import CapabilityEffort
 from gateway_test_support.capability_execution_test_support import stub_bound_capability_execution
 from gateway_test_support.transport_runtime import TEST_SEND_PROMPT_RUNTIME
@@ -433,3 +435,113 @@ def test_direct_stream_stall_rotates_to_sibling_credential(
   assert text == "abcdefghij"
   assert [client["api_key"] for client in provider.clients] == ["key-1", "key-2"]
   assert provider.closed_clients == provider.clients
+
+
+class _CyclingStallProvider(_RotatingProvider):
+  """All credentials stall and next_credential cycles back to key-1."""
+
+  def next_credential(
+    self, config: Any, failure: ProviderCredentialFailure,
+  ) -> dict[str, Any] | None:
+    return {
+      **config,
+      "api_key": "key-2" if config["api_key"] == "key-1" else "key-1",
+    }
+
+  async def stream(self, client: Any, params: dict[str, Any]) -> AsyncIterator[StreamEvent]:
+    self.scenario = "silent"
+    async for event in _DirectStreamProvider.stream(self, client, params):
+      yield event
+
+
+@pytest.mark.parametrize("consumer", ["summary", "prompt"])
+def test_direct_stream_stall_rotation_stops_on_credential_cycle(
+  consumer: str,
+  small_stall_timeouts: None,
+) -> None:
+  provider = _CyclingStallProvider()
+  execution = stub_bound_capability_execution(
+    provider=provider,
+    model="claude-opus-5",
+    effort="none",
+    auth_config={"max_tokens": 4096, "api_key": "key-1"},
+  )
+
+  async def run() -> None:
+    with pytest.raises(runner_streaming.StreamStallError):
+      await asyncio.wait_for(
+        _call_direct(consumer, execution, [], []), timeout=1.0,
+      )
+
+  asyncio.run(run())
+
+  assert [client["api_key"] for client in provider.clients] == ["key-1", "key-2"]
+  assert provider.closed_clients == provider.clients
+
+
+def test_provider_summarize_failover_rebinds_effort_and_records_answer_attribution(
+  small_stall_timeouts: None,
+  monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  primary_provider = _DirectStreamProvider("silent")
+  failover_provider = _DirectStreamProvider("ok")
+  failover_provider.name = "openai"
+  seen_params: list[dict[str, Any]] = []
+  original_build = failover_provider.build_request_params
+
+  def record_params(**kwargs: Any) -> dict[str, Any]:
+    built = original_build(**kwargs)
+    seen_params.append(built)
+    return built
+
+  monkeypatch.setattr(failover_provider, "build_request_params", record_params)
+  primary_execution = stub_bound_capability_execution(
+    provider=primary_provider,
+    model="claude-opus-5",
+    effort="high",
+    auth_config={"max_tokens": 4096, "api_key": "ant-key"},
+  )
+  base_failover = stub_bound_capability_execution(
+    provider=failover_provider,
+    model="gpt-6.1-sol",
+    effort="none",
+    auth_config={"max_tokens": 4096, "api_key": "oai-key"},
+  )
+  failover_bind = FailoverCapabilityBind.from_json({
+    **base_failover.bind.to_json(),
+    "failed_over_from": primary_execution.bind.model_key,
+    "requested_role": "default",
+  })
+  failover_execution = replace(base_failover, bind=failover_bind)
+
+  def fake_rotated_execution(
+    current: BoundCapabilityExecution,
+    exc: Exception,
+    attempted: set[str] | None = None,
+  ) -> BoundCapabilityExecution | None:
+    _ = exc
+    if current is primary_execution:
+      if attempted is not None:
+        attempted.add("oai-key")
+      return failover_execution
+    return None
+
+  monkeypatch.setattr(summary_module, "rotated_execution", fake_rotated_execution)
+
+  result = asyncio.run(
+    provider_summarize(
+      capability_execution=primary_execution,
+      messages=[{"role": "user", "content": "summarize"}],
+      system_prompt=None,
+      max_tokens=4096,
+    )
+  )
+
+  assert result.text == "abcdefghij"
+  assert len(seen_params) == 1
+  assert seen_params[0]["thinking_level"].value == "none"
+  assert seen_params[0]["effort_resolution"].effective.value == "none"
+  assert result.usage["capability_bind"] == failover_execution.bind.to_json()
+  assert result.usage["tier"] == "failover"
+  assert result.usage["failover_reason"] == "out_of_credit"
+  assert result.usage["failed_over_from"] == primary_execution.bind.model_key

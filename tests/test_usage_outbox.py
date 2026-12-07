@@ -967,3 +967,45 @@ def test_v2_upgrade_rejects_preexisting_v3_target_artifacts(tmp_path) -> None:
 
   with pytest.raises(CommercialUsageOutboxError, match="version 2"):
     CommercialUsageOutbox(path)
+
+
+def test_lease_batch_closes_connection_and_survives_lstat_frame_capture_gc(
+  tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+  import gc
+  import os
+  import sys
+
+  real_lstat = os.lstat
+  real_fstat = os.fstat
+  collect_on_shm = False
+  lstat_frames: list[object] = []
+  caller_frames: list[object] = []
+
+  def observing_lstat(path, *args, **kwargs):
+    lstat_frames.append(sys._getframe(1))
+    result = real_lstat(path, *args, **kwargs)
+    lstat_frames.clear()
+    if collect_on_shm and os.fspath(path).endswith("-shm"):
+      gc.collect()
+    return result
+
+  def observing_fstat(fd, *args, **kwargs):
+    caller_frames.append(sys._getframe(2))
+    return real_fstat(fd, *args, **kwargs)
+
+  monkeypatch.setattr(os, "lstat", observing_lstat)
+  monkeypatch.setattr(os, "fstat", observing_fstat)
+  gc.disable()
+  try:
+    outbox = CommercialUsageOutbox(tmp_path / "usage.sqlite3")
+    outbox.enqueue_batch([_payload("evt_v1"), _v2_payload("evt_v2"), _v3_payload("evt_v3")], created_at=NOW)
+    assert not (tmp_path / "usage.sqlite3-shm").exists()
+    collect_on_shm = True
+    leased = outbox.lease_batch(limit=10, lease_for=timedelta(seconds=30), now=NOW)
+    assert [row.event_id for row in leased] == ["evt_v3"]
+    assert not (tmp_path / "usage.sqlite3-shm").exists()
+  finally:
+    caller_frames.clear()
+    lstat_frames.clear()
+    gc.enable()

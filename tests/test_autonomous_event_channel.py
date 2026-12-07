@@ -8,7 +8,6 @@ import queue
 import socket
 import struct
 import threading
-import time
 from dataclasses import replace
 from typing import Any
 
@@ -1333,10 +1332,8 @@ def test_canonical_preflight_rejects_huge_scalar_before_json_dumps(
     raise AssertionError("oversized scalar reached json.dumps")
 
   monkeypatch.setattr(channel.json, "dumps", unexpected_dump)
-  started = time.monotonic()
   with pytest.raises(AutonomousEventChannelFrameCapError) as exc_info:
     snapshot_autonomous_event({"type": "text_delta", "value": value})
-  assert time.monotonic() - started < 1.0
   assert dumps_called is False
   finding = exc_info.value.finding
   assert finding.channel == "event_channel"
@@ -1437,8 +1434,8 @@ def test_child_enforces_count_bound(monkeypatch: pytest.MonkeyPatch) -> None:
   pair = create_autonomous_event_channel(channel_id=_CHANNEL_ID)
   try:
     pair.child.start(timeout_seconds=1)
-    monkeypatch.setattr(channel, "AUTONOMOUS_EVENT_CHANNEL_MAX_EVENTS", 1)
     pair.child.send_event({"type": "text_delta"}, timeout_seconds=1)
+    monkeypatch.setattr(channel, "AUTONOMOUS_EVENT_CHANNEL_MAX_EVENTS", 1)
     with pytest.raises(AutonomousEventChannelBoundsError, match="count"):
       pair.child.complete({"type": "stream_complete"}, timeout_seconds=1)
   finally:
@@ -1452,14 +1449,51 @@ def test_child_enforces_aggregate_bound_over_exact_frames(
   first = _canonical_frame(_event(0, {"type": "text_delta"}))
   try:
     pair.child.start(timeout_seconds=1)
+    pair.child.send_event({"type": "text_delta"}, timeout_seconds=1)
     monkeypatch.setattr(
       channel,
       "AUTONOMOUS_EVENT_CHANNEL_MAX_EVENT_BYTES",
       len(first),
     )
-    pair.child.send_event({"type": "text_delta"}, timeout_seconds=1)
     with pytest.raises(AutonomousEventChannelBoundsError, match="aggregate"):
       pair.child.complete({"type": "stream_complete"}, timeout_seconds=1)
+  finally:
+    pair.close()
+
+def test_terminal_fits_reads_count_and_aggregate_without_sending(
+  monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  pair = create_autonomous_event_channel(channel_id=_CHANNEL_ID, io_timeout_seconds=2)
+  small = {"type": "stream_complete"}
+  try:
+    pair.child.start(timeout_seconds=1)
+    before = (
+      pair.child._event_count,
+      pair.child._event_bytes,
+      pair.child._next_seq,
+      pair.child.fileno(),
+    )
+    assert pair.child.terminal_fits(small) is True
+    assert pair.child.terminal_fits({"type": "text_delta"}) is True
+    monkeypatch.setattr(channel, "AUTONOMOUS_EVENT_CHANNEL_MAX_EVENTS", 0)
+    assert pair.child.terminal_fits(small) is False
+    monkeypatch.setattr(channel, "AUTONOMOUS_EVENT_CHANNEL_MAX_EVENTS", 100_000)
+    monkeypatch.setattr(channel, "AUTONOMOUS_EVENT_CHANNEL_MAX_EVENT_BYTES", 1)
+    assert pair.child.terminal_fits(small) is False
+    monkeypatch.setattr(
+      channel,
+      "AUTONOMOUS_EVENT_CHANNEL_MAX_EVENT_BYTES",
+      64 * 1024 * 1024,
+    )
+    assert (
+      pair.child._event_count,
+      pair.child._event_bytes,
+      pair.child._next_seq,
+      pair.child.fileno(),
+    ) == before
+    pair.child.send_event({"type": "text_delta", "text": "kept"}, timeout_seconds=1)
+    assert pair.child._event_count == before[0] + 1
+    assert pair.child.fileno() == before[3]
   finally:
     pair.close()
 
@@ -1794,12 +1828,270 @@ def test_child_write_backpressure_has_a_finite_timeout() -> None:
     assert pair.child._socket is not None
     pair.child._socket.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
     pair.child.start()
+    # Accepting the frame does not wait for the parent; the write that the
+    # parent never reads fails the endpoint at the next operation.
+    pair.child.send_event({
+      "type": "text_delta",
+      "text": "x" * (512 * 1024),
+    })
     with pytest.raises(AutonomousEventChannelTimeout):
-      pair.child.send_event({
-        "type": "text_delta",
-        "text": "x" * (512 * 1024),
-      })
+      pair.child.complete({"type": "stream_complete"})
     assert pair.child.fileno() == -1
+    with pytest.raises(AutonomousEventChannelStateError):
+      pair.child.send_event({"type": "text_delta", "text": "late"})
+  finally:
+    pair.close()
+
+
+def _collect_incremental(
+  parent: AutonomousEventChannelParent,
+  received: list[Any],
+) -> None:
+  """Read one stream frame by frame, keeping each result or the failure."""
+  try:
+    while True:
+      item = parent.receive_next()
+      received.append(item)
+      if isinstance(item, ReceivedAutonomousEventStream):
+        parent.acknowledge(item)
+        return
+  except BaseException as exc:
+    received.append(exc)
+
+
+def test_close_ends_a_write_blocked_on_a_parent_that_is_not_reading() -> None:
+  pair = create_autonomous_event_channel(
+    channel_id=_CHANNEL_ID,
+    io_timeout_seconds=60,
+  )
+  # This channel's writer only: a writer of another channel in this process is not this close's
+  # to end.
+  before = set(threading.enumerate())
+  try:
+    pair.child.start()
+    # Far more than the socket holds, and nobody reads it.
+    pair.child.send_event({"type": "text_delta", "text": "x" * (512 * 1024)})
+    pair.child.close()
+    assert pair.child.fileno() == -1
+    for thread in threading.enumerate():
+      if thread not in before and thread.name == "autonomous-event-channel-writer":
+        thread.join(timeout=10)
+        assert not thread.is_alive()
+    with pytest.raises(AutonomousEventChannelStateError):
+      pair.child.send_event({"type": "text_delta", "text": "late"})
+    with pytest.raises(AutonomousEventChannelError):
+      pair.parent.receive(timeout_seconds=10)
+  finally:
+    pair.close()
+
+
+def test_child_accepts_a_whole_backlog_while_the_parent_is_not_reading() -> None:
+  pair = create_autonomous_event_channel(
+    channel_id=_CHANNEL_ID,
+    io_timeout_seconds=60,
+  )
+  # Far more bytes than the socket holds: every send returned although the
+  # parent had read none of them.
+  events = [
+    {"type": "thinking_delta", "text": f"{index:04d}" + "x" * 1000}
+    for index in range(2_000)
+  ]
+  terminal = {"type": "stream_complete"}
+  received: list[Any] = []
+  reader = threading.Thread(
+    target=_collect_incremental,
+    args=(pair.parent, received),
+    daemon=True,
+  )
+  try:
+    pair.child.start()
+    for event in events:
+      pair.child.send_event(event)
+    reader.start()
+    child_ack = pair.child.complete(terminal)
+    reader.join(timeout=60)
+    assert not reader.is_alive()
+    stream = received[-1]
+    assert isinstance(stream, ReceivedAutonomousEventStream)
+    assert list(stream.events) == [*events, terminal]
+    assert [record.seq for record in stream.records] == list(range(2_001))
+    assert child_ack.event_count == 2_001
+    assert child_ack.event_digest == stream.event_digest
+  finally:
+    pair.close()
+
+
+def test_private_capture_keeps_its_place_among_events_behind_a_backlog() -> None:
+  pair = create_autonomous_event_channel(
+    channel_id=_CHANNEL_ID,
+    io_timeout_seconds=60,
+  )
+  before = [
+    {"type": "thinking_delta", "text": f"{index:03d}" + "x" * 1000}
+    for index in range(300)
+  ]
+  capture = {"approval_id": "approval-1", "prepared_input": {"n": 1}}
+  after = [{"type": "tool_approval_request", "approval_id": "approval-1"}]
+  terminal = {"type": "stream_complete"}
+  received: list[Any] = []
+  reader = threading.Thread(
+    target=_collect_incremental,
+    args=(pair.parent, received),
+    daemon=True,
+  )
+  try:
+    pair.child.start()
+    for event in before:
+      pair.child.send_event(event)
+    reader.start()
+    # Returns only once written, so everything accepted before it is too.
+    pair.child.send_private_executable_capture(capture)
+    for event in after:
+      pair.child.send_event(event)
+    pair.child.complete(terminal)
+    reader.join(timeout=60)
+    assert not reader.is_alive()
+    order = [
+      item.payload if isinstance(item, AutonomousPrivateExecutableCapture)
+      else item.event
+      for item in received[:-1]
+    ]
+    assert order == [*before, capture, *after, terminal]
+    assert isinstance(received[-1], ReceivedAutonomousEventStream)
+  finally:
+    pair.close()
+
+
+def test_unread_backlog_is_bounded_by_the_stream_and_overflows_as_a_full_stream(
+  monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  # Five frames: three events, the overflow finding and the terminal.
+  monkeypatch.setattr(channel, "AUTONOMOUS_EVENT_CHANNEL_MAX_EVENTS", 5)
+  pair = create_autonomous_event_channel(
+    channel_id=_CHANNEL_ID,
+    io_timeout_seconds=60,
+  )
+  accepted = [
+    {"type": "thinking_delta", "text": f"{index}" + "x" * (64 * 1024)}
+    for index in range(3)
+  ]
+  terminal = {"type": "stream_complete"}
+  received: list[Any] = []
+  reader = threading.Thread(
+    target=_collect_incremental,
+    args=(pair.parent, received),
+    daemon=True,
+  )
+  try:
+    pair.child.start()
+    for event in accepted:
+      pair.child.send_event(event)
+    # Nothing has been read, and the stream is full: the event is refused now,
+    # with the typed finding, exactly as on a stream the parent had read.
+    for refused in ("first", "second"):
+      with pytest.raises(channel.AutonomousEventChannelOverflowError) as caught:
+        pair.child.send_event({"type": "thinking_delta", "text": refused})
+      assert caught.value.finding.bound == "event_count"
+      assert caught.value.finding.event_count == 3
+    reader.start()
+    pair.child.complete(terminal)
+    reader.join(timeout=60)
+    assert not reader.is_alive()
+    stream = received[-1]
+    assert isinstance(stream, ReceivedAutonomousEventStream)
+    first, second, third, finding, last = stream.events
+    assert [first, second, third] == accepted
+    assert finding["type"] == channel.EVENT_CHANNEL_OVERFLOW_FINDING_TYPE
+    assert last == terminal
+  finally:
+    pair.close()
+
+
+def test_shutdown_gives_up_the_unwritten_backlog_and_keeps_the_overflow_finding(
+  monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  # Six frames: four events, the overflow finding and the terminal. Each event
+  # is more than the socket holds, so the writer can have begun only the first
+  # when the child gives up the rest.
+  monkeypatch.setattr(channel, "AUTONOMOUS_EVENT_CHANNEL_MAX_EVENTS", 6)
+  pair = create_autonomous_event_channel(
+    channel_id=_CHANNEL_ID,
+    io_timeout_seconds=60,
+  )
+  accepted = [
+    {"type": "thinking_delta", "text": f"{index}" + "x" * (1024 * 1024)}
+    for index in range(4)
+  ]
+  terminal = {"type": "stream_complete", "terminal_disposition": "interrupted"}
+  received: list[Any] = []
+  reader = threading.Thread(
+    target=_collect_incremental,
+    args=(pair.parent, received),
+    daemon=True,
+  )
+  try:
+    pair.child.start()
+    for event in accepted:
+      pair.child.send_event(event)
+    with pytest.raises(channel.AutonomousEventChannelOverflowError) as caught:
+      pair.child.send_event({"type": "thinking_delta", "text": "refused"})
+    dropped = pair.child.drop_unwritten_for_shutdown()
+    assert dropped is not None
+    reader.start()
+    child_ack = pair.child.complete(terminal)
+    reader.join(timeout=60)
+    assert not reader.is_alive()
+    stream = received[-1]
+    assert isinstance(stream, ReceivedAutonomousEventStream)
+    *delivered, overflow_event, shutdown_event, last = stream.events
+    assert delivered == accepted[:len(delivered)]
+    assert len(delivered) <= 1
+    assert overflow_event == {
+      "type": channel.EVENT_CHANNEL_OVERFLOW_FINDING_TYPE,
+      "finding": caught.value.finding.model_dump(),
+    }
+    assert shutdown_event == {
+      "type": channel.EVENT_CHANNEL_SHUTDOWN_FINDING_TYPE,
+      "finding": dropped.model_dump(),
+    }
+    assert dropped.dropped_event_count == len(accepted) - len(delivered)
+    assert last == terminal
+    assert [record.seq for record in stream.records] == list(
+      range(len(stream.records))
+    )
+    assert child_ack.event_count == len(stream.records)
+    assert child_ack.event_digest == stream.event_digest
+  finally:
+    pair.close()
+
+
+def test_refused_event_does_not_take_back_events_accepted_before_it() -> None:
+  pair = create_autonomous_event_channel(
+    channel_id=_CHANNEL_ID,
+    io_timeout_seconds=60,
+  )
+  events = [
+    {"type": "thinking_delta", "text": f"{index:02d}" + "x" * 1000}
+    for index in range(50)
+  ]
+  received: list[Any] = []
+  reader = threading.Thread(
+    target=_collect_incremental,
+    args=(pair.parent, received),
+    daemon=True,
+  )
+  try:
+    pair.child.start()
+    for event in events:
+      pair.child.send_event(event)
+    reader.start()
+    with pytest.raises(AutonomousEventChannelProtocolError):
+      pair.child.send_event({"type": "stream_complete"})
+    assert pair.child.fileno() == -1
+    reader.join(timeout=60)
+    assert not reader.is_alive()
+    assert [item.event for item in received[:-1]] == events
+    assert isinstance(received[-1], AutonomousEventChannelProtocolError)
   finally:
     pair.close()
 

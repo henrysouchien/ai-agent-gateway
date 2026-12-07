@@ -9,9 +9,9 @@ import os
 import socket
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Annotated, Any, Callable, Protocol
+from typing import Annotated, Any, Callable, Collection, Literal, NamedTuple, Protocol, Sequence
 
 from fastapi import APIRouter, Body, HTTPException, Query, Request
 from pydantic import Field
@@ -28,7 +28,9 @@ from agent_gateway.approvals import (
 from agent_gateway.approval_store import (
   BATCH_CANCELLED_REASON,
   GATEWAY_SHUTDOWN_REASON,
+  ApprovalLedgerUnavailable,
 )
+from agent_gateway.tool_settings_store import ToolSettingsStoreUnavailable, ToolSettingsUnreadable
 from agent_gateway.batch_approval_projection import (
   ApprovalProjection,
   BatchApprovalProjectionRegistry,
@@ -69,6 +71,7 @@ from agent_gateway.single_user_policy import (
   ApprovalSettings,
   ApprovalSettingsPinError,
   pin_approval_settings,
+  launching_for_owner,
 )
 from agent_gateway.user_identity_mapping import RunOwnerUnresolved, risk_user_id_for
 
@@ -118,11 +121,189 @@ class BatchDispatchRejectedError(RuntimeError):
   detail: object
 
 
+ChildRetryDisposition = Literal[
+  "unchanged", "retried", "needs_human_decision", "act_unavailable",
+]
+ChildCancelDisposition = Literal[
+  "cancel_requested", "needs_human_decision", "already_terminal",
+]
+
+
+@dataclass(frozen=True, slots=True)
+class BatchChildOutcome:
+  child_key: str | None
+  run_seq: int
+  ticker: str | None
+  stage: str | None
+  skill: str | None
+  job_id: str | None
+  run_id: str | None
+  status: str | None
+  terminal: bool
+  error: str | None
+  dispatch_status: str | None
+  gate_code: str | None
+  agent_id_shard: str | None
+  cancel_requested: bool
+  durable_receipt_json: str | None
+  child_cancelled: bool
+  retry_disposition: ChildRetryDisposition
+  retry_reason: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class BatchChildCancelOutcome:
+  child_key: str
+  job_id: str | None
+  run_id: str | None
+  status: str | None
+  terminal: bool
+  requested: bool
+  refused: bool
+  disposition: ChildCancelDisposition
+
+
+class BatchStoredRecordCorrupt(ValueError):
+  """A stored batch record does not parse: a spec, its retry ancestry, a pipeline
+  result or a run row.
+
+  The one error the registry's read boundary raises for stored data. It is corrupt
+  internal state, never a client error: a door answers it 500 and records nothing.
+  """
+
+
+def parse_stored_spec(batch_id: object, raw_spec: object) -> dict[str, Any] | None:
+  """A batch's stored `spec_json` as its object; None when the batch stored none.
+
+  The one parse of a stored batch spec for the registry and these routes: anything
+  else is a corrupt record and raises BatchStoredRecordCorrupt, never read as an
+  empty spec.
+  """
+  if raw_spec is None:
+    return None
+  if not isinstance(raw_spec, str):
+    raise BatchStoredRecordCorrupt(f"stored spec_json for batch {batch_id} is invalid")
+  try:
+    spec = json.loads(raw_spec)
+  except json.JSONDecodeError as exc:
+    raise BatchStoredRecordCorrupt(f"stored spec_json for batch {batch_id} is invalid") from exc
+  if not isinstance(spec, dict):
+    raise BatchStoredRecordCorrupt(f"stored spec_json for batch {batch_id} is invalid")
+  return spec
+
+
+class BatchUnkeyedRun(NamedTuple):
+  """A run row stored without a child key, named by what the row holds."""
+
+  batch_id: int
+  run_seq: int
+  ticker: str
+  stage: str | None
+  skill: str | None
+
+
+class BatchRetryUnrecordedChildren(ValueError):
+  """A retry would re-run unchanged children no stored result can preserve.
+
+  An unchanged child (completed, or stopped by a person) is preserved, by its child
+  key, from the stored pipeline result that holds its attempt. With no such result, a
+  result without its stage, a result in the older stored form (no compiled plan), or
+  a run stored without a child key, a retry could only run it again. It refuses
+  instead, naming each child: by its key, or an unkeyed run by the batch that stored
+  it and its run sequence there, with its ticker, stage and skill.
+  """
+
+  def __init__(
+    self, batch_id: int, child_keys: Collection[str], unkeyed_runs: Collection[BatchUnkeyedRun],
+  ):
+    self.batch_id = batch_id
+    self.child_keys = tuple(child_keys)
+    self.unkeyed_runs = tuple(unkeyed_runs)
+    names = (
+      *self.child_keys,
+      *(f"{run.ticker} batch {run.batch_id} run {run.run_seq}" for run in self.unkeyed_runs),
+    )
+    super().__init__(
+      f"retry of batch {batch_id} refused: no stored pipeline result preserves unchanged "
+      f"children {', '.join(names)}"
+    )
+
+  def detail(self) -> dict[str, Any]:
+    """The one 409 body every door that can start a retry answers this refusal with."""
+    return {
+      "error": "retry_unrecorded_children",
+      "batch_id": self.batch_id,
+      "child_keys": list(self.child_keys),
+      "unkeyed_runs": [run._asdict() for run in self.unkeyed_runs],
+      "message": str(self),
+    }
+
+
+class BatchRegistryProtocol(Protocol):
+  def list_batches(self, user_id: str, limit: int = 20) -> list[dict[str, Any]]: ...
+
+  def get_batch_digest(self, batch_id: int) -> dict[str, Any]: ...
+
+  def list_active_batches(self, user_id: str) -> list[dict[str, Any]]: ...
+
+  def lookup_batch_dispatch(
+    self, *, user_id: str, dispatch_key: str, request_spec: dict[str, Any],
+  ) -> Any: ...
+
+  def record_batch_dispatch_rejection(
+    self, *, user_id: str, dispatch_key: str, request_spec: dict[str, Any],
+    status_code: int, detail: Any,
+  ) -> Any: ...
+
+  def launch_approval_settings(self, batch_id: int) -> dict[str, Any]: ...
+
+  def transition_status_if_current(
+    self, batch_id: int, status: str, *, expected_statuses: Collection[str],
+    error: str | None = None,
+  ) -> bool: ...
+
+  def list_child_outcomes(self, batch_id: int) -> list[BatchChildOutcome]: ...
+
+  def cancel_batch_children(self, batch_id: int) -> list[BatchChildCancelOutcome]: ...
+
+  def child_cancel_outcomes(self, batch_id: int) -> list[BatchChildCancelOutcome]: ...
+
+  def get_batch_verdict_matrix(self, batch_id: int) -> list[dict[str, Any]]: ...
+
+  def get_batch_candidates(self, batch_id: int, top_n: int) -> list[dict[str, Any]]: ...
+
+  def get_batch_proposals(self, batch_id: int) -> list[dict[str, Any]]: ...
+
+  def get_batch_failures(self, batch_id: int) -> list[dict[str, Any]]: ...
+
+  def close(self) -> None: ...
+
+
+def _render_child_outcome(outcome: BatchChildOutcome) -> dict[str, Any]:
+  return asdict(outcome)
+
+
+def _render_child_cancel_outcome(outcome: BatchChildCancelOutcome) -> dict[str, Any]:
+  return asdict(outcome)
+
+
+def _render_retry_child_outcome(outcome: BatchChildOutcome) -> dict[str, Any]:
+  return {
+    "child_key": outcome.child_key,
+    "ticker": outcome.ticker,
+    "job_id": outcome.job_id,
+    "run_id": outcome.run_id,
+    "status": outcome.status,
+    "disposition": outcome.retry_disposition,
+    "reason": outcome.retry_reason,
+  }
+
+
 @dataclass(frozen=True)
 class BatchBackend:
   """Application-owned batch execution and durable storage dependencies."""
 
-  registry_for_user: Callable[[str], Any]
+  registry_for_user: Callable[[str], BatchRegistryProtocol]
   controller: Any
   open_captured_run_context: Callable[..., Any]
   stage_admitter: Callable[
@@ -179,7 +360,10 @@ class _BatchDispatchNotAdmitted(RuntimeError):
 
 
 class _BatchDispatchValidationError(ValueError):
-  pass
+  def __init__(self, status_code: int, detail: Any) -> None:
+    self.status_code = status_code
+    self.detail = detail
+    super().__init__(str(detail))
 
 
 class _BatchDispatchReconciliationError(RuntimeError):
@@ -217,7 +401,7 @@ class BatchTaskRegistry:
     owner_user_id: str,
     batch_id: int,
     task: asyncio.Task[Any],
-    registry: Any,
+    registry: BatchRegistryProtocol,
     live_session: GatewaySession | None,
     app_state: Any | None = None,
   ) -> None:
@@ -429,6 +613,7 @@ class BatchTaskRegistry:
     stable_empty_passes = 0
     while stable_empty_passes < 2:
       found_projection = False
+      attempted_ids: set[tuple[str, int, str]] = set()
       batch_keys = (
         set(self._tasks)
         | set(seeds)
@@ -445,6 +630,8 @@ class BatchTaskRegistry:
         if not projections:
           continue
         found_projection = True
+        for projection in projections:
+          attempted_ids.add((owner_user_id, batch_id, str(projection.approval_id)))
         try:
           warning = await _deny_batch_pending_approvals_for_cancel(
             projections=projections,
@@ -476,6 +663,24 @@ class BatchTaskRegistry:
               {"error": "Batch approval shutdown quarantine failed"},
             )
       if found_projection:
+        remaining_ids: set[tuple[str, int, str]] = set()
+        for owner_user_id, batch_id in self.approval_projections.batch_keys():
+          for projection in self.approval_projections.snapshot_fenced_batch(
+            owner_user_id=owner_user_id,
+            batch_id=batch_id,
+          ):
+            remaining_ids.add((owner_user_id, batch_id, str(projection.approval_id)))
+        if remaining_ids and not seeds and remaining_ids == attempted_ids:
+          log.warning(
+            "Batch approval shutdown quarantine made zero progress on %s; breaking shutdown loop",
+            sorted(remaining_ids),
+          )
+          if approval_error is None:
+            approval_error = ApprovalActionError(
+              503,
+              {"error": "Batch approval shutdown quarantine made no progress"},
+            )
+          break
         stable_empty_passes = 0
         continue
       stable_empty_passes += 1
@@ -487,7 +692,7 @@ class BatchTaskRegistry:
     self,
     key: tuple[str, int],
     task: asyncio.Task[Any],
-    registry: Any,
+    registry: BatchRegistryProtocol,
     *,
     app_state: Any | None = None,
   ) -> None:
@@ -540,9 +745,7 @@ class BatchTaskRegistry:
           owner_user_id=owner_user_id,
           batch_id=batch_id,
         )
-      close = getattr(registry, "close", None)
-      if callable(close):
-        close()
+      registry.close()
 
   @staticmethod
   def _key(owner_user_id: str, batch_id: int) -> tuple[str, int]:
@@ -622,8 +825,15 @@ def build_batches_router(*, auth: AuthManager) -> APIRouter:
         batch_id,
         owner_user_id,
       )
-      if str(existing_batch.get("status") or "") in _TERMINAL_BATCH_STATUSES:
-        return {"batch": existing_batch}
+      if existing_batch["status"] in _TERMINAL_BATCH_STATUSES:
+        child_outcomes = [
+          _render_child_cancel_outcome(item)
+          for item in registry.child_cancel_outcomes(batch_id)
+        ]
+        return {
+          "batch": {**existing_batch, "child_outcomes": child_outcomes},
+          "child_outcomes": child_outcomes,
+        }
       task_registry = _task_registry(request)
       try:
         cancellation_fence = task_registry.begin_batch_cancellation(
@@ -720,7 +930,7 @@ def build_batches_router(*, auth: AuthManager) -> APIRouter:
               else None
             ),
           ) from approval_error
-        return {"batch": batch_digest}
+        return {"batch": batch_digest, "child_outcomes": batch_digest["child_outcomes"]}
       finally:
         task_registry.finish_batch_cancellation(
           owner_user_id=owner_user_id,
@@ -737,11 +947,38 @@ def build_batches_router(*, auth: AuthManager) -> APIRouter:
     source_registry = _batch_backend(request.app.state).registry_for_user(owner_user_id)
     try:
       prior = _require_batch_owner(source_registry, batch_id, owner_user_id)
-      failures = source_registry.get_batch_failures(batch_id)
-      tickers = sorted({str(row.get("ticker") or "").strip().upper() for row in failures if str(row.get("ticker") or "").strip()})
+      outcomes = source_registry.list_child_outcomes(batch_id)
+      child_outcomes = [_render_retry_child_outcome(item) for item in outcomes]
+      tickers = sorted({
+        outcome.ticker.strip().upper()
+        for outcome in outcomes
+        if outcome.retry_disposition == "retried"
+        and outcome.ticker is not None and outcome.ticker.strip()
+      })
+      ticker_set = set(tickers)
+      excluded_children = sorted({
+        outcome.child_key
+        for outcome in outcomes
+        if outcome.retry_disposition in ("needs_human_decision", "act_unavailable")
+        and outcome.child_key is not None
+        and outcome.ticker is not None
+        and outcome.ticker.strip().upper() in ticker_set
+      })
       if not tickers:
-        raise HTTPException(status_code=422, detail="batch has no failed tickers to retry")
-      spec = _retry_spec(prior, tickers)
+        non_retryable = ", ".join(
+          f"{outcome.child_key if outcome.child_key is not None else outcome.ticker}:{outcome.retry_disposition}"
+          for outcome in outcomes
+          if outcome.retry_disposition in ("needs_human_decision", "act_unavailable")
+        )
+        detail = "batch has no failed tickers to retry"
+        if non_retryable:
+          detail = f"{detail} ({non_retryable})"
+        raise HTTPException(status_code=422, detail=detail)
+      spec = _retry_spec(
+        prior, tickers,
+        prior_batch_id=batch_id,
+        excluded_children=excluded_children,
+      )
       required_bind, prior_bind_state = _batch_bind_from_row(prior)
     finally:
       source_registry.close()
@@ -754,6 +991,7 @@ def build_batches_router(*, auth: AuthManager) -> APIRouter:
       dispatch_key=f"batch-retry-failed-{batch_id}",
       required_bind=required_bind,
     )
+    result = {**result, "child_outcomes": child_outcomes}
     if prior_bind_state is not None:
       result = {**result, "prior_capability_bind": prior_bind_state}
     return result
@@ -1036,7 +1274,7 @@ def _batch_capability_execution_context(
       )
     materialized = service_materializer(
       handle,
-      user_scope=risk_user_id,
+      user_scope=positive_risk_user_id,
     )
     if not isinstance(materialized, MaterializedCredential):
       raise RuntimeError(
@@ -1088,6 +1326,8 @@ def build_service_batch_session(
   user_aliases: tuple[str, ...] | list[str] | None = None,
   identity_status: str | None = None,
   session_token: str | None = None,
+  tool_callback_token_issuer: Any | None = None,
+  tool_callback_binding_keeper: Any | None = None,
 ) -> GatewaySession:
   """Build the only parent session permitted for sessionless batch dispatch."""
   normalized_user_id = str(user_id or "").strip()
@@ -1148,6 +1388,8 @@ def build_service_batch_session(
     user_aliases=tuple(user_aliases or (normalized_user_id,)),
     identity_status=identity_status,
     dispatch_scope=None,
+    tool_callback_token_issuer=tool_callback_token_issuer,
+    tool_callback_binding_keeper=tool_callback_binding_keeper,
   )
 
 
@@ -1171,6 +1413,16 @@ def _batch_parent_session(
     and authenticated_session.user_id == normalized_user_id
   ):
     return authenticated_session
+  callback_issuer = (
+    authenticated_session.tool_callback_token_issuer
+    if authenticated_session is not None
+    else None
+  )
+  callback_keeper = (
+    authenticated_session.tool_callback_binding_keeper
+    if authenticated_session is not None
+    else None
+  )
   return build_service_batch_session(
     user_id=normalized_user_id,
     user_email=user_email,
@@ -1205,9 +1457,11 @@ def _batch_parent_session(
     ),
     session_token=(
       authenticated_session.session_token
-      if authenticated_session is not None
+      if authenticated_session is not None and callback_issuer is None
       else None
     ),
+    tool_callback_token_issuer=callback_issuer,
+    tool_callback_binding_keeper=callback_keeper,
   )
 
 
@@ -1252,6 +1506,10 @@ async def _dispatch_batch_for_authenticated(
       status_code=exc.status_code,
       detail=exc.to_payload(),
     ) from exc
+  except (ApprovalLedgerUnavailable, ToolSettingsUnreadable, ToolSettingsStoreUnavailable):
+    # The owner's approval and tool settings are read at admission: the
+    # stores' own refusals reach the app's named handlers, not a 409.
+    raise
   except RuntimeError as exc:
     raise HTTPException(status_code=409, detail=str(exc)) from exc
   except ValueError as exc:
@@ -1381,21 +1639,26 @@ async def dispatch_batch_in_process(
     except RuntimeError as exc:
       raise _BatchDispatchNotAdmitted(409, str(exc)) from exc
     try:
-      batch_id = _acquire_and_start_batch(
-        payload,
-        app_state=app_state,
-        registry=registry,
-        task_registry=task_registry,
-        dispatch_key=dispatch_key,
-        dispatch_request_spec=dispatch_request_spec,
-        user_id=user_id,
-        user_email=user_email,
-        role=exact_role,
-        channel=channel,
-        authenticated_session=authenticated_session,
-        capability_execution_resolver=capability_execution_resolver,
-        session_driver_execution=session_driver_execution,
-      )
+      # The batch copies its user's approval_policy row at admission
+      # (`acquire_batch` stores it) and keeps that copy for its whole life.
+      async with launching_for_owner(
+        getattr(app_state, "gateway_approval_store", None), user_id, entry="batch dispatch",
+      ):
+        batch_id = _acquire_and_start_batch(
+          payload,
+          app_state=app_state,
+          registry=registry,
+          task_registry=task_registry,
+          dispatch_key=dispatch_key,
+          dispatch_request_spec=dispatch_request_spec,
+          user_id=user_id,
+          user_email=user_email,
+          role=exact_role,
+          channel=channel,
+          authenticated_session=authenticated_session,
+          capability_execution_resolver=capability_execution_resolver,
+          session_driver_execution=session_driver_execution,
+        )
     except _batch_backend(app_state).dispatch_replay as exc:
       response = await _reconcile_batch_dispatch_replay(
         registry=registry,
@@ -1420,8 +1683,8 @@ async def dispatch_batch_in_process(
         user_id=user_id,
         dispatch_key=dispatch_key,
         request_spec=dispatch_request_spec,
-        status_code=422,
-        detail=str(exc),
+        status_code=exc.status_code,
+        detail=exc.detail,
       )
       registry.close()
       return response
@@ -1440,7 +1703,7 @@ async def dispatch_batch_in_process(
 
 async def _record_or_reconcile_batch_dispatch_rejection(
   *,
-  registry: Any,
+  registry: BatchRegistryProtocol,
   task_registry: BatchTaskRegistry,
   app_state: Any,
   user_id: str,
@@ -1473,7 +1736,7 @@ async def _record_or_reconcile_batch_dispatch_rejection(
 
 async def _reconcile_active_batches_before_fresh_admission(
   *,
-  registry: Any,
+  registry: BatchRegistryProtocol,
   task_registry: BatchTaskRegistry,
   app_state: Any,
   user_id: str,
@@ -1513,7 +1776,7 @@ async def _reconcile_active_batches_before_fresh_admission(
 
 async def _reconcile_batch_dispatch_replay(
   *,
-  registry: Any,
+  registry: BatchRegistryProtocol,
   task_registry: BatchTaskRegistry,
   app_state: Any,
   user_id: str,
@@ -1559,7 +1822,7 @@ async def _reconcile_batch_dispatch_replay(
   }
 
 
-def batch_launch_approval_settings(registry: Any, batch_id: int) -> ApprovalSettings:
+def batch_launch_approval_settings(registry: BatchRegistryProtocol, batch_id: int) -> ApprovalSettings:
   """The snapshot the batch row holds, parsed by the approval owner.
 
   A missing or malformed record is refused. This does not read the live file.
@@ -1580,7 +1843,7 @@ def _acquire_and_start_batch(
   payload: dict[str, Any],
   *,
   app_state: Any,
-  registry: Any,
+  registry: BatchRegistryProtocol,
   task_registry: BatchTaskRegistry,
   dispatch_key: str,
   dispatch_request_spec: dict[str, Any],
@@ -1653,8 +1916,17 @@ def _acquire_and_start_batch(
     raise
   except _batch_backend(app_state).dispatch_rejected:
     raise
+  except BatchRetryUnrecordedChildren as exc:
+    # The retry gate's answer about the stored state now, before anything is acquired.
+    # A result stored later changes it, so it is answered and never recorded against
+    # the dispatch key (the same standing as the active-batch 409).
+    raise _BatchDispatchNotAdmitted(409, exc.detail()) from exc
+  except BatchStoredRecordCorrupt as exc:
+    # A corrupt record in the retry chain is internal state, never a client error.
+    log.error("batch retry chain holds a corrupt stored record", exc_info=True)
+    raise _BatchDispatchNotAdmitted(500, str(exc)) from exc
   except (TypeError, ValueError) as exc:
-    raise _BatchDispatchValidationError(str(exc)) from exc
+    raise _BatchDispatchValidationError(422, str(exc)) from exc
   # One decision, stamped on the batch's own durable owner session: this
   # process either owns the ledger a batch approval is recorded in or it does
   # not. Each run's route is folded from this scope at admission.
@@ -1728,7 +2000,6 @@ def _acquire_and_start_batch(
           batch_id,
           payload,
           registry=registry,
-          parent_session=parent_session,
           _identity=(user_id, user_email),
           _on_finalize=None,
           capability_execution_resolver=capability_execution_resolver,
@@ -1780,7 +2051,7 @@ async def _run_acquired_batch_containing_system_exit(
 async def _complete_authorized_batch_cancellation(
   *,
   task_registry: BatchTaskRegistry,
-  registry: Any,
+  registry: BatchRegistryProtocol,
   projections: tuple[Any, ...],
   owner_user_id: str,
   batch_id: int,
@@ -1790,6 +2061,9 @@ async def _complete_authorized_batch_cancellation(
 ) -> tuple[ApprovalActionError | None, dict[str, Any]]:
   """Finish quarantine and task teardown after the mutation boundary."""
   approval_error: ApprovalActionError | None = None
+  cancel_records = registry.cancel_batch_children(batch_id)
+  if any(item.requested for item in cancel_records):
+    progress.boundary_crossed = True
   task = task_registry.get(owner_user_id=owner_user_id, batch_id=batch_id)
   if task is not None and not task.done():
     transitioned = registry.transition_status_if_current(
@@ -1957,6 +2231,8 @@ async def _complete_authorized_batch_cancellation(
     progress.boundary_crossed = True
   if str(batch_digest.get("status") or "") not in _TERMINAL_BATCH_STATUSES:
     raise RuntimeError("batch cancellation did not reach a terminal state")
+  child_outcomes = [_render_child_cancel_outcome(item) for item in cancel_records]
+  batch_digest = {**batch_digest, "child_outcomes": child_outcomes}
   terminal_event = _batch_backend(app_state).terminal_event_payload(
     batch_id,
     batch_digest,
@@ -1978,18 +2254,41 @@ async def _deny_batch_pending_approvals_for_cancel(
   reason: str,
 ) -> ApprovalActionError | None:
   run_id = f"batch_{int(batch_id)}"
-  processed: dict[str, tuple[Any, dict[str, Any]]] = {}
+  pending_entries: dict[str, tuple[Any, dict[str, Any]]] = {}
+  releasable: dict[str, tuple[Any, dict[str, Any]]] = {}
   first_error: ApprovalActionError | None = None
   identity_warning: ApprovalActionError | None = None
 
+  def _quarantine_unmatched_projection(
+    projection: Any,
+    pending_entry: dict[str, Any],
+  ) -> None:
+    pending_entry["status"] = "approval_received"
+    pending_entry["_approval_cancelled"] = True
+    approval_queue = projection.session.approval_queues.get(projection.approval_id)
+    if approval_queue is not None and approval_queue.empty():
+      try:
+        approval_queue.put_nowait(
+          {
+            "approved": False,
+            "allow_tool_type": False,
+            "approval_id": projection.approval_id,
+          }
+        )
+      except asyncio.QueueFull:
+        pass
+
   def release_processed() -> None:
-    for projection, pending_entry in processed.values():
-      _release_cancelled_approval(
-        target_session=projection.session,
-        pending_entry=pending_entry,
-        tool_call_id=projection.tool_call_id,
-        approval_id=projection.approval_id,
-      )
+    for approval_id, (projection, pending_entry) in pending_entries.items():
+      if approval_id in releasable:
+        _release_cancelled_approval(
+          target_session=projection.session,
+          pending_entry=pending_entry,
+          tool_call_id=projection.tool_call_id,
+          approval_id=projection.approval_id,
+        )
+      else:
+        _quarantine_unmatched_projection(projection, pending_entry)
 
   candidates = [
     projection
@@ -1997,18 +2296,17 @@ async def _deny_batch_pending_approvals_for_cancel(
     if projection.run_id == run_id
   ]
   for projection in candidates:
-    pending_entry = projection.session.pending_tools.get(projection.tool_call_id)
+    pending_entry = projection.session.pending_tools.get(projection.approval_id)
     if not isinstance(pending_entry, dict):
       pending_entry = {
         "approval_id": projection.approval_id,
         "nonce": projection.nonce,
         "status": "approval_pending",
       }
-    pending_entry["_approval_cancel_requested"] = True
-    processed[projection.approval_id] = (projection, pending_entry)
+    pending_entries[projection.approval_id] = (projection, pending_entry)
 
   for projection in candidates:
-    _, pending_entry = processed[projection.approval_id]
+    _, pending_entry = pending_entries[projection.approval_id]
     if projection.store is None or projection.policy is None:
       if first_error is None:
         first_error = ApprovalActionError(
@@ -2017,7 +2315,7 @@ async def _deny_batch_pending_approvals_for_cancel(
         )
       continue
     try:
-      # The row's run_id is its stage's lifecycle id; the batch is request_id.
+      # The row's run_id and request_id both carry the batch's control run id.
       request_record = await projection.store.get(projection.approval_id)
       if request_record is None:
         request_record = getattr(projection, "request", None)
@@ -2057,6 +2355,18 @@ async def _deny_batch_pending_approvals_for_cancel(
       release_processed()
       raise
     except ApprovalActionError as exc:
+      if exc.payload.get("transitioned") is True:
+        releasable[projection.approval_id] = (projection, pending_entry)
+      if (
+        exc.payload.get("code") == "cancellation_resolve_hook_failed"
+        and exc.payload.get("transitioned") is True
+      ):
+        log.warning(
+          "Batch %s cancellation follow-up hook failed after durable commit for %s; effects_done left false for redrive",
+          batch_id,
+          projection.approval_id,
+        )
+        continue
       if first_error is None:
         first_error = exc
       continue
@@ -2070,7 +2380,9 @@ async def _deny_batch_pending_approvals_for_cancel(
           },
         )
       continue
-    if not result["identity_matches"] and identity_warning is None:
+    if result["identity_matches"]:
+      releasable[projection.approval_id] = (projection, pending_entry)
+    elif identity_warning is None:
       identity_warning = ApprovalActionError(
         409,
         {
@@ -2134,27 +2446,40 @@ def read_batch_for_user(
     registry.close()
 
 
-def _retry_spec(batch_row: dict[str, Any], tickers: list[str]) -> dict[str, Any]:
+def _retry_spec(
+  batch_row: dict[str, Any],
+  tickers: list[str],
+  *,
+  prior_batch_id: int | None = None,
+  excluded_children: Sequence[str] = (),
+) -> dict[str, Any]:
   # spec_json is written by the batch registry at admission (json.dumps of a dict in
   # BatchRegistry.acquire_batch), so a parse failure here is corrupt internal state,
   # never a client error.
   batch_id = batch_row.get("batch_id")
+  effective_prior = prior_batch_id if prior_batch_id is not None else batch_id
+  if type(effective_prior) is not int or effective_prior <= 0:
+    raise HTTPException(status_code=500, detail=f"stored batch_id {effective_prior!r} is invalid")
+  if batch_id is not None and (
+    type(batch_id) is not int or batch_id <= 0 or effective_prior != batch_id
+  ):
+    raise HTTPException(status_code=500, detail="retry source does not match stored batch identity")
   try:
-    spec = json.loads(str(batch_row.get("spec_json") or "{}"))
-  except json.JSONDecodeError as exc:
-    log.error("batch %s spec_json in registry is not valid JSON", batch_id, exc_info=True)
-    raise HTTPException(
-      status_code=500,
-      detail=f"stored spec for batch {batch_id} is corrupt (invalid JSON)",
-    ) from exc
-  if not isinstance(spec, dict):
-    log.error("batch %s spec_json in registry is not a JSON object", batch_id)
-    raise HTTPException(
-      status_code=500,
-      detail=f"stored spec for batch {batch_id} is corrupt (not an object)",
-    )
+    spec = parse_stored_spec(batch_id, batch_row.get("spec_json"))
+  except BatchStoredRecordCorrupt as exc:
+    log.error("batch %s spec_json in registry is corrupt", batch_id, exc_info=True)
+    raise HTTPException(status_code=500, detail=str(exc)) from exc
+  if spec is None:
+    raise HTTPException(status_code=500, detail=f"stored spec for batch {batch_id} is absent")
   spec = dict(spec)
   _set_retry_universe(spec, tickers)
+  spec.pop("prior_batch_id", None)
+  spec.pop("retry_child_keys", None)
+  spec.pop("preserved_completed_children", None)
+  spec.pop("excluded_children", None)
+  spec["prior_batch_id"] = effective_prior
+  if excluded_children:
+    spec["excluded_children"] = list(excluded_children)
   return spec
 
 
@@ -2163,9 +2488,10 @@ def _batch_bind_from_row(
 ) -> tuple[CapabilityBind | None, str | None]:
   """Return the prior batch's execution bind for same-admission retry.
 
-  A prior row with no or an unreadable bind retries under the session's current
-  bind (the authority a fresh dispatch of that batch gets); the second element
-  records that on the response as ``"absent"`` or ``"invalid"``.
+  A prior row with no bind retries under the session's current bind (the authority
+  a fresh dispatch of that batch gets); the second element records that on the
+  response as ``"absent"``. A stored bind that does not parse is a corrupt record:
+  the retry refuses rather than run under a different authority.
   """
 
   raw_bind = batch_row.get("capability_bind")
@@ -2173,17 +2499,29 @@ def _batch_bind_from_row(
     return None, "absent"
   try:
     return CapabilityBind.from_json(raw_bind), None
-  except (TypeError, ValueError):
-    log.warning(
-      "batch %s durable capability bind is invalid; retrying under the session bind",
-      batch_row.get("batch_id"),
-      exc_info=True,
-    )
-    return None, "invalid"
+  except (TypeError, ValueError) as exc:
+    log.error("batch %s durable capability bind is corrupt", batch_row.get("batch_id"), exc_info=True)
+    raise HTTPException(
+      status_code=500,
+      detail=f"stored capability bind for batch {batch_row.get('batch_id')} is corrupt",
+    ) from exc
 
 
 def _set_retry_universe(spec: dict[str, Any], tickers: list[str]) -> None:
-  spec["universe"] = list(tickers)
+  prior_universe = spec.get("universe")
+  prior_entries_by_ticker: dict[str, dict[str, Any]] = {}
+  if isinstance(prior_universe, list):
+    for entry in prior_universe:
+      if isinstance(entry, dict):
+        key = str(entry.get("ticker") or "").strip().upper()
+        if key and key not in prior_entries_by_ticker:
+          prior_entries_by_ticker[key] = dict(entry)
+  rebuilt: list[Any] = []
+  for ticker in tickers:
+    key = str(ticker or "").strip().upper()
+    preserved = prior_entries_by_ticker.get(key)
+    rebuilt.append(dict(preserved) if preserved is not None else ticker)
+  spec["universe"] = rebuilt
   requirements = spec.get(CORPUS_REQUIREMENTS_FIELD)
   if not isinstance(requirements, list):
     return
@@ -2196,7 +2534,7 @@ def _set_retry_universe(spec: dict[str, Any], tickers: list[str]) -> None:
   ]
 
 
-def _require_batch_owner(registry: Any, batch_id: int, user_id: str) -> dict[str, Any]:
+def _require_batch_owner(registry: BatchRegistryProtocol, batch_id: int, user_id: str) -> dict[str, Any]:
   try:
     digest = registry.get_batch_digest(batch_id)
   except KeyError as exc:
@@ -2209,10 +2547,13 @@ def _require_batch_owner(registry: Any, batch_id: int, user_id: str) -> dict[str
   return digest
 
 
-def _batch_detail_payload(registry: Any, batch_id: int, *, top_n: int) -> dict[str, Any]:
+def _batch_detail_payload(registry: BatchRegistryProtocol, batch_id: int, *, top_n: int) -> dict[str, Any]:
   batch = registry.get_batch_digest(batch_id)
   return {
     "batch": batch,
+    "child_outcomes": [
+      _render_child_outcome(item) for item in registry.list_child_outcomes(batch_id)
+    ],
     "verdict_matrix": registry.get_batch_verdict_matrix(batch_id),
     "candidates": registry.get_batch_candidates(batch_id, top_n),
     "proposals": registry.get_batch_proposals(batch_id),
@@ -2239,11 +2580,11 @@ def _annotate_batch_failure(row: dict[str, Any], *, batch: dict[str, Any]) -> di
 
 def _force_rerun_retry_spec(batch: dict[str, Any], *, ticker: str) -> dict[str, Any]:
   try:
-    spec = json.loads(str(batch.get("spec_json") or "{}"))
-  except json.JSONDecodeError:
-    spec = {}
-  if not isinstance(spec, dict):
-    spec = {}
+    spec = parse_stored_spec(batch.get("batch_id"), batch.get("spec_json"))
+  except BatchStoredRecordCorrupt as exc:
+    raise HTTPException(status_code=500, detail=str(exc)) from exc
+  if spec is None:
+    raise HTTPException(status_code=500, detail=f"stored spec for batch {batch.get('batch_id')} is absent")
   retry_spec = dict(spec)
   _set_retry_universe(retry_spec, [ticker] if ticker else [])
   gates_value = retry_spec.get("gates")
@@ -2253,7 +2594,7 @@ def _force_rerun_retry_spec(batch: dict[str, Any], *, ticker: str) -> dict[str, 
   return retry_spec
 
 
-def _set_status_if_not_terminal(registry: Any, batch_id: int, status: str, *, error: str | None = None) -> None:
+def _set_status_if_not_terminal(registry: BatchRegistryProtocol, batch_id: int, status: str, *, error: str | None = None) -> None:
   registry.transition_status_if_current(
     batch_id,
     status,

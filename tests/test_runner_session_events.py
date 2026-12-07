@@ -3,7 +3,7 @@ import json
 import sys
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -17,6 +17,7 @@ from agent_gateway.agent_session_log_records import EVENT_SCHEMA_VERSION  # noqa
 import agent_gateway.runner as gateway_runner  # noqa: E402
 from hank_model_transport.providers import ModelProvider  # noqa: E402
 from gateway_test_support.autonomous_launch_test_support import TEST_CAPABILITY_BIND  # noqa: E402
+from gateway_test_support.capability_execution_test_support import stub_capability_execution_resolver  # noqa: E402
 from agent_gateway.runner_session_events import (  # noqa: E402
   build_assistant_message_event,
   build_attach_event,
@@ -183,6 +184,33 @@ def test_runner_session_lifecycle_resolves_parent_module_event_builders(monkeypa
   assert runner._durable_attach_emitted
 
 
+def test_runner_attach_names_the_sessions_autonomous_run() -> None:
+  from agent_gateway.session import GatewaySession
+
+  runner = object.__new__(AgentRunner)
+  runner._gateway_session_id = "bg_7"
+  runner._gateway_session = GatewaySession(
+    session_id="bg_7", api_key_hash="hash", created_at=1, expires_at=2,
+    user_id="7", owner_user_id="7", autonomous_control_run_id="run-7",
+  )
+  runner._client_kind = "autonomous"
+  runner._durable_attach_emitted = False
+  appended: list[dict[str, Any]] = []
+
+  async def _append_durable_event(event: dict[str, Any]):
+    appended.append(event)
+    return SimpleNamespace(seq=1)
+
+  runner._append_durable_event = _append_durable_event
+
+  _run(AgentRunner._emit_attach_event(runner))
+
+  [attach] = appended
+  assert (attach["type"], attach["gateway_session_id"], attach["control_run_id"]) == (
+    "attach", "bg_7", "run-7",
+  )
+
+
 def test_runner_append_durable_event_resolves_parent_module_payload_helpers(
   tmp_path: Path,
   monkeypatch: Any,
@@ -285,6 +313,7 @@ def test_session_event_builders_copy_inputs_and_shape_payloads() -> None:
     user_id="alice",
     channel="cli",
     api_key_hash="abc123",
+    caller_kind="human",
   ) == {
     "type": "attach",
     "gateway_session_id": "sess",
@@ -294,6 +323,8 @@ def test_session_event_builders_copy_inputs_and_shape_payloads() -> None:
     "user_id": "alice",
     "channel": "cli",
     "api_key_hash": "abc123",
+    "caller_kind": "human",
+    "run": {"case": "none", "purpose": "unknown", "agent": "unknown"},
   }
   assert build_write_lease_metadata(
     runner_id="runner-1",
@@ -316,9 +347,18 @@ def test_session_event_builders_copy_inputs_and_shape_payloads() -> None:
     "content": "question",
     "analyst_content": "question",
     "client_kind": "web",
+    "origin": "client",
     "received_at": 2.5,
     "selected_content": [],
   }
+  assert build_user_message_event(
+    content="go on", client_kind="web", received_at=2.5, selected_content=(), origin="runner",
+  )["origin"] == "runner"
+  with pytest.raises(ValueError, match="unknown user_message origin"):
+    build_user_message_event(
+      content="go on", client_kind="web", received_at=2.5, selected_content=(),
+      origin=cast(Any, "model"),
+    )
   assert assistant == {
     "type": "assistant_message",
     "content_blocks": [{"type": "text", "text": "hello"}],
@@ -693,6 +733,42 @@ def test_tool_lifecycle_event_builders_shape_payloads_and_copy_result_fields() -
     },
   )
   assert registered_success["is_error"] is False
+
+
+def test_failed_code_execute_cell_sets_is_error_on_tool_call_complete() -> None:
+  nonzero_exit = build_tool_call_complete_event(
+    tool_call_id="toolu_code_1",
+    tool_name="code_execute",
+    result={"stdout": "", "stderr": "Traceback...", "return_code": 1},
+    error=None,
+    duration_ms=12,
+    server="",
+    dispatch={"outcome": "ok", "attempts": 1, "route_id": "local/code_execute", "sources": ()},
+  )
+  assert nonzero_exit["is_error"] is True
+  assert nonzero_exit["result"]["return_code"] == 1
+
+  cell_exception = build_tool_call_complete_event(
+    tool_call_id="toolu_code_2",
+    tool_name="code_execute",
+    result={"stdout": "", "stderr": "", "return_code": 0, "error": {"ename": "KeyError", "evalue": "'x'"}},
+    error=None,
+    duration_ms=8,
+    server="",
+    dispatch={"outcome": "ok", "attempts": 1, "route_id": "local/code_execute", "sources": ()},
+  )
+  assert cell_exception["is_error"] is True
+
+  clean_cell = build_tool_call_complete_event(
+    tool_call_id="toolu_code_3",
+    tool_name="code_execute",
+    result={"stdout": "42\n", "stderr": "", "return_code": 0, "error": None},
+    error=None,
+    duration_ms=5,
+    server="",
+    dispatch={"outcome": "ok", "attempts": 1, "route_id": "local/code_execute", "sources": ()},
+  )
+  assert clean_cell["is_error"] is False
 
 
 def test_tool_call_complete_requires_a_dispatch_record() -> None:
@@ -1400,6 +1476,12 @@ def test_approval_park_closure_preserves_attempt_usage_without_final_skill_effec
     capability_bind=TEST_CAPABILITY_BIND.to_json(),
   )
   runner = object.__new__(AgentRunner)
+  runner._capability_execution = stub_capability_execution_resolver(
+    default_provider=TEST_CAPABILITY_BIND.provider,
+    default_model=TEST_CAPABILITY_BIND.upstream_model,
+    default_effort=TEST_CAPABILITY_BIND.effort,
+    run_mode=TEST_CAPABILITY_BIND.run_mode,
+  ).resolve(TEST_CAPABILITY_BIND.capability_id)
   runner._agent_session_log = session_log
   runner._log = event_log
   runner._runner_id = "attempt-runner"
@@ -1518,6 +1600,7 @@ def test_approval_park_closure_preserves_attempt_usage_without_final_skill_effec
   assert len(parked_terminals) == 1
   assert parked_terminals[0]["usage"] == live_terminal["usage"] == expected_usage
   assert parked_terminals[0]["terminal_disposition"] == "awaiting_approval"
+  assert parked_terminals[0]["capability_bind"] == runner._capability_execution.bind.to_json()
   assert parked_terminals[0]["job_id"] == park.job_id
   assert parked_terminals[0]["job_id"] != runner._full_session_id
   if park.root_turn_id is not None:
@@ -1566,3 +1649,48 @@ def test_approval_park_closure_preserves_attempt_usage_without_final_skill_effec
   assert "nonce" not in projected
   assert "prepared_input" not in projected
   assert "credential_generation_ref" not in projected
+
+
+@pytest.mark.parametrize("signed_path", [True, False], ids=["signed-source-log", "runner-own-log"])
+def test_a_park_from_before_parks_recorded_their_bind_resumes_on_its_assistant_bind(
+  tmp_path: Path, signed_path: bool,
+) -> None:
+  """A delegated park has no recorded bind: the call's assistant message supplies it.
+
+  The park is still found by its approval id, the source journal is only read,
+  and with no signed path the runner's own journal is the source.
+  """
+  from agent_gateway.tool_dispatcher import _ParentDecidedExecutor
+
+  bind = TEST_CAPABILITY_BIND.to_json()
+  log = AgentSessionLog(tmp_path / "parked.jsonl")
+  _run(log.append({
+    "type": "assistant_message",
+    "content_blocks": [{"type": "tool_use", "id": "call_0", "name": "write_record"}],
+    "usage": {"capability_bind": bind},
+  }))
+  park = {
+    "type": "stream_complete", "terminal_disposition": "awaiting_approval",
+    "approval_id": "ask-1", "original_tool_call_id": "call_0",
+  }
+  _run(log.append(park))
+  executor = object.__new__(_ParentDecidedExecutor)
+  object.__setattr__(
+    executor, "continuation", {"session_log_path": str(log.path)} if signed_path else {},
+  )
+  runner = object.__new__(AgentRunner)
+  runner._resume_approved_executor = executor
+  runner._agent_session_log = None if signed_path else log
+  before = sorted(p.name for p in tmp_path.rglob("*"))
+
+  restorable, recovered = _run(
+    runner._parked_capability_bind_from_log("ask-1", "call_0"),
+  )
+
+  assert restorable is True
+  assert recovered is not None and recovered.to_json() == bind
+  assert sorted(p.name for p in tmp_path.rglob("*")) == before
+  # No park for the ask, or two of them, is not restorable, whatever the call id.
+  assert _run(runner._parked_capability_bind_from_log("ask-2", "call_0")) == (False, None)
+  _run(log.append(park))
+  assert _run(runner._parked_capability_bind_from_log("ask-1", "call_0")) == (False, None)

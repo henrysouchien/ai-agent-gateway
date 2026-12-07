@@ -569,6 +569,55 @@ def test_context_builder_suppresses_duplicate_interruption_tail_lines(tmp_path: 
   assert "[Session log] Previous run interrupted tool" not in combined
 
 
+def test_context_builder_closes_each_stopped_turn_in_place_with_an_assistant_turn(tmp_path: Path) -> None:
+  # R10 rerun, 2026-11-17: stopped turns replayed as user prompts with no reply,
+  # the latest stop was hoisted to the head of the history as a recovery block
+  # in the user's role, and the model read the stopped prompts as still pending.
+  log = AgentSessionLog(path=tmp_path / "sessions" / "stopped-turns.jsonl")
+
+  def stopped_turn(prompt: str, *events: dict) -> None:
+    _run(log.append({"type": "attach", "role": "writer", "runner_id": "runner"}))
+    _run(log.append({"type": "user_message", "content": prompt}))
+    for event in events:
+      _run(log.append(event))
+    _run(log.append({"type": "interrupted", "role": "writer", "reason": "caller_aborted"}))
+    _run(log.append({"type": "detach", "role": "writer", "reason": "cancelled"}))
+
+  stopped_turn("Stopped before the model answered")
+  stopped_turn(
+    "Stopped during a tool batch",
+    {
+      "type": "assistant_message",
+      "content_blocks": [
+        {"type": "tool_use", "id": "call-done", "name": "lookup", "input": {}},
+        {"type": "tool_use", "id": "call-open", "name": "lookup", "input": {}},
+      ],
+    },
+    {"type": "tool_call_complete", "tool_call_id": "call-done", "tool_name": "lookup", "result": {"ok": True}},
+  )
+  _run(log.append({"type": "attach", "role": "writer", "runner_id": "runner"}))
+
+  messages = _run(SessionContextBuilder(agent_session_log=log).build())
+
+  assert [message["role"] for message in messages] == [
+    "user", "assistant", "user", "assistant", "user", "assistant",
+  ]
+  assert [messages[0]["content"], messages[2]["content"]] == [
+    "Stopped before the model answered", "Stopped during a tool batch",
+  ]
+  # The same assistant turn closes each stopped turn where it ended.
+  assert messages[1] == messages[5]
+  [stop_block] = messages[1]["content"]
+  assert stop_block["type"] == "text"
+  assert "closed, not pending" in stop_block["text"]
+  # Both calls of the stopped batch are answered, the open one as not completed.
+  results = {block["tool_use_id"]: block for block in messages[4]["content"]}
+  assert list(results) == ["call-done", "call-open"]
+  assert results["call-done"].get("is_error") is not True
+  assert results["call-open"]["is_error"] is True
+  assert json.loads(results["call-open"]["content"])["error"]["code"] == "tool_interrupted"
+
+
 def test_context_builder_attaches_delayed_results_to_their_assistant_batch(tmp_path: Path) -> None:
   log = AgentSessionLog(path=tmp_path / "sessions" / "delayed-batch.jsonl")
   for tool_id in ("tool-a", "tool-b"):
@@ -1242,3 +1291,174 @@ def test_context_builder_omits_summary_message_when_summary_text_is_empty(
 
   messages = _run(SessionContextBuilder(agent_session_log=log).build())
   assert messages == [{"role": "user", "content": "Retained tail"}]
+
+
+# --- one stream, many runs: an autonomous owner's runs share a journal ------------------------
+
+
+def _writer_rows(log: AgentSessionLog, runner_id: str, control_run_id: str | None, rows: list[dict]) -> None:
+  """One writer segment as a run journals it: its attach, then its rows. The runner stamps its
+  own rows; the dispatcher appends an approval ask beside them without one."""
+  from agent_gateway.runner_session_events import build_attach_event, durable_event_payload
+
+  attach = build_attach_event(
+    gateway_session_id=f"task-{runner_id}", started_at=1.0, client_kind="autonomous",
+    hostname="host", user_id="7", channel="mcp", api_key_hash=None, caller_kind="agent",
+    control_run_id=control_run_id,
+  )
+  for row in (attach, *rows):
+    _run(log.append(row if row["type"] == "tool_approval_request" else durable_event_payload(
+      row, runner_id=runner_id, role="writer", sub_agent_id=None, product_id=None,
+    )))
+
+
+def _parked_turn(brief: str, call_id: str) -> list[dict]:
+  return [
+    {"type": "user_message", "content": brief},
+    {"type": "assistant_message", "content_blocks": [
+      {"type": "tool_use", "id": call_id, "name": "memory_write", "input": {"file": "note.md"}},
+    ]},
+    {"type": "tool_approval_request", "tool_call_id": call_id, "approval_id": f"approval-{call_id}"},
+    # The park names no call: the replay reads it from the dispatcher's ask above.
+    {"type": "stream_complete", "terminal_disposition": "awaiting_approval"},
+    {"type": "detach", "reason": "awaiting_approval"},
+  ]
+
+
+def _settled(call_id: str, text: str) -> dict:
+  return {
+    "type": "tool_call_complete", "tool_call_id": call_id, "tool_name": "memory_write",
+    "result": {"written": text}, "error": None,
+    "final_tool_result_blocks": [{"type": "tool_result", "tool_use_id": call_id, "content": text}],
+  }
+
+
+def _shared_stream(tmp_path: Path) -> AgentSessionLog:
+  """Another job's parked turn, an interrupted run, a finished run, then run `bg_4` parked."""
+  log = AgentSessionLog(path=tmp_path / "sessions" / "owner-stream.jsonl")
+  _writer_rows(log, "runner_other", "bg_1", _parked_turn("Other job: write the other note.", "call_other"))
+  _writer_rows(log, "runner_killed", "bg_2", [
+    {"type": "user_message", "content": "Killed job: screen revisions."},
+    {"type": "assistant_message", "content_blocks": [{"type": "text", "text": "partial screen"}]},
+  ])
+  # The next writer settles the killed run before its own attach, under the killed runner's id.
+  _run(log.append({
+    "type": "interrupted", "role": "writer", "runner_id": "runner_killed",
+    "reason": "recovered_on_attach", "last_completed_seq": 0, "recovered_by_runner_id": "runner_done",
+  }))
+  _writer_rows(log, "runner_done", "bg_3", [
+    {"type": "user_message", "content": "Reply with the single word DONE and call no tool."},
+    {"type": "assistant_message", "content_blocks": [{"type": "text", "text": "DONE"}]},
+    {"type": "stream_complete", "terminal_disposition": "completed"},
+    {"type": "detach", "reason": "completed"},
+    {"type": "state_update", "payload": {"alerts": ["finished run alert"]}},
+  ])
+  _writer_rows(log, "runner_own", "bg_4", _parked_turn("Own job: write the own note.", "call_own"))
+  return log
+
+
+def test_a_successor_replays_its_own_run_out_of_a_stream_other_runs_share(tmp_path: Path) -> None:
+  log = _shared_stream(tmp_path)
+
+  messages = _run(SessionContextBuilder(agent_session_log=log, run_chain=("bg_4", "bg_5")).build())
+
+  assert messages == [
+    {"role": "user", "content": "Own job: write the own note."},
+    {"role": "assistant", "content": [
+      {"type": "tool_use", "id": "call_own", "name": "memory_write", "input": {"file": "note.md"}},
+    ]},
+    {"role": "user", "content": [{
+      "type": "tool_result", "tool_use_id": "call_own",
+      "content": json.dumps({"status": "awaiting_approval", "approval_id": "approval-call_own"}),
+    }]},
+  ]
+  # The whole log is one session's only where no chain is named (a chat session's log).
+  whole = json.dumps(_run(SessionContextBuilder(agent_session_log=log).build()))
+  assert "Other job" in whole and "Killed job" in whole and "finished run alert" in whole
+
+
+def test_a_run_chain_replays_every_run_of_the_chain_and_the_rows_that_name_them(tmp_path: Path) -> None:
+  log = _shared_stream(tmp_path)
+  # The vote's successor settles the parked call and parks again; another run then writes.
+  _writer_rows(log, "runner_successor", "bg_5", [
+    _settled("call_own", "own note written"),
+    *_parked_turn("", "call_second")[1:],
+  ])
+  _writer_rows(log, "runner_later", "bg_6", _parked_turn("Later job: unrelated.", "call_later"))
+  # Rows written outside a runner, before their run's writer attached, name their run.
+  _run(log.append({**_settled("call_second", "second note written"), "control_run_id": "bg_7"}))
+  _run(log.append({**_settled("call_later", "later note written"), "control_run_id": "bg_8"}))
+
+  messages = _run(SessionContextBuilder(
+    agent_session_log=log, run_chain=("bg_4", "bg_5", "bg_7"),
+  ).build())
+
+  assert [message["role"] for message in messages] == ["user", "assistant", "user", "assistant", "user"]
+  assert messages[0]["content"] == "Own job: write the own note."
+  assert _tool_results(messages, "call_own") == [
+    {"type": "tool_result", "tool_use_id": "call_own", "content": "own note written"},
+  ]
+  assert _tool_results(messages, "call_second") == [
+    {"type": "tool_result", "tool_use_id": "call_second", "content": "second note written"},
+  ]
+  replayed = json.dumps(messages)
+  assert "Other job" not in replayed and "Killed job" not in replayed and "DONE" not in replayed
+  assert "Later job" not in replayed and "call_later" not in replayed
+  assert "finished run alert" not in replayed and "Previous run interrupted" not in replayed
+
+
+def test_an_interrupted_chain_run_is_recovered_with_its_own_sub_agent_work_only(tmp_path: Path) -> None:
+  log = AgentSessionLog(path=tmp_path / "sessions" / "owner-stream.jsonl")
+  _writer_rows(log, "runner_own", "bg_1", [{"type": "user_message", "content": "Own job: research."}])
+  _run(log.append({
+    "type": "task_registered", "role": "sub_agent", "runner_id": "runner_own_child",
+    "sub_agent_id": "sub0:own", "task_id": "task_own", "agent_name": "own-helper",
+  }))
+  _run(log.append({
+    "type": "interrupted", "role": "writer", "runner_id": "runner_own",
+    "reason": "recovered_on_attach", "last_completed_seq": 2, "recovered_by_runner_id": "runner_other",
+  }))
+  _writer_rows(log, "runner_other", "bg_2", [{"type": "user_message", "content": "Other job: research."}])
+  _run(log.append({
+    "type": "task_registered", "role": "sub_agent", "runner_id": "runner_other_child",
+    "sub_agent_id": "sub0:other", "task_id": "task_other", "agent_name": "other-helper",
+  }))
+
+  messages = _run(SessionContextBuilder(agent_session_log=log, run_chain=("bg_1", "bg_3")).build())
+
+  replayed = "\n".join(str(message["content"]) for message in messages)
+  assert "## Previous run interrupted" in replayed
+  assert "Runner: runner_own" in replayed
+  assert "own-helper (`sub0:own`)" in replayed
+  assert "Own job: research." in replayed
+  assert "other-helper" not in replayed and "Other job" not in replayed
+
+
+def test_a_run_whose_stream_names_no_run_of_its_chain_replays_nothing(tmp_path: Path) -> None:
+  log = AgentSessionLog(path=tmp_path / "sessions" / "owner-stream.jsonl")
+  # A writer that attached without naming its run: its rows are no chain's.
+  _writer_rows(log, "runner_unnamed", None, _parked_turn("Unnamed run: write a note.", "call_unnamed"))
+
+  assert _run(SessionContextBuilder(agent_session_log=log, run_chain=("bg_1", "bg_2")).build()) == []
+
+
+def test_a_forked_successor_seeds_once_from_its_chains_rows_and_names_the_seed(tmp_path: Path) -> None:
+  source = _shared_stream(tmp_path)
+  own = AgentSessionLog(path=tmp_path / "next-epoch" / "owner-stream.jsonl")
+  # Another run already wrote to the successor's stream, a seed of its own included.
+  _run(own.append({"type": "fork_seed", "source_log_path": "elsewhere", "messages": [
+    {"role": "user", "content": "Other job seed."},
+  ], "control_run_id": "bg_9"}))
+
+  def build() -> list[dict]:
+    return _run(SessionContextBuilder(
+      agent_session_log=own, fork_source_log=source, run_chain=("bg_4", "bg_5"),
+    ).build())
+
+  first = build()
+
+  assert first[0] == {"role": "user", "content": "Own job: write the own note."}
+  assert "Other job" not in json.dumps(first)
+  assert build() == first
+  seeds = _fork_seeds(own)
+  assert [seed.get("control_run_id") for seed in seeds] == ["bg_9", "bg_5"]

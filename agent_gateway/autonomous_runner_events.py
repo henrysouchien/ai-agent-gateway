@@ -10,18 +10,20 @@ from .autonomous_runner_state import (
 )
 from .autonomous_control_files import find_closed_json_record
 from .autonomous_control_contract import (
-  AUTONOMOUS_OPERATOR_RECORD_FIELDS,
+  AUTONOMOUS_OPERATOR_INBOX_RECORD_KINDS,
 )
 from .autonomous_launch_envelope import AutonomousControlAuthority
 
 
-_OPERATOR_RECORD_FIELDS = AUTONOMOUS_OPERATOR_RECORD_FIELDS
-
-
 def event_for_record(record: AutonomousTask, event: dict[str, Any]) -> dict[str, Any]:
+  """The event as this record's run publishes it: every event the runner records, publishes or
+  seeds for replay passes here, so its run identity, and the kind its state events report, is
+  stated once."""
   event_copy = dict(event)
   event_copy["run_id"] = record.control_run_id
   event_copy["control_run_id"] = record.control_run_id
+  if event_copy.get("type") == "run_state_changed":
+    event_copy["kind"] = "autonomous"
   return event_copy
 
 
@@ -96,26 +98,26 @@ def operator_inbox_record_for_message_id(
     )
 
   def matches(payload: dict[str, Any]) -> bool:
+    # The decode closed each line over its kind; a pause line names no message.
     if (
-      set(payload) != _OPERATOR_RECORD_FIELDS
-      or payload.get("version") != 1
-      or payload.get("kind") != "operator_message"
-      or payload.get("task_id") != record.task_id
-      or payload.get("control_run_id") != record.control_run_id
-      or payload.get("session_id") != record.session_id
-      or payload.get("channel_id") != record.channel_id
+      payload["task_id"] != record.task_id
+      or payload["control_run_id"] != record.control_run_id
+      or payload["session_id"] != record.session_id
+      or payload["channel_id"] != record.channel_id
     ):
       raise RuntimeError(
         "autonomous operator record violates its closed contract"
       )
-    return payload.get("message_id") == message_id
+    return (
+      payload["kind"] == "operator_message"
+      and payload["message_id"] == message_id
+    )
 
   return find_closed_json_record(
     record.operator_inbox_path,
     expected_device=authority.operator_inbox_device,
     expected_inode=authority.operator_inbox_inode,
-    kind="operator_message",
-    fields=_OPERATOR_RECORD_FIELDS,
+    kinds=AUTONOMOUS_OPERATOR_INBOX_RECORD_KINDS,
     predicate=matches,
   )
 

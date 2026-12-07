@@ -34,7 +34,7 @@ from agent_gateway.secret_boundary import SecretBoundary
 from agent_gateway.sdk_runner import AgentSDKRunner
 from agent_gateway.server import ChatRuntime, GatewayServerConfig, create_gateway_app
 from agent_gateway.server_models import SystemPrompt
-from agent_gateway.session import SessionStream
+from agent_gateway.session import SessionStream, SlotReservedOutcome
 from agent_gateway.session_recap import (
   compute_recap,
   compute_recap_from_events,
@@ -758,7 +758,9 @@ def _attach_active_turn(session, *, closed: bool = False) -> SessionStream:
   if closed:
     event_log.append({"type": "stream_complete", "usage": {}, "ts": 3.0})
   active_turn = SessionStream(event_log=event_log, runner_task=None)
-  session.active_turn = active_turn
+  reserve = session.reserve_turn("chat")
+  assert isinstance(reserve, SlotReservedOutcome)
+  session.attach_turn(reserve.claim, active_turn)
   return active_turn
 
 
@@ -776,7 +778,9 @@ def _attach_deferred_terminal_turn(session) -> SessionStream:
   )
   event_log.append({"type": "stream_complete", "usage": {}, "ts": 3.0})
   active_turn = SessionStream(event_log=event_log, runner_task=None)
-  session.active_turn = active_turn
+  reserve = session.reserve_turn("chat")
+  assert isinstance(reserve, SlotReservedOutcome)
+  session.attach_turn(reserve.claim, active_turn)
   return active_turn
 
 

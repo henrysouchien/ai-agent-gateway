@@ -75,6 +75,8 @@ class CommercialClaimVerifier:
       raise CommercialClaimError("start_authority_expired")
     if claim.environment != self._trust.environment:
       raise CommercialClaimError("environment_mismatch")
+    if claim.manifest_version not in self._trust.manifest_versions:
+      raise CommercialClaimError("manifest_skew")
     current_terms_revision = self._trust.current_agreement_terms_revision(
       claim.agreement_id
     )
@@ -112,6 +114,10 @@ class CommercialClaimVerifier:
       raise CommercialClaimError("invalid_verification_time")
     if current < claim.issued_at or current >= claim.expires_at:
       raise CommercialClaimError("start_authority_expired")
+    if claim.environment != self._trust.environment:
+      raise CommercialClaimError("environment_mismatch")
+    if claim.manifest_version not in self._trust.manifest_versions:
+      raise CommercialClaimError("manifest_skew")
     current_terms_revision = self._trust.current_agreement_terms_revision(
       claim.agreement_id
     )

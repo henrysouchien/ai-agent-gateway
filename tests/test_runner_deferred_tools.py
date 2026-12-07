@@ -217,7 +217,7 @@ def test_tools_added_across_a_session_never_touch_the_cached_prefix(
   catalog = _Catalog([_tool("read"), _tool("write", cache_control={"type": "ephemeral"}), _tool("skill_only")])
   results = {
     "load_tools": {"loaded_servers": ["m"], "_load_servers": ["m"]},
-    "invoke_skill": {"ok": True, "_active_skill_allow": ["skill_only"]},
+    "invoke_skill": {"ok": True},
   }
   provider = provider_type()
   runner, requests = _runner(
@@ -241,16 +241,16 @@ def test_tools_added_across_a_session_never_touch_the_cached_prefix(
   # load_tools adds two MCP tools; the tool_result of that call exposes them.
   catalog.tools += [_tool("mcp_b"), _tool("mcp_a")]
   entry = _call(runner, base_kwargs, "t1", "load_tools")
-  assert entry["exposed_tools"] == ["mcp_a", "mcp_b"]
+  assert entry["exposed_tools"] == ["mcp_b", "mcp_a"]
   _turn_messages(history, "t1", "load_tools", entry)
   _request(runner, history, base_kwargs)
   second = requests[-1]
   assert _bytes(second["tools"][:2]) == anchor_bytes
   assert [(t["name"], t.get("defer_loading")) for t in second["tools"][2:]] == [
-    ("mcp_a", True), ("mcp_b", True), ("skill_only", True),
+    ("mcp_b", True), ("mcp_a", True), ("skill_only", True),
   ]
   assert all("cache_control" not in t for t in second["tools"][2:])
-  assert _references(second["messages"][2]) == ["mcp_a", "mcp_b"]
+  assert _references(second["messages"][2]) == ["mcp_b", "mcp_a"]
   # The API rejects tool_reference mixed with other content in one tool_result:
   # the referencing tool_result holds only references, and the call's own
   # result follows it in the same user message, labelled by tool_use_id.
@@ -260,37 +260,14 @@ def test_tools_added_across_a_session_never_touch_the_cached_prefix(
   assert moved["type"] == "text" and json.loads(moved["text"])["loaded_servers"] == ["m"]
   assert "exposed_tools" not in _bytes(second)
 
-  # invoke_skill lifts the exclusion: the added tool is deferred and referenced.
+  # A skill with no loads leaves the tools array and exclusions unchanged.
   entry = _call(runner, base_kwargs, "t2", "invoke_skill")
-  assert entry["exposed_tools"] == ["skill_only"]
+  assert not entry.get("exposed_tools")
   _turn_messages(history, "t2", "invoke_skill", entry)
   _request(runner, history, base_kwargs)
   third = requests[-1]
-  assert _bytes(third["tools"][:2]) == anchor_bytes
-  assert [t["name"] for t in third["tools"][2:]] == ["mcp_a", "mcp_b", "skill_only"]
-  assert _references(third["messages"][4]) == ["skill_only"]
-  assert _bytes(_without_markers(third["messages"][:3])) == _bytes(_without_markers(second["messages"]))
-
-  # The run ends and the skill allow clears; the next turn is a new runner on
-  # the same session, replaying the stored history.
-  runner._active_skill_allow.clear()
-  next_runner, next_requests = _runner(
-    provider_type(), catalog, results, session=session, excluded={"skill_only"},
-    model=model, auth_config=auth_config, effort=effort,
-  )
-  next_kwargs = {"tools": next_runner._filter_excluded_tool_definitions(next_runner._default_tool_definitions())}
-  assert "skill_only" not in {t["name"] for t in next_kwargs["tools"]}
-  history.append({"role": "user", "content": "next question"})
-  _request(next_runner, history, next_kwargs)
-  fourth = next_requests[-1]
-  assert _bytes(fourth["tools"][:2]) == anchor_bytes
-  # The tool the history still references keeps its (deferred) definition.
-  assert [t["name"] for t in fourth["tools"][2:]] == ["mcp_a", "mcp_b", "skill_only"]
-  assert all(t["defer_loading"] is True for t in fourth["tools"][2:])
-  # It is on the wire only for the reference: it is not advertised, so a fork
-  # (whose ceiling reads the advertised names) cannot inherit it as authority.
-  assert next_runner._last_request_advertised_tool_names == {"read", "write", "mcp_a", "mcp_b"}
-  assert _bytes(_without_markers(fourth["messages"][:5])) == _bytes(_without_markers(third["messages"]))
+  assert _bytes(third["tools"]) == _bytes(second["tools"])
+  assert runner._last_request_advertised_tool_names == {"read", "write", "mcp_a", "mcp_b"}
 
 
 def test_a_reference_is_dropped_when_its_tool_is_absent_from_the_request_tools() -> None:

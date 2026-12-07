@@ -14,6 +14,9 @@ task passes ``AdmittedTask._identity_and_grants`` unchanged.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from typing import Any
+
 from agent_workflow_contracts import (
   AdmittedTask,
   AgentExecutionSnapshot,
@@ -26,6 +29,7 @@ from agent_workflow_contracts import (
   LogicalTaskRef,
   OutcomePolicy,
   OutcomeRoute,
+  ProviderToolDefinition,
   ResultRequirement,
   TaskResultProvenance,
   ToolGrant,
@@ -90,6 +94,7 @@ def sealed_admitted_task(
   capability: str = SOURCE_CAPABILITY,
   terminal_on_persist: bool = True,
   result_requires_persist: bool = False,
+  provider_tool_definitions: tuple[Mapping[str, Any], ...] | None = None,
 ) -> AdmittedTask:
   """Return an admitted task granting exactly one source-reading tool."""
 
@@ -141,9 +146,17 @@ def sealed_admitted_task(
       tool_grant_strategy="reissue_exact",
       control_message_strategy="admitted_exact",
     ),
+    provider_tool_definitions=(
+      None
+      if provider_tool_definitions is None
+      else tuple(
+        ProviderToolDefinition(definition=dict(definition))
+        for definition in provider_tool_definitions
+      )
+    ),
   )
   payload = {
-    "schema_version": "1.0",
+    "schema_version": "1.0" if provider_tool_definitions is None else "1.1",
     "admitted_task_id": f"admitted:{attempt.physical_task_id}",
     "logical_task": logical_task.model_dump(mode="json"),
     "attempt": attempt.model_dump(mode="json"),

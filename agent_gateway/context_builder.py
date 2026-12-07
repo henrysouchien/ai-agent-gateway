@@ -3,15 +3,14 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from bisect import bisect_right
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import Any
 
 from .agent_session_log import AgentSessionLog, LogEntry
 from hank_model_transport.providers.base import truncate_to_last_compaction
-from .research_file_current_projection import (
-  ResearchFileCurrentProjection,
-  load_research_file_current_projection,
-)
+from .research_file_current_projection import load_research_file_current_projection
 from .secret_boundary import sanitize_tool_event
 from .server_compaction import PREVIOUS_TURN_RECAP_HEADER
 from .skill_lifecycle import drain_owned_lifecycle_task
@@ -54,6 +53,15 @@ _RECAP_USAGE_FIELDS = (
   "cost", "turns", "model",
 )
 
+# What the model is shown where a turn recorded as `caller_aborted` ends (a
+# person's Stop, the session expiring, a research-file cancel). It stands in the
+# assistant's place, so the stopped prompt stays in the history (the person may
+# say "continue") without reading as a request that still waits for an answer.
+_STOPPED_TURN_MARKER = (
+  "[Session log] This turn was stopped before it finished. The request above "
+  "is closed, not pending: do not resume or answer it unless the user asks."
+)
+
 
 def _pick(source: Any, fields: tuple[str, ...]) -> dict[str, Any]:
   if not isinstance(source, dict):
@@ -79,6 +87,42 @@ def _recap_replay_projection(event: dict[str, Any]) -> dict[str, Any]:
   return projection
 
 
+async def rows_outside_run_chain(
+  agent_session_log: AgentSessionLog,
+  run_chain: tuple[str, ...],
+) -> Callable[[LogEntry], bool]:
+  """The rows of a stream many runs share that belong to no run of ``run_chain``.
+
+  Every autonomous run of one owner, profile and provider appends to one
+  stream. A writer's ``attach`` row names the run it attaches as
+  (``control_run_id``) and opens that run's segment, which the next writer's
+  attach closes: the writer lease admits one writer at a time, so each row in
+  between is that run's, whoever appended it (its runner, its dispatcher, its
+  sub-agents, and the next writer settling it on recovery). A run also writes
+  before its writer attaches (a fork seed, a continued call's result); such a
+  row carries no ``runner_id`` and names its run itself, wherever it sits.
+  """
+
+  attaches, _ = await agent_session_log.query_current_strict(
+    event_types={"attach"},
+    role="writer",
+    order="asc",
+  )
+  segment_starts = [entry.seq for entry in attaches]
+  segment_in_chain = [
+    entry.event.get("control_run_id") in run_chain for entry in attaches
+  ]
+
+  def outside(entry: LogEntry) -> bool:
+    event = entry.event
+    if event.get("runner_id") is None and "control_run_id" in event:
+      return event["control_run_id"] not in run_chain
+    segment = bisect_right(segment_starts, entry.seq) - 1
+    return segment < 0 or not segment_in_chain[segment]
+
+  return outside
+
+
 @dataclass
 class SessionContextBuilder:
   """Build replay context from a durable session log.
@@ -88,11 +132,21 @@ class SessionContextBuilder:
   rows, cut at the last compaction block exactly as the provider request is.
   A forked session's log opens with one `fork_seed` event holding its source
   log's replay at fork time; that seed is the prefix until a summary covers it.
+  On a stream many runs share, `run_chain` keeps the replay to those runs' rows.
   """
 
   agent_session_log: AgentSessionLog
   # The log this session forked from, read once to seed `agent_session_log`.
   fork_source_log: AgentSessionLog | None = None
+  # The resume chain this replay is of, oldest run first and the run asking
+  # last, when the log is an autonomous stream (`rows_outside_run_chain`);
+  # None when the whole log is one session's.
+  run_chain: tuple[str, ...] | None = None
+
+  async def _rows_outside_replay(self) -> Callable[[LogEntry], bool]:
+    if self.run_chain is None:
+      return lambda _entry: False
+    return await rows_outside_run_chain(self.agent_session_log, self.run_chain)
 
   async def build(self) -> list[Message]:
     fork_source_log = self.fork_source_log
@@ -103,14 +157,21 @@ class SessionContextBuilder:
         seeded, _ = await self.agent_session_log.query_current_strict(
           event_types={"fork_seed"},
           limit=1,
+          exclude_entry=await self._rows_outside_replay(),
         )
         if not seeded:
           await self.agent_session_log.append({
             "type": "fork_seed",
             "source_log_path": str(fork_source_log.path),
             "messages": await SessionContextBuilder(
-              agent_session_log=fork_source_log
+              agent_session_log=fork_source_log,
+              run_chain=self.run_chain,
             ).build(),
+            # Written before this run's writer attaches: the seed names it.
+            **(
+              {"control_run_id": self.run_chain[-1]}
+              if self.run_chain is not None else {}
+            ),
           })
 
       # A cancelled first turn finishes cancelling only once the seed is
@@ -128,10 +189,15 @@ class SessionContextBuilder:
       self.agent_session_log,
       snapshot_max_seq=snapshot_max_seq,
     )
+    outside_replay = await self._rows_outside_replay()
+
+    def hidden(entry: LogEntry) -> bool:
+      return current_projection.excludes(entry) or outside_replay(entry)
+
     current_query = {
       "before_seq": snapshot_max_seq,
       "exclude_entry": lambda entry: (
-        current_projection.excludes(entry)
+        hidden(entry)
         or entry.event.get("role") == "sub_agent"
       ),
     }
@@ -165,7 +231,8 @@ class SessionContextBuilder:
     )
     fork_seed = fork_seeds[0] if fork_seeds else None
     interrupted_context = await self._latest_interrupted_run_context(
-      current_projection=current_projection,
+      cutoff_seq=current_projection.cutoff_seq,
+      hidden=hidden,
       snapshot_max_seq=snapshot_max_seq,
     )
 
@@ -236,9 +303,12 @@ class SessionContextBuilder:
     them so results from earlier turns age too (``tool_result_aging``).
     """
 
+    outside_replay = await self._rows_outside_replay()
     entries, _ = await self.agent_session_log.query_current_strict(
       event_types={"tool_call_complete"},
-      exclude_entry=lambda entry: entry.event.get("role") == "sub_agent",
+      exclude_entry=lambda entry: (
+        entry.event.get("role") == "sub_agent" or outside_replay(entry)
+      ),
     )
     return {
       entry.event["tool_call_id"]: entry.event["aging_stub"]
@@ -250,17 +320,18 @@ class SessionContextBuilder:
   async def _latest_interrupted_run_context(
     self,
     *,
-    current_projection: ResearchFileCurrentProjection,
+    cutoff_seq: int,
+    hidden: Callable[[LogEntry], bool],
     snapshot_max_seq: int,
   ) -> _InterruptedRunContext | None:
     lifecycle_entries, _ = await self.agent_session_log.query_current_strict(
       event_types={"attach", "detach", "interrupted"},
       role="writer",
-      after_seq=current_projection.cutoff_seq + 1,
+      after_seq=cutoff_seq + 1,
       before_seq=snapshot_max_seq,
       order="desc",
       limit=100,
-      exclude_entry=current_projection.excludes,
+      exclude_entry=hidden,
     )
     if not lifecycle_entries:
       return None
@@ -289,24 +360,27 @@ class SessionContextBuilder:
     )
     if interruption is None:
       return None
+    if interruption.event.get("reason") == "caller_aborted":
+      # A stop is no recovery context: it replays where the stopped turn ended.
+      return None
 
     window_end_seq = before_seq if before_seq is not None else snapshot_max_seq
     window_start_after = max(
       segment_start_seq + 1,
-      current_projection.cutoff_seq + 1,
+      cutoff_seq + 1,
     )
     tool_interruptions, _ = await self.agent_session_log.query_current_strict(
       event_types={"tool_call_interrupted"},
       after_seq=window_start_after,
       before_seq=window_end_seq,
       order="asc",
-      exclude_entry=current_projection.excludes,
+      exclude_entry=hidden,
     )
     window_entries, _ = await self.agent_session_log.query_current_strict(
       after_seq=window_start_after,
       before_seq=window_end_seq,
       order="asc",
-      exclude_entry=current_projection.excludes,
+      exclude_entry=hidden,
     )
     covered_tail_seqs = {interruption.seq}
     covered_tail_seqs.update(
@@ -439,13 +513,14 @@ class SessionContextBuilder:
     return {
       "role": "user",
       "content": f"## Previous run state\n\n{body}",
+      "origin": "runner",
     }
 
   def _todo_snapshot_to_message(self, entry: LogEntry) -> Message:
     from .todo_checklist import render_checklist_projection, TodoChecklist
 
     checklist = TodoChecklist.from_payload(entry.event)
-    return {"role": "user", "content": render_checklist_projection(checklist)}
+    return {"role": "user", "content": render_checklist_projection(checklist), "origin": "runner"}
 
   def _summarize_sub_agent_work(self, entries: list[LogEntry]) -> list[dict[str, Any]]:
     by_sub_agent: dict[str, dict[str, Any]] = {}
@@ -590,7 +665,7 @@ class SessionContextBuilder:
               ),
             })
         if terminal_context:
-          groups.append([{"role": "user", "content": terminal_context}])
+          groups.append([{"role": "user", "content": terminal_context, "origin": "runner"}])
         continue
       for message in rendered if isinstance(rendered, list) else [rendered]:
         group = [message]
@@ -649,14 +724,19 @@ class SessionContextBuilder:
   def _entry_to_message(self, event_type: str, event: dict[str, Any]) -> Message | list[Message] | None:
     event = sanitize_tool_event(event, sink="context_replay")
     if event_type == "user_message":
-      return {
+      user_msg: Message = {
         "role": "user",
         "content": event.get("content", ""),
       }
+      origin = event.get("origin")
+      if origin in {"client", "runner"}:
+        user_msg["origin"] = origin
+      return user_msg
     if event_type == "session_recap":
       return {
         "role": "user",
         "content": f"{PREVIOUS_TURN_RECAP_HEADER}\n\n" + json.dumps(_recap_replay_projection(event), sort_keys=True, default=str),
+        "origin": "runner",
       }
 
     if event_type == "assistant_message":
@@ -746,6 +826,11 @@ class SessionContextBuilder:
 
     if event_type == "interrupted":
       reason = str(event.get("reason") or "unknown")
+      if reason == "caller_aborted":
+        return {
+          "role": "assistant",
+          "content": [{"type": "text", "text": _STOPPED_TURN_MARKER}],
+        }
       return {
         "role": "user",
         "content": f"[Session log] Previous run ended with interruption reason: {reason}.",

@@ -5,6 +5,7 @@ from itertools import count
 import json
 import os
 from pathlib import Path
+from collections.abc import Mapping
 from typing import Any
 
 from agent_gateway import AgentRunner
@@ -160,6 +161,8 @@ def _make_app(
   autonomous_api_dir: Path | None = API_DIR,
   identity_resolver=fake_identity_resolver,
   mcp_user_key_lookup=fake_mcp_user_key_lookup,
+  channel_profile_allowlist: Mapping[str, frozenset[str]] | None = None,
+  tool_settings_store_for: Any | None = None,
 ):
   monkeypatch.setenv("AGENT_API_USER_CLAIM_HMAC_KEY", HMAC_KEY)
   monkeypatch.setenv("AGENT_GATEWAY_AUTONOMOUS_LOG_DIR", str(tmp_path / "autonomous-logs"))
@@ -198,12 +201,14 @@ def _make_app(
       ),
       autonomous_api_dir=autonomous_api_dir,
       control_skills_dir=control_skills_dir,
+      tool_settings_store_for=tool_settings_store_for,
       control_skill_catalog=control_skill_catalog,
       control_profile_names_provider=control_profile_names_provider,
       control_profile_loader=control_profile_loader,
       dispatch_scope_validator=dispatch_scope_validator,
       identity_resolver=identity_resolver,
       mcp_user_key_lookup=mcp_user_key_lookup,
+      channel_profile_allowlist=channel_profile_allowlist,
       claim_signing_authority=(
         GatewayClaimSigningAuthority(HMAC_KEY)
         if claim_signing_authority_installed
@@ -243,7 +248,14 @@ def _install_fake_spawn(
   monkeypatch.setattr(autonomous_runner, "_get_process_group_id", lambda pid: pid)
 
   def signal_process_group(process_group_id: int, signal_number: int) -> None:
-    _FAKE_PROCESSES[process_group_id].returncode = -signal_number
+    process = _FAKE_PROCESSES[process_group_id]
+    if signal_number == 0:
+      # Signal 0 is the reaper's probe of the group: it changes nothing, and
+      # answers "no such process" once the fake's only member has exited.
+      if process.returncode is not None:
+        raise ProcessLookupError(process_group_id)
+      return
+    process.returncode = -signal_number
 
   monkeypatch.setattr(autonomous_runner, "_signal_process_group", signal_process_group)
   return processes, envs

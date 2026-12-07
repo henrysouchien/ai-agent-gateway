@@ -129,6 +129,7 @@ def credentials_resolver(test_api_key: str, test_user_id: str, test_channel: str
     return ResolverResult(
       user_id=test_user_id,
       channel=test_channel,
+      signed_in_person=test_channel != "mcp",
       auth_config=auth_config,
       credential_principal="service",
       allow_service_for_interactive=True,

@@ -142,7 +142,7 @@ def test_max_tokens_turn_with_no_tool_use_continues_with_nudge() -> None:
 
     assert len(seen_messages) == 2, "run must continue past the truncated turn"
     follow_up = seen_messages[1]
-    assert follow_up[-1] == {"role": "user", "content": _MAX_TOKENS_NUDGE}
+    assert follow_up[-1] == {"role": "user", "content": _MAX_TOKENS_NUDGE, "origin": "runner"}
     # The continuation asks for the complete call; it never narrows the judgment.
     nudge = _MAX_TOKENS_NUDGE.lower()
     assert "complete" in nudge
@@ -342,6 +342,7 @@ def test_parent_message_breaks_child_max_tokens_logical_response(
         "Operator update for this task:\n"
         "- id=msg-steer: Discard the prior draft. Return only X."
       ),
+      "origin": "runner",
     }
     assistant_entries, _ = await durable_log.query(
       event_types={"assistant_message"},

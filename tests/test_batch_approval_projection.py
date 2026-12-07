@@ -120,8 +120,9 @@ def _session(user_id: str = "1", channel: str = "tui") -> SimpleNamespace:
 
 
 def _install_pending(session: SimpleNamespace, approval_id: str = "approval-1") -> None:
-  session.pending_tools["tool-1"] = {
+  session.pending_tools[approval_id] = {
     "approval_id": approval_id,
+    "tool_call_id": "tool-1",
     "nonce": "nonce-1",
     "status": "approval_pending",
     "stage_run_seq": 3,
@@ -154,7 +155,7 @@ def test_projection_rejects_present_invalid_stage_identity(
   registry = BatchApprovalProjectionRegistry()
   session = _session()
   _install_pending(session)
-  session.pending_tools["tool-1"]["stage_run_seq"] = stage_run_seq
+  session.pending_tools["approval-1"]["stage_run_seq"] = stage_run_seq
 
   with pytest.raises(
     ValueError,
@@ -545,8 +546,8 @@ def test_batch_drain_retains_projection_published_then_removed_from_carrier() ->
       for projection in registry._projection_snapshot_for_batch(("1", 15))
     ] == ["approval-transient-after-fence"]
 
-    session.pending_tools.pop("tool-1")
-    session.approval_queues.pop("tool-1", None)
+    session.pending_tools.pop("approval-transient-after-fence")
+    session.approval_queues.pop("approval-transient-after-fence", None)
     drained = await registry.snapshot_after_batch_drain(
       owner_user_id="1",
       batch_id=15,

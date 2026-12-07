@@ -173,8 +173,32 @@ def reject_unsafe_path(path: str) -> None:
 
 
 def user_desk_root(data_dir: Path, storage_id: str) -> Path:
-  """Locate a desk using the storage id already parsed at its entry boundary."""
+  """Locate a desk using the storage id already parsed at its entry boundary.
+
+  The desk is the child-writable, replicated unit: ``<data_dir>/users/<storage_id>``. The
+  parent's own databases are not in it (``user_desk_gateway_root``).
+  """
+  if data_dir.parent.name == "users":
+    raise ArtifactPathError(
+      f"data_dir {data_dir} is already scoped under users/; refusing nested users/{storage_id}"
+    )
   return data_dir / "users" / storage_id
+
+
+def user_desk_gateway_root(data_dir: Path, storage_id: str) -> Path:
+  """The desk's parent-only gateway root, ``<data_dir>/gateway/desks/<storage_id>``.
+
+  A sibling of ``user_desk_root`` and never beneath it: a contained child's write grant covers
+  the desk, so the run owner's databases (the jobs and autonomous-run databases of a placed
+  runtime) live here instead. Replicated and restored with the desk under the same writer
+  lease and ``users/<storage_id>/`` replica prefix, as ``gateway/<name>``. The one spelling of
+  the root: ``runtime_placement`` builds its registry on it and ``desk_sync`` reaches it through
+  that registry. Child containment does not import it: it registers the root through
+  ``runtime_placement.placed_parent_only_roots`` and no child rule names this root or an
+  ancestor of it. The storage id is already parsed at its entry boundary, as for
+  ``user_desk_root``.
+  """
+  return data_dir / "gateway" / "desks" / storage_id
 
 
 def user_friction_queue_dir(data_dir: Path, storage_id: str) -> Path:
@@ -186,10 +210,15 @@ def user_workspace_root(user_id: str) -> Path:
   return (user_desk_root(user_data_dir(), user_id) / "workspace").resolve()
 
 
+def desk_issue_inbox_db_path(workspace_root: Path) -> Path:
+  """Locate a desk's issue inbox without creating its directory."""
+  return _resolve_under_workspace(workspace_root, "issue-inbox", _ISSUE_INBOX_DB_FILENAME)
+
+
 def user_issue_inbox_db_path(user_id: str) -> Path:
   """Resolve durable issue intake within the authenticated user's workspace."""
   root = user_workspace_root(user_id)
-  path = _resolve_under_workspace(root, "issue-inbox", _ISSUE_INBOX_DB_FILENAME)
+  path = desk_issue_inbox_db_path(root)
   path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
   return path
 
@@ -223,9 +252,7 @@ def existing_user_issue_inbox_db_paths(
 
       identity = parse_storage_identity(user_dir.name)
       workspace_root = (user_desk_root(data_dir, identity.storage_id) / "workspace").resolve()
-      path = _resolve_under_workspace(
-        workspace_root, "issue-inbox", _ISSUE_INBOX_DB_FILENAME,
-      )
+      path = desk_issue_inbox_db_path(workspace_root)
     except (ArtifactPathError, StorageIdentityFinding) as exc:
       log.warning("issue-inbox enumeration skipped user directory %r: %s", user_dir.name, exc)
       continue
@@ -257,6 +284,34 @@ def user_data_dir(
   return state_root / "hank" / "data"
 
 
+CODE_EXECUTE_WORK_DIR_ROOT_ENV = "CODE_EXECUTE_WORK_DIR_ROOT"
+
+
+def code_execute_work_dir_root(
+  *, environ: Mapping[str, str] | None = None,
+) -> Path:
+  """The shared code_execute scratch root: `CODE_EXECUTE_WORK_DIR_ROOT`, else
+  `<user data>/code_execute`. Retention sweeps it (`api/retention_catalog.py`,
+  `code_execute_orphans`); Docker must see it, and colima mounts `$HOME`, not
+  the system temp dir."""
+  env = os.environ if environ is None else environ
+  configured = env.get(CODE_EXECUTE_WORK_DIR_ROOT_ENV, "").strip()
+  if configured:
+    return Path(configured).expanduser()
+  return user_data_dir(environ=env) / "code_execute"
+
+
+def user_code_execute_work_dir(
+  storage_id: str, *, environ: Mapping[str, str] | None = None,
+) -> Path:
+  """One desk's code_execute scratch, below the shared root.
+
+  A session's cells run here. A contained autonomous child is granted this
+  directory read-write and never the shared root, so no desk reaches
+  another desk's cells."""
+  return code_execute_work_dir_root(environ=environ) / storage_id
+
+
 INDUSTRY_ARTIFACTS_DIR_ENV = "INDUSTRY_ARTIFACTS_DIR"
 
 
@@ -278,10 +333,10 @@ def industry_artifacts_dir(
 
 
 def autonomous_log_dir(*, environ: Mapping[str, str] | None = None) -> Path | None:
-  """The autonomous run store the gateway writes, or None when none is configured.
+  """The configured autonomous run store, or None when no environment names one.
 
-  Writer (``server.py`` autonomous storage root) and offline readers
-  (``session_archive``) resolve it here, so they cannot name different roots.
+  Writer (``server.py`` storage root) resolves it here; where a run's records are
+  written when it is None is ``autonomous_registry_dir``.
   """
   env = os.environ if environ is None else environ
   explicit = env.get("AGENT_GATEWAY_AUTONOMOUS_LOG_DIR", "").strip()
@@ -294,6 +349,50 @@ def autonomous_log_dir(*, environ: Mapping[str, str] | None = None) -> Path | No
   if legacy_agents_log_dir:
     return Path(legacy_agents_log_dir).expanduser()
   return None
+
+
+def autonomous_registry_dir(*, environ: Mapping[str, str] | None = None) -> Path:
+  """The directory ``AutonomousRegistry`` writes run records to.
+
+  The configured root (``autonomous_log_dir``), else the registry's default. The
+  registry's default directory and an environment-scoped offline reader
+  (``session_archive`` without a records root) resolve it here, so they cannot
+  name different directories; an explicit ``AutonomousRegistry(log_dir=...)`` or a
+  records root names its own.
+  """
+  return autonomous_log_dir(environ=environ) or Path("~/.cache/agent-gateway/autonomous").expanduser()
+
+
+AUTONOMOUS_RUNS_DB_ENV = "HANK_AUTONOMOUS_RUNS_DB_PATH"
+AUTONOMOUS_RUNS_DB_FILE_NAME = "autonomous-runs.sqlite3"
+
+
+def autonomous_run_store_path(
+  log_dir: Path, *, environ: Mapping[str, str] | None = None,
+) -> Path:
+  """The run owner's database (``autonomous_run_store``) for a registry whose records are in ``log_dir``.
+
+  Unplaced: ``autonomous-runs.sqlite3`` in ``log_dir`` itself, the scope of that
+  registry's run-mutation lock. Placed (the placement owner answers through
+  ``runtime_placement.placed_state_path``): ``HANK_AUTONOMOUS_RUNS_DB_PATH`` must be
+  set and, resolved, be exactly the registered path (in the desk's gateway root, never
+  in the desk); anything else raises ``PlacedRunStoreLocationError``, so a placed runtime
+  never writes its run records anywhere but where the placement registered them.
+  """
+  from .autonomous_run_store import PlacedRunStoreLocationError
+  from .runtime_placement import placed_state_path
+
+  env = os.environ if environ is None else environ
+  registered = placed_state_path(AUTONOMOUS_RUNS_DB_ENV, env)
+  if registered is None:
+    return log_dir / AUTONOMOUS_RUNS_DB_FILE_NAME
+  configured = env.get(AUTONOMOUS_RUNS_DB_ENV)
+  if configured is None or Path(configured).resolve() != registered.resolve():
+    raise PlacedRunStoreLocationError(
+      "HANK_USER_STORAGE_ID makes this process a placed runtime, so HANK_AUTONOMOUS_RUNS_DB_PATH must be "
+      f"set to the registered path placed_state_path answers ({registered}); it is {configured!r}"
+    )
+  return Path(configured)
 
 
 def resolve_issue_inbox_db_path(

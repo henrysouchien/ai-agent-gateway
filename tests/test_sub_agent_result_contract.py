@@ -18,18 +18,20 @@ from agent_workflow_contracts import (
 from pydantic import ValidationError
 
 from agent_gateway.sub_agent_result_contract import (
-  CompactReport,
+  ArtifactBriefReport,
   ContractValidationError,
   ContractValidationResult,
   Finding,
   FinalNarrativeArtifactReference,
   FmsArtifactReference,
   REPORT_FINDINGS_MAX_ITEMS,
-  VerifyFindingReport,
+  REPORT_SERIALIZED_MAX_BYTES,
+  ReportBase,
   build_task_result,
   canonical_projection,
   canonical_report_size_bytes,
   child_evidence_fits_externalization_bound,
+  project_report_for_parent,
   report_contract_ref,
 )
 
@@ -77,38 +79,49 @@ def _narrative_reference(text: str) -> FinalNarrativeArtifactReference:
 def _compact_payload() -> dict[str, object]:
   return {
     "summary": "The filing supports the claim.",
-    "findings": [{"claim": "Revenue accelerated.", "confidence": "high"}],
+    "findings": [{"claim": "Revenue accelerated.", "confidence_note": "high"}],
     "artifacts": [{"kind": "fms_artifact", "artifact_ref": "fms://artifact/123"}],
     "caveats": ["Management guidance remains unaudited."],
   }
 
 
 def test_compact_report_preserves_typed_durable_references() -> None:
-  report = CompactReport.model_validate(_compact_payload())
+  report = ReportBase.model_validate(_compact_payload())
 
   assert isinstance(report.artifacts[0], FmsArtifactReference)
   assert report.artifacts[0].retention == "durable"
   assert canonical_report_size_bytes(report) > 0
 
 
-def test_report_contracts_enforce_semantic_shape_and_caps() -> None:
+def test_a_findings_confidence_key_of_its_old_name_is_refused() -> None:
+  # JC-4 B9: a clean rename with no alias, so the old key is an unknown field.
+  with pytest.raises(ValidationError, match="confidence"):
+    ReportBase.model_validate(
+      {"summary": "s", "findings": [{"claim": "c", "confidence": "high"}]}
+    )
+
+
+def test_report_contracts_enforce_semantic_shape_and_accept_rich_reports(tmp_path) -> None:
   with pytest.raises(ValidationError, match="Extra inputs are not permitted"):
-    CompactReport.model_validate({**_compact_payload(), "verdict": "supported"})
+    ArtifactBriefReport.model_validate({**_compact_payload(), "artifact_title": "Doc", "verdict": "supported"})
 
-  with pytest.raises(ValidationError):
-    CompactReport(
-      summary="bounded",
-      findings=[Finding(claim="finding")] * (REPORT_FINDINGS_MAX_ITEMS + 1),
-    )
+  # S-05: 20+ findings and long detailed summaries/claims must validate cleanly.
+  rich = ReportBase(
+    summary="S" * 5_000,
+    findings=[Finding(claim=f"Finding #{idx}: " + ("detail " * 300)) for idx in range(20)],
+    caveats=[f"Caveat #{idx}: " + ("note " * 150) for idx in range(12)],
+  )
+  assert len(rich.findings) == 20
+  assert len(rich.caveats) == 12
+  assert canonical_report_size_bytes(rich) > REPORT_SERIALIZED_MAX_BYTES
 
-  with pytest.raises(ValidationError):
-    VerifyFindingReport(
-      summary="The filing supports the claim.",
-      target_claim="Revenue accelerated.",
-      verdict="mostly_supported",  # pyright: ignore[reportArgumentType]  # negative: illegal verdict rejection
-      recommended_action="keep",
-    )
-
+  # Oversized reports compact for parent projection and spill full JSON when a spill_dir is given.
+  projected = project_report_for_parent(rich, spill_dir=tmp_path)
+  assert projected["truncated"] is True
+  assert projected["held_back_findings_count"] > 0
+  assert "spill_path" in projected
+  spilled_text = (tmp_path / projected["spill_path"].split("/")[-1]).read_text(encoding="utf-8")
+  assert "Finding #19:" in spilled_text
 
 def test_canonical_projection_binds_exact_json_bytes() -> None:
   contract = report_contract_ref("report-base-v1")
@@ -210,7 +223,7 @@ def test_evidence_admission_is_bounded_and_never_materializes_cycles() -> None:
 
 
 def test_contract_validation_result_requires_exactly_one_arm() -> None:
-  report = CompactReport(summary="ok")
+  report = ReportBase(summary="ok")
   error = ContractValidationError(code="invalid_report", message="invalid")
 
   with pytest.raises(ValueError, match="exactly one"):

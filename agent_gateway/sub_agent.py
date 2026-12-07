@@ -6,13 +6,13 @@ import datetime
 import inspect
 import json
 import logging
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from functools import partial
 import secrets
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
 from typing import Any, Awaitable, Callable, Mapping, cast
-from collections.abc import Collection, Sequence, Set as AbstractSet
+from collections.abc import Collection, Iterable, Sequence, Set as AbstractSet
 
 from pydantic import JsonValue, ValidationError
 
@@ -73,9 +73,12 @@ from .admission import (
   ParentContext,
   Refusal,
   SpawnRequest,
+  ToolAnswerer,
+  ToolQuestion,
   admit,
   capture_job_context,
   context_for_child,
+  declared_not_here_entries,
   root_context,
   current_parent_context,
 )
@@ -132,7 +135,12 @@ from .execution_snapshot import (
   resume_agent_execution_snapshot,
 )
 from hank_model_transport.policy_imports import require_inherited_role
-from .mcp_activation import RunAgentMcpActivationError
+from .mcp_activation import (
+  ACTIVATION_SOURCE_RUN_AGENT,
+  McpActivationFold,
+  RunAgentMcpActivationError,
+  record_shown_mcp_grants,
+)
 from .operation_catalog import (
   AgentOperationCatalog,
   OperationRefusedError,
@@ -175,6 +183,21 @@ from .sub_agent_skill_events import (
   SkillRunEventEmitter,
 )
 from .tool_definition import validate_live_tool_route_binding
+from .sealed_tool_loads import (
+  LOAD_TOOLS_TOOL_NAME,
+  SealedToolSet,
+  SealedToolSetError,
+  make_sealed_load_tools_handler,
+)
+from .sub_agent_tool_loads import (
+  registry_party_loads_for_replay,
+  restored_tool_loads,
+  sealed_loads_apply,
+  sealed_tool_set_for_child,
+  task_entry_sub_agent_id,
+  tool_load_recorder,
+)
+from .tool_availability import SkillDeclaration, ToolAnswer, ToolSource
 from .capability_resolution import (
   admitted_tool_routes,
   derive_dispatcher_allowlist,
@@ -264,12 +287,55 @@ _SUBJECT_CONTEXT_KEYS = frozenset({
 }) | PORTFOLIO_CONTEXT_NAMES
 
 
+def _child_job_id(*, tool_ctx: Any, runner: Any, fallback: str) -> str:
+  """The logical operation identity (``job_id``) a child shares across approval continuations.
+
+  A physical attempt's ``skill_run_id`` rotates per attempt; ``job_id`` does not,
+  so a build and its report on either side of a continuation resolve one logical operation.
+  A child inside a jobs-store run inherits that run's durable job id.
+  """
+  for candidate in (
+    getattr(tool_ctx, "job_id", None),
+    getattr(getattr(runner, "_gateway_session", None), "autonomous_jobs_store_job_id", None),
+    getattr(runner, "_job_id", None),
+  ):
+    if isinstance(candidate, str) and candidate.strip():
+      return candidate.strip()
+  return fallback
+
+
+def _nonblank_text(value: Any) -> str | None:
+  if isinstance(value, str) and value.strip():
+    return value.strip()
+  return None
+
+
+def _enclosing_control_run_id(
+  *, parent_session: GatewaySession | None, tool_ctx: Any,
+) -> str | None:
+  """The physical control-plane run a child executes inside, or ``None`` for chat.
+
+  Only an autonomous parent has one: its session's ``autonomous_control_run_id``,
+  or the run id its autonomous tool context carries. An interactive parent has none,
+  so its child keeps the skill run as its run identity.
+  """
+
+  session_run_id = _nonblank_text(getattr(parent_session, "autonomous_control_run_id", None))
+  if session_run_id is not None:
+    return session_run_id
+  parent_run_context = getattr(parent_session, "run_context", None)
+  if getattr(parent_run_context, "autonomous", False) is True:
+    return _nonblank_text(getattr(tool_ctx, "run_id", None))
+  return None
+
+
 def _child_run_context(
   *,
   parent_session: GatewaySession | None,
   tool_ctx: Any,
   registry_scope: DeclaredRegistryScope,
   skill_run_id: str | None,
+  job_id: str | None = None,
   skill_name: str | None,
   admitted_skill_execution_limits: SkillExecutionLimits | None,
   research_file_id: int | None,
@@ -277,8 +343,16 @@ def _child_run_context(
   session_id: str,
   approval_policy: Any | None,
 ) -> RunContext:
-  """Bind lifecycle tools to the exact server-owned child run identity."""
+  """Bind lifecycle tools to the exact server-owned child run identity.
 
+  Inside an autonomous run the child's run identity is the enclosing physical
+  control run and its ``job_id`` the parent's logical operation; an interactive
+  child's run identity is its own skill run.
+  """
+
+  enclosing_control_run_id = _enclosing_control_run_id(
+    parent_session=parent_session, tool_ctx=tool_ctx,
+  )
   return RunContext(
     registry_scope=registry_scope,
     # caller-supplied id. The login is never a desk identity.
@@ -290,7 +364,9 @@ def _child_run_context(
       or "request-unknown"
     ),
     session_id=session_id or getattr(parent_session, "session_id", None),
-    run_id=skill_run_id,
+    run_id=enclosing_control_run_id or skill_run_id,
+    job_id=job_id or skill_run_id,
+    autonomous=enclosing_control_run_id is not None,
     # A child runs inside its parent's product profile partition (`profile_name`);
     # `profile` carries the telemetry/approval run label.
     profile=str(getattr(tool_ctx, "profile", None) or skill_name or "sub_agent"),
@@ -383,6 +459,7 @@ def _child_tool_definitions_getter(
   extra_tool_definitions: list[dict[str, Any]] | None = None,
   local_tool_handlers: Mapping[str, Any] | None = None,
   granted_tools: frozenset[str] | None = None,
+  parent_tool_definitions: tuple[dict[str, Any], ...] | None = None,
 ) -> Callable[[], list[dict[str, Any]]] | None:
   getter = _sub_agent_tool_definitions.child_tool_definitions_getter(
     runner=runner,
@@ -390,6 +467,7 @@ def _child_tool_definitions_getter(
     excluded_tools=excluded_tools,
     extra_tool_definitions=extra_tool_definitions,
     local_tool_handlers=local_tool_handlers,
+    parent_tool_definitions=parent_tool_definitions,
   )
   if getter is None or granted_tools is None:
     return getter
@@ -457,6 +535,149 @@ def _with_spill_reader_companion(authority: ResolvedAuthority) -> ResolvedAuthor
     routes=routes,
     identity=authority.identity,
   )
+
+
+def _with_team_board_companions(
+  authority: ResolvedAuthority,
+  tool_ids: frozenset[str],
+) -> ResolvedAuthority:
+  """Add same-run TeamBoard coordination companions to a team-spawned child's grant."""
+
+  granted = granted_tool_ids(authority)
+  to_add = sorted(tool_id for tool_id in tool_ids if tool_id not in granted)
+  if not to_add:
+    return authority
+  new_grant_entries = tuple(
+    ToolGrantEntry(
+      tool_id=tool_id,
+      route_id=f"local:{tool_id}",
+      effect="read",
+    )
+    for tool_id in to_add
+  )
+  entries = tuple(sorted(
+    (*authority.grant.tools, *new_grant_entries),
+    key=lambda entry: entry.tool_id,
+  ))
+  grant = ToolGrant(
+    grant_id=authority.grant.grant_id,
+    tools=entries,
+    digest=sha256_digest({
+      "grant_id": authority.grant.grant_id,
+      "tools": [entry.model_dump(mode="json") for entry in entries],
+    }),
+  )
+  new_routes = tuple(
+    CatalogToolEntry(
+      tool_id=tool_id,
+      canonical_name=tool_id,
+      effect="read",
+      origin="local",
+    )
+    for tool_id in to_add
+  )
+  routes = tuple(sorted(
+    (*authority.routes, *new_routes),
+    key=lambda route: route.tool_id,
+  ))
+  return ResolvedAuthority(
+    operation_name=authority.operation_name,
+    grant=grant,
+    bindings=authority.bindings,
+    routes=routes,
+    identity=authority.identity,
+  )
+
+
+def _definable_local_routes(
+  parent_tool_definitions: Sequence[Mapping[str, Any]] | None,
+  handlers: Mapping[str, Any],
+  declared_local_tool_definitions: Callable[[frozenset[str]], Sequence[Mapping[str, Any]]] | None,
+) -> frozenset[str]:
+  """The local tools a child can both bind and define.
+
+  A grant needs a definition for every tool it holds, so a handler no
+  definition source can describe is not a route the child has.
+  """
+
+  names = frozenset(handlers)
+  defined: set[str] = set()
+  if parent_tool_definitions is not None:
+    defined.update(
+      str(definition.get("name") or "") for definition in parent_tool_definitions
+    )
+  if declared_local_tool_definitions is not None:
+    defined.update(
+      str(definition.get("name") or "")
+      for definition in declared_local_tool_definitions(names)
+    )
+  return names & defined
+
+
+def _sealed_tool_definitions_getter(
+  sealed: SealedToolSet,
+  *,
+  unavailable_local_tools: Collection[str] = (),
+) -> Callable[[], list[dict[str, Any]]]:
+  """The child's tools array: shown tools, then its loads in load order."""
+
+  def _tool_definitions() -> list[dict[str, Any]]:
+    return [
+      copy.deepcopy(definition)
+      for definition in sealed.definitions()
+      if definition.get("name") not in unavailable_local_tools
+    ]
+
+  return _tool_definitions
+
+
+def _spawn_profile_name(tool_ctx: Any, runner: Any) -> str | None:
+  """The agent type of the run that spawns a child: the turn's, else the run's."""
+
+  raw = (
+    getattr(tool_ctx, "profile_name", None)
+    if getattr(tool_ctx, "profile_name", None) is not None
+    else getattr(
+      getattr(runner, "_run_context", None)
+      or getattr(getattr(runner, "_dispatcher", None), "run_context", None),
+      "profile_name",
+      None,
+    )
+  )
+  return raw if isinstance(raw, str) and raw else None
+
+
+def _registered_mcp_servers(tool_registration_catalog: Any) -> frozenset[str]:
+  """The MCP servers registration places tools on."""
+
+  return frozenset(
+    declaration.identity.logical_server_id
+    for declaration in getattr(tool_registration_catalog, "declarations", ())
+    if declaration.identity.logical_server_id
+  )
+
+
+def _live_mcp_routes(
+  mcp_client: Any,
+  servers: AbstractSet[str],
+) -> tuple[Mapping[str, str], Mapping[str, str]]:
+  """Each live MCP route of these servers: canonical id to exposed name, and to logical name."""
+
+  get_route_bindings = getattr(mcp_client, "get_server_tool_route_bindings", None)
+  if not servers or not callable(get_route_bindings):
+    return MappingProxyType({}), MappingProxyType({})
+  exposed: dict[str, str] = {}
+  logical: dict[str, str] = {}
+  try:
+    bindings = cast(Iterable[Any], get_route_bindings(set(servers)))
+    for raw_binding in bindings:
+      binding = validate_live_tool_route_binding(raw_binding)
+      canonical_id = f"mcp__{binding.logical_server_id}__{binding.logical_name}"
+      exposed[canonical_id] = binding.exposed_name
+      logical[canonical_id] = binding.logical_name
+  except Exception as exc:
+    raise ValueError(f"live MCP route resolution failed: {exc}") from exc
+  return MappingProxyType(exposed), MappingProxyType(logical)
 
 
 def _admitted_tool_definitions_getter(
@@ -896,6 +1117,23 @@ def _ticker_refusal(
   return refusal
 
 
+def _model_version_ref_from_binding(value: Any) -> dict[str, Any] | None:
+  """Project a canonical ``model_version`` binding into ``{model_id, version}``."""
+  if not isinstance(value, Mapping):
+    return None
+  model_id = value.get("model_id")
+  version = value.get("version")
+  if (
+    isinstance(model_id, str)
+    and model_id.strip()
+    and isinstance(version, int)
+    and not isinstance(version, bool)
+    and version > 0
+  ):
+    return {"model_id": model_id, "version": version}
+  return None
+
+
 def _result_refs(result: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
   """Name the exact refs one successful tool result returns.
 
@@ -918,6 +1156,10 @@ def _result_refs(result: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, A
     **(header if isinstance(header, Mapping) else {}),
     **door_refs,
   }
+  if refs.get("model_version_ref") is None:
+    projected = _model_version_ref_from_binding(refs.get("model_version"))
+    if projected is not None:
+      refs["model_version_ref"] = projected
   return refs, door_refs
 
 
@@ -1286,22 +1528,76 @@ def _ticker_from_admitted_inputs(
   return ticker
 
 
-def _ordinary_logical_task(
-  admitted_task: AdmittedTask,
-) -> OrdinaryDelegationTaskRef:
+def _logical_invocation_owner(admitted_task: AdmittedTask) -> str:
+  """The invocation that owns an admission's typed inputs, at spawn and resume.
+
+  An ordinary delegation is owned by its delegation id, a pipeline stage by its
+  stage id; a workflow node has no single invocation owner and is refused.
+  """
   logical_task = admitted_task.logical_task
-  if not isinstance(logical_task, OrdinaryDelegationTaskRef):
-    raise ValueError("ordinary ticker admission requires a delegation identity")
-  delegation_id = str(logical_task.delegation_id or "").strip()
-  if not delegation_id:
-    raise ValueError("ordinary ticker admission has no logical invocation owner")
-  return logical_task
+  if isinstance(logical_task, OrdinaryDelegationTaskRef):
+    owner = logical_task.delegation_id
+  elif isinstance(logical_task, PipelineStageTaskRef):
+    owner = logical_task.stage_id
+  else:
+    raise ValueError(
+      "typed-input admission requires a delegation or pipeline-stage identity"
+    )
+  owner = str(owner or "").strip()
+  if not owner:
+    raise ValueError("typed-input admission has no logical invocation owner")
+  return owner
 
 
-def _ordinary_logical_invocation_owner(
-  logical_task: OrdinaryDelegationTaskRef,
-) -> str:
-  return str(logical_task.delegation_id or "").strip()
+def _pipeline_stage_research_binding(
+  admitted_task: AdmittedTask,
+  *,
+  root_task_id: str,
+  tenant: Any,
+  successor_context: Any | None,
+) -> tuple[AdmittedResearchBinding | None, dict[str, str] | None]:
+  """The research binding a parked pipeline stage resumes under, or a refusal.
+
+  A stage is admitted (`bind_pipeline_stage_admission`) with no typed inputs:
+  its ticker and research file are its recorded context's research binding, so
+  resume reads them there. The stage ref names the first physical attempt of
+  this lineage, the recorded tenant is the resuming caller's, and a supplied
+  successor keeps the stage's binding exactly.
+  """
+  logical_task = admitted_task.logical_task
+  assert isinstance(logical_task, PipelineStageTaskRef)
+  recorded = (
+    admitted_task.execution_snapshot.admitted_context
+    if admitted_task.execution_snapshot is not None
+    else None
+  )
+  if logical_task.stage_id != root_task_id:
+    return None, {
+      "code": "logical_task_mismatch",
+      "message": (
+        f"Pipeline stage ref {logical_task.stage_id!r} does not name this "
+        f"task's lineage {root_task_id!r}"
+      ),
+    }
+  if recorded is None or admitted_task.inputs:
+    return None, {
+      "code": "invalid_task_metadata",
+      "message": "Pipeline stage admission must carry its context as its research binding",
+    }
+  if tenant is None or recorded.tenant != tenant:
+    return None, {
+      "code": "tenant_mismatch",
+      "message": "Pipeline stage resumes only for its admitted tenant",
+    }
+  if (
+    successor_context is not None
+    and successor_context.research_binding != recorded.research_binding
+  ):
+    return None, {
+      "code": "logical_task_mismatch",
+      "message": "Successor must retain the pipeline stage's research binding",
+    }
+  return recorded.research_binding, None
 
 
 _SESSION_WORKSPACE_PREFIX = "session:"
@@ -1937,7 +2233,7 @@ def make_run_agent_handler(
     Callable[[CodeExecutionBundle | None], Callable[..., Any] | None] | None
   ) = None,
   code_execution_binder: (
-    Callable[[CodeExecutionBundle, ToolDispatcher], None] | None
+    Callable[[CodeExecutionBundle, ToolDispatcher, ToolSource | None], None] | None
   ) = None,
   commercial_work_start: Any | None = None,
   commercial_irreversible_recheck: Callable[[Any], None] | None = None,
@@ -1952,6 +2248,7 @@ def make_run_agent_handler(
   tool_definition_projector: (
     Callable[[dict[str, Any]], dict[str, Any] | None] | None
   ) = None,
+  tool_answerer: ToolAnswerer,
 ) -> JobScopedHandler:
   """Build the local handler used by the `run_agent` tool.
 
@@ -2282,18 +2579,15 @@ def make_run_agent_handler(
       if runtime_policy is not None
       else frozenset(operation_dispatch_tool_ids)
     )
-    # A declared research door is profile-gated: the profile withholds it from
-    # the parent and the parent may hold no handler for it. The injected owner
-    # grants the doors this operation declares (profile closure and ceiling)
-    # and builds their handlers, so the child admits them as a skill-declared
-    # widening, exactly as an autonomous launch does.
+    # The parent may hold no handler for a research door the operation
+    # declares. The injected owner builds handlers for the declared doors its
+    # profile closure admits, so admission can route them. A door the parent
+    # withholds (a setting or authority refusal) stays withheld: admission
+    # never widens the parent's withheld set.
     granted_doors: Mapping[str, Any] = (
       declared_research_door_handlers(declared_route_ceiling)
       if declared_research_door_handlers is not None
       else {}
-    )
-    admission_root = replace(
-      root, withheld=root.withheld - frozenset(granted_doors),
     )
     child_local_tool_handlers = {
       **granted_doors,
@@ -2321,6 +2615,7 @@ def make_run_agent_handler(
       else frozenset()
     )
     mcp_is_mcp_tool = getattr(mcp_client, "is_mcp_tool", None)
+    live_exposed_routes: Mapping[str, str] = MappingProxyType({})
 
     def _route_registered(tool_id: str) -> bool:
       if (
@@ -2330,7 +2625,10 @@ def make_run_agent_handler(
       ):
         return True
       try:
-        return bool(callable(mcp_is_mcp_tool) and mcp_is_mcp_tool(tool_id))
+        return bool(
+          callable(mcp_is_mcp_tool)
+          and mcp_is_mcp_tool(live_exposed_routes.get(tool_id, tool_id))
+        )
       except Exception:
         return False
 
@@ -2505,7 +2803,10 @@ def make_run_agent_handler(
       except ValueError as exc:
         return None, {
           "code": "operation_unavailable",
-          "message": str(exc),
+          "message": (
+            f"Operation '{agent_name}' did not start: this platform binds no "
+            f"route its child could run on ({exc})."
+          ),
           "next_call": None,
         }
 
@@ -2544,6 +2845,89 @@ def make_run_agent_handler(
       else frozenset()
     )
 
+    # The child's grant is the tool-availability owner's answer for this
+    # operation under this parent (TA9); its first tools array omits on demand.
+    spawn_profile = _spawn_profile_name(tool_ctx, runner)
+    if spawn_profile is None:
+      return None, {
+        "code": "tool_availability_unavailable",
+        "message": (
+          "the parent run names no agent type, so the child's available "
+          "tools cannot be decided"
+        ),
+        "next_call": None,
+      }
+    try:
+      live_exposed_routes, live_logical_names = _live_mcp_routes(
+        mcp_client,
+        frozenset(mcp_tools_by_server)
+        | _registered_mcp_servers(tool_registration_catalog),
+      )
+    except ValueError as exc:
+      return None, {
+        "code": "operation_unavailable",
+        "message": (
+          f"Operation '{agent_name}' did not start: this platform binds no "
+          f"route its child could run on ({exc})."
+        ),
+        "next_call": None,
+      }
+    parent_tenant = root.tenant
+    get_parent_definitions = getattr(runner, "_get_tool_definitions", None)
+    parent_tool_definitions = (
+      tuple(
+        copy.deepcopy(definition)
+        for definition in get_parent_definitions()
+      )
+      if isinstance(get_parent_definitions, _sub_agent_tool_definitions._ToolDefinitionsGetter)
+      else None
+    )
+    tool_answer = tool_answerer(ToolQuestion(
+      run_kind="operation_child",
+      agent_type=spawn_profile,
+      authority_session=(
+        parent_session
+        if parent_session is not None
+        else {"role": parent_tenant.role if parent_tenant is not None else None}
+      ),
+      tenant=parent_tenant.storage_id if parent_tenant is not None else None,
+      skills=(SkillDeclaration(
+        name=agent_name,
+        tools=tuple(sorted(declared_route_ceiling)),
+        essential=frozenset(operation.essential_routes),
+        private_tools=declared_private_mcp_routes,
+      ),),
+      placement_servers=frozenset(
+        canonical_id.split("__", 2)[1] for canonical_id in live_exposed_routes
+      ),
+      local_routes=_definable_local_routes(
+        parent_tool_definitions, child_local_tool_handlers, declared_local_tool_definitions,
+      ),
+      parent_answer=root.tool_answer,
+    ))
+    canonical_to_exposed_mcp_tool_ids = MappingProxyType({
+      **live_exposed_routes,
+      **canonical_to_exposed_mcp_tool_ids,
+    })
+    route_tool_names: Mapping[str, str] = MappingProxyType({
+      **live_logical_names,
+      **declared_mcp_route_tool_names,
+    })
+    admission_ceiling = tool_answer.available
+    operation_dispatch_tool_ids = frozenset(
+      canonical_to_exposed_mcp_tool_ids.get(tool_id, tool_id)
+      for tool_id in tool_answer.available
+    )
+    on_demand_tool_ids = frozenset(
+      canonical_to_exposed_mcp_tool_ids.get(tool_id, tool_id)
+      for group in tool_answer.on_demand.values()
+      for tool_id in group
+    )
+    capability_tool_ids = frozenset(
+      canonical_to_exposed_mcp_tool_ids.get(tool_id, tool_id)
+      for tool_id in declared_route_ceiling | declared_private_mcp_routes
+    )
+
     admitted_task_ref: list[AdmittedTask | None] = [None]
 
     def _admitted_context_ticker() -> str | None:
@@ -2553,9 +2937,7 @@ def make_run_agent_handler(
       return _ticker_from_admitted_inputs(
         admitted_task.inputs,
         required=ticker_required,
-        owner_invocation_id=_ordinary_logical_invocation_owner(
-          _ordinary_logical_task(admitted_task)
-        ),
+        owner_invocation_id=_logical_invocation_owner(admitted_task),
       )
 
     def _admitted_context_research_file_id() -> int | None:
@@ -2565,11 +2947,16 @@ def make_run_agent_handler(
       return _research_file_id_from_admitted_inputs(
         admitted_task.inputs,
         required=trusted_research_origin_required,
-        owner_invocation_id=_ordinary_logical_invocation_owner(
-          _ordinary_logical_task(admitted_task)
-        ),
+        owner_invocation_id=_logical_invocation_owner(admitted_task),
       ) or context_research_file_id
 
+    from .admission import narrow_tools_for_write_scope
+    from .team_tools import (
+      bind_team_caller_role_handler,
+      get_current_team_child_override,
+    )
+
+    team_override = get_current_team_child_override()
     candidate_tools = frozenset(operation_dispatch_tool_ids)
     # Filesystem/resource boundary plan §12 item 5: a non-empty admitted tool
     # surface derives the reader as a same-run transport companion, so a child
@@ -2577,15 +2964,49 @@ def make_run_agent_handler(
     # operation that declares the reader itself is admitted through its ceiling.
     spill_reader_companion = (
       _SPILL_READER_TOOL_ID in (local_tool_handlers or {})
-      and _SPILL_READER_TOOL_ID not in declared_route_ceiling
+      and _SPILL_READER_TOOL_ID not in admission_ceiling
     )
     if spill_reader_companion:
       candidate_tools = candidate_tools | {_SPILL_READER_TOOL_ID}
+    team_excluded_tools: set[str] = set()
+    if team_override is not None:
+      narrowed_candidates = frozenset(
+        narrow_tools_for_write_scope(
+          candidate_tools,
+          write_scope=team_override.write_scope,
+          mode=team_override.mode,
+        )
+      )
+      team_excluded_tools.update(candidate_tools - narrowed_candidates)
+      candidate_tools = narrowed_candidates
+      if team_override.admitted_tools is not None:
+        # Mechanically intersect local tools with the host-computed admitted_tools
+        # while preserving MCP tools that already passed narrow_tools_for_write_scope.
+        allowed_local_names = team_override.admitted_tools | frozenset(
+          team_override.board_tool_handlers.keys()
+        )
+        dropped_locals = frozenset(
+          name
+          for name in candidate_tools
+          if name in child_local_tool_handlers and name not in allowed_local_names
+        )
+        team_excluded_tools.update(dropped_locals)
+        candidate_tools = candidate_tools - dropped_locals
+      if team_override.board_tool_handlers:
+        candidate_tools = candidate_tools | frozenset(
+          team_override.board_tool_handlers.keys()
+        )
     sub_local = {
       name: handler
       for name, handler in child_local_tool_handlers.items()
       if name in candidate_tools
     }
+    if team_override is not None and team_override.board_tool_handlers:
+      for board_tool_name, board_handler in team_override.board_tool_handlers.items():
+        sub_local[board_tool_name] = bind_team_caller_role_handler(
+          board_handler,
+          team_override.role,
+        )
     effective_parent_user_id = (
       parent_user_id
       or user_id
@@ -2654,6 +3075,24 @@ def make_run_agent_handler(
         exact_tool_ids=operation_private_mcp_tool_ids,
         tool_definition_projector=tool_definition_projector,
       ))
+    # An available MCP tool is not only a private route: its connected
+    # definition is frozen with the rest of the grant.
+    held = {
+      str(definition.get("name") or "") for definition in extra_tool_definitions
+    }
+    answered_mcp = {
+      canonical_to_exposed_mcp_tool_ids[canonical_id]: canonical_id.split("__", 2)[1]
+      for canonical_id in tool_answer.available
+      if canonical_id in canonical_to_exposed_mcp_tool_ids
+      and canonical_to_exposed_mcp_tool_ids[canonical_id] not in held
+    }
+    if answered_mcp:
+      extra_tool_definitions.extend(_operation_private_mcp_tool_definitions(
+        mcp_tools_by_server={server: () for server in set(answered_mcp.values())},
+        mcp_client=mcp_client,
+        exact_tool_ids=frozenset(answered_mcp),
+        tool_definition_projector=tool_definition_projector,
+      ))
     if declared_local_tool_definitions is not None:
       already = {
         str(definition.get("name") or "")
@@ -2681,6 +3120,15 @@ def make_run_agent_handler(
       for definition in extra_tool_definitions
     ):
       extra_tool_definitions.append(copy.deepcopy(TOOL_RESULT_READ_TOOL_DEF))
+    if team_override is not None and team_override.board_tool_defs:
+      existing_extra_names = {
+        str(definition.get("name") or "") for definition in extra_tool_definitions
+      }
+      for board_def in team_override.board_tool_defs:
+        board_name = str(board_def.get("name") or "")
+        if board_name and board_name not in existing_extra_names:
+          extra_tool_definitions.append(copy.deepcopy(board_def))
+          existing_extra_names.add(board_name)
 
     candidate_definitions_getter = _child_tool_definitions_getter(
       runner=runner,
@@ -2689,11 +3137,18 @@ def make_run_agent_handler(
       extra_tool_definitions=extra_tool_definitions,
       local_tool_handlers=sub_local,
       granted_tools=candidate_tools,
+      parent_tool_definitions=parent_tool_definitions,
     )
     candidate_definitions = (
       candidate_definitions_getter()
       if candidate_definitions_getter is not None
       else []
+    )
+
+    team_board_tool_ids = (
+      frozenset(team_override.board_tool_handlers.keys())
+      if team_override is not None and team_override.board_tool_handlers
+      else frozenset()
     )
 
     def _resolve_tool_authority(
@@ -2706,19 +3161,29 @@ def make_run_agent_handler(
           canonical_to_exposed_mcp_tool_ids.get(tool_id, tool_id)
           for tool_id in canonical_tool_ids
           if not (spill_reader_companion and tool_id == _SPILL_READER_TOOL_ID)
+          and tool_id not in team_board_tool_ids
         ),
         definitions=candidate_definitions,
         local_tool_handlers=sub_local,
         mcp_client=mcp_client,
         identity=execution_identity_from_session(parent_session),
         exposed_route_ids=canonical_to_exposed_mcp_tool_ids,
+        capability_tool_ids=capability_tool_ids,
       )
       if (
         spill_reader_companion
         and _SPILL_READER_TOOL_ID in canonical_tool_ids
         and isinstance(authority, ResolvedAuthority)
       ):
-        return _with_spill_reader_companion(authority)
+        authority = _with_spill_reader_companion(authority)
+      if (
+        team_board_tool_ids
+        and isinstance(authority, ResolvedAuthority)
+      ):
+        authority = _with_team_board_companions(
+          authority,
+          team_board_tool_ids & canonical_tool_ids,
+        )
       return authority
 
     durable_log = getattr(runner, "_agent_session_log", None)
@@ -2745,16 +3210,22 @@ def make_run_agent_handler(
     spawn_resolver = cast(
       CapabilityExecutionResolver, runner.capability_execution.resolver,
     )
-    raw_profile = (
-      getattr(tool_ctx, "profile_name", None)
-      if getattr(tool_ctx, "profile_name", None) is not None
-      else getattr(
-        getattr(runner, "_run_context", None)
-        or getattr(getattr(runner, "_dispatcher", None), "run_context", None),
-        "profile_name",
-        None,
-      )
+    effective_route_ceiling = (
+      admission_ceiling | {_SPILL_READER_TOOL_ID}
+      if spill_reader_companion
+      else admission_ceiling
     )
+    if team_excluded_tools:
+      effective_route_ceiling = effective_route_ceiling - frozenset(team_excluded_tools)
+    if team_board_tool_ids:
+      effective_route_ceiling = effective_route_ceiling | team_board_tool_ids
+    effective_operation_routes = (
+      declared_private_mcp_routes | (admission_ceiling & _ARTIFACT_EMIT_TOOLS)
+      if registered_runtime
+      else frozenset()
+    )
+    if team_board_tool_ids:
+      effective_operation_routes = effective_operation_routes | team_board_tool_ids
     try:
       admission = admit(
         SpawnRequest(
@@ -2768,34 +3239,31 @@ def make_run_agent_handler(
             ticker=resolved_context_ticker,
           ),
         ),
-        admission_root,
+        root,
         owners=AdmissionOwners(
           operation=OperationRegistration(
             name=agent_name,
             execution_class=operation.execution_class,
-            route_ceiling=(
-              declared_route_ceiling | {_SPILL_READER_TOOL_ID}
-              if spill_reader_companion
-              else declared_route_ceiling
-            ),
-            operation_routes=(
-              declared_private_mcp_routes
-              | (declared_route_ceiling & _ARTIFACT_EMIT_TOOLS)
-              if registered_runtime
-              else frozenset()
-            ),
-            route_tool_names=declared_mcp_route_tool_names,
+            route_ceiling=effective_route_ceiling,
+            operation_routes=effective_operation_routes,
+            route_tool_names=route_tool_names,
             children=operation.children,
             role=operation.role,
             effort=operation.effort,
+            declared_tool_ids=declared_route_ceiling,
+            declared_tools_not_held=declared_not_here_entries(
+              tool_answer, frozenset(declared_route_ceiling),
+            ),
+            on_demand=on_demand_tool_ids,
+            tool_answer=tool_answer,
           ),
           capability_execution_resolver=spawn_resolver,
-          session=parent_session,
-          route_registered=_route_registered,
+          route_registered=lambda tool_id: (
+            _route_registered(tool_id) or tool_id in team_board_tool_ids
+          ),
           resolve_tool_authority=_resolve_tool_authority,
           containment=runner._containment,
           outputs=outputs,
-          profile_name=raw_profile,
         ),
       )
     except CapabilityResolutionError as exc:
@@ -2832,6 +3300,8 @@ def make_run_agent_handler(
       if admission.classification is not None:
         error["classification"] = admission.classification
       return None, error
+    # Narrowed once, for the nested functions below that read it.
+    admitted: AdmittedContext[ResolvedAuthority] = admission
     admitted_context = admission.wire
     operation_authority = admission.tool_authority
     context_research_file_id = admitted_context.research_binding.research_file_id
@@ -2928,7 +3398,17 @@ def make_run_agent_handler(
       tool_grant_digest=admitted_task.tool_grant_digest,
     )
 
-    sub_log = EventLog()
+    _team_on_activity = team_override.on_activity if team_override is not None else None
+    _team_activity_role = team_override.role if team_override is not None else None
+
+    def _on_sub_event_activity(_event: dict[str, Any], _sid: str) -> None:
+      if _team_on_activity is not None and _team_activity_role:
+        try:
+          _team_on_activity(_team_activity_role)
+        except Exception:
+          pass
+
+    sub_log = EventLog(on_event=_on_sub_event_activity if _team_on_activity is not None else None)
     skill_event_emitter = (
       SkillRunEventEmitter(
         skill_run_id=skill_run_id,
@@ -2979,6 +3459,9 @@ def make_run_agent_handler(
     )
     if not parent_skill_run_id or parent_skill_run_id == skill_run_id:
       parent_skill_run_id = None
+    child_job_id = _child_job_id(
+      tool_ctx=tool_ctx, runner=runner, fallback=ordinary_task_id,
+    )
     async def _dispatch_sub_agent(_background_input: dict[str, Any], **background_kwargs: Any):
       background_call_index = int(background_kwargs.get("call_index", call_index) or 0)
       task_entry = background_kwargs.get("task_entry")
@@ -2993,7 +3476,7 @@ def make_run_agent_handler(
           log.warning("External sub-agent event callback failed", exc_info=True)
 
       child_context = context_for_child(
-        admission, job_id=admitted_task.attempt.physical_task_id,
+        admitted, job_id=admitted_task.attempt.physical_task_id,
       )
       sub_session = None
       if parent_session is not None:
@@ -3004,12 +3487,84 @@ def make_run_agent_handler(
           auth_config=execution.auth_config,
           user_id=effective_parent_user_id or parent_session.user_id,
           user_email=effective_parent_user_email,
+          load_party_key=admitted_task.attempt.physical_task_id,
         )
         capture_job_context(sub_session, child_context)
       parent_scope_token = set_current_parent_skill_run_id(parent_skill_run_id)
       try:
         # Without a factory, callers retain their own handler semantics.
         child_local = dict(sub_local)
+        registry_child = (
+          parent_session is not None
+          and parent_session.autonomous_call_row_reporter is not None
+        )
+        child_activation_fold = (
+          sub_session.mcp_activation_fold
+          if registry_child and sub_session is not None
+          else McpActivationFold()
+        )
+        if sub_session is not None and not registry_child:
+          sub_session.mcp_activation_fold = child_activation_fold
+        sealed_tools: SealedToolSet | None = None
+        shown_mcp_definitions = {
+          str(definition.definition.get("name") or ""): definition.definition
+          for definition in admitted_provider_definitions
+          if str(definition.definition.get("name") or "")
+        }
+        has_durable_log = (
+          getattr(runner, "_agent_session_log", None) is not None
+          and callable(getattr(runner, "_append_durable_event_sync", None))
+        )
+        if sealed_loads_apply(
+          admitted_dispatch_tools, admitted_context.on_demand_tool_ids,
+        ):
+          try:
+            if not registry_child and has_durable_log:
+              child_activation_fold.bind_sink(tool_load_recorder(
+                runner,
+                sub_agent_id=lambda: task_entry_sub_agent_id(task_entry),
+              ), party_key=admitted_task.attempt.physical_task_id)
+            record_shown_mcp_grants(
+              child_activation_fold,
+              mcp_scope=admitted_mcp_scope,
+              on_demand=admitted_context.on_demand_tool_ids,
+              definitions_by_name=shown_mcp_definitions,
+              source=ACTIVATION_SOURCE_RUN_AGENT,
+            )
+            if not registry_child and not has_durable_log:
+              child_activation_fold.bind_sink(tool_load_recorder(
+                runner,
+                sub_agent_id=lambda: task_entry_sub_agent_id(task_entry),
+              ), party_key=admitted_task.attempt.physical_task_id)
+            sealed_tools = sealed_tool_set_for_child(
+              [definition.definition for definition in admitted_provider_definitions],
+              grant=[entry.tool_id for entry in operation_authority.grant.tools],
+              on_demand=admitted_context.on_demand_tool_ids,
+              mcp_scope=admitted_mcp_scope,
+              activation_fold=child_activation_fold,
+            )
+          except SealedToolSetError as exc:
+            return None, {
+              "code": "sealed_tools_unavailable",
+              "message": f"the child's sealed tools cannot be built: {exc}",
+            }
+          if LOAD_TOOLS_TOOL_NAME in admitted_dispatch_tools:
+            child_local[LOAD_TOOLS_TOOL_NAME] = make_sealed_load_tools_handler(
+              sealed_tools
+            )
+        else:
+          if not registry_child and has_durable_log and admitted_mcp_scope:
+            child_activation_fold.bind_sink(tool_load_recorder(
+              runner,
+              sub_agent_id=lambda: task_entry_sub_agent_id(task_entry),
+            ), party_key=admitted_task.attempt.physical_task_id)
+          record_shown_mcp_grants(
+            child_activation_fold,
+            mcp_scope=admitted_mcp_scope,
+            on_demand=admitted_context.on_demand_tool_ids,
+            definitions_by_name=shown_mcp_definitions,
+            source=ACTIVATION_SOURCE_RUN_AGENT,
+          )
         child_spill_sink = (
           job_spill_sink(
             runner._spill_dir_provider,
@@ -3023,6 +3578,7 @@ def make_run_agent_handler(
 
         def _bind_child_runner(sub_runner: Any) -> None:
           setattr(sub_runner, "_parent_skill_run_id", parent_skill_run_id)
+          setattr(sub_runner, "sealed_tools", sealed_tools)
           child_runner_ref.append(sub_runner)
 
         rebind_job_handlers(child_local, JobScope(
@@ -3075,12 +3631,13 @@ def make_run_agent_handler(
             credentials_resolver_active=credentials_resolver_active,
           ),
           role=require_inherited_role(parent_session),
-          approval_route=admission.approval_route,
+          approval_route=admitted.approval_route,
           run_context=_child_run_context(
             parent_session=parent_session,
             tool_ctx=tool_ctx,
             registry_scope=runner._dispatcher.run_context.registry_scope,
             skill_run_id=skill_run_id,
+            job_id=child_job_id,
             skill_name=agent_name,
             admitted_skill_execution_limits=SkillExecutionLimits(),
             research_file_id=child_research_file_id,
@@ -3089,18 +3646,29 @@ def make_run_agent_handler(
             approval_policy=getattr(parent_session, "approval_policy", None),
           ),
           allowed_mcp_tools_by_server=admitted_mcp_scope,
-          get_tool_definitions=_admitted_tool_definitions_getter(
-            admitted_provider_definitions,
-            unavailable_local_tools=sub_local.keys() - child_local.keys(),
+          get_tool_definitions=(
+            _sealed_tool_definitions_getter(
+              sealed_tools,
+              unavailable_local_tools=sub_local.keys() - child_local.keys(),
+            )
+            if sealed_tools is not None
+            else _admitted_tool_definitions_getter(
+              admitted_provider_definitions,
+              unavailable_local_tools=sub_local.keys() - child_local.keys(),
+            )
           ),
           commercial_work_start=commercial_work_start,
           commercial_irreversible_recheck=commercial_irreversible_recheck,
           commercial_mcp_servers=commercial_mcp_servers,
+          call_gate=(
+            sealed_tools.unloaded_call_refusal if sealed_tools is not None else None
+          ),
         )
         if sub_dispatcher.run_context is not None:
           setattr(sub_dispatcher.run_context, "parent_skill_run_id", parent_skill_run_id)
         if code_execution is not None and code_execution_binder is not None:
-          code_execution_binder(code_execution, sub_dispatcher)
+          # The child's own source: its sealed set, or None when it has no loads.
+          code_execution_binder(code_execution, sub_dispatcher, sealed_tools)
         try:
           await _emit_skill_run_started()
         except DurableSkillEventPersistenceError:
@@ -3116,17 +3684,22 @@ def make_run_agent_handler(
           system_prompt=system_prompt,
           dispatcher=sub_dispatcher,
           sub_session=sub_session,
+          mcp_activation_fold=child_activation_fold,
           bind_job_runner=_bind_child_runner,
-          excluded_tools=child_excluded,
+          excluded_tools=set(child_excluded) | team_excluded_tools,
           cost_observation_threshold_usd=(
             execution_snapshot.cost_observation_threshold_usd
           ),
           skill_run_id=skill_run_id,
+          job_id=child_job_id,
           call_index=background_call_index,
           parent_turn_id=parent_turn_id,
           task_entry=task_entry,
           on_sub_event=_record_sub_event,
           admitted_task=admitted_task,
+          turn_budget_override=(
+            team_override.turn_budget if team_override is not None else None
+          ),
         )
       finally:
         reset_current_parent_skill_run_id(parent_scope_token)
@@ -3254,24 +3827,49 @@ def make_run_agent_handler(
             "granted_tools": list(sorted(admitted_dispatch_tools)),
           }
         return result, error
-      foreground_entry = TaskEntry(
-        task_id=admitted_task.attempt.physical_task_id,
-        task_type="foreground_agent",
-        agent_name=agent_name,
-        started_at=datetime.datetime.now(datetime.UTC).timestamp(),
-        metadata={
-          "task_type": "foreground",
-          "owner_runner_id": getattr(runner, "_runner_id", None),
-          "owner_role": getattr(runner, "_role", "writer"),
-          "parent_turn_id": parent_turn_id,
-          "call_index": call_index,
-          "admitted_task": admitted_task.model_dump(mode="json"),
-        },
-        capability_bind_receipt=execution.bind.to_json(),
-        admitted_task=admitted_task,
-      )
+      # One owner of the child's party id: the task registration and the
+      # child's tool_load rows both carry it, so replay matches the pair.
       foreground_completion_ready = _foreground_completion_transport_ready(runner)
+      foreground_sub_agent_id = (
+        _derive_sub_agent_id(
+          parent_session if parent_session is not None else runner._full_session_id,
+          call_index,
+        )
+        if foreground_completion_ready
+        else None
+      )
+      foreground_metadata = {
+        "task_type": "foreground",
+        "owner_runner_id": getattr(runner, "_runner_id", None),
+        "owner_role": getattr(runner, "_role", "writer"),
+        "parent_turn_id": parent_turn_id,
+        "call_index": call_index,
+        **(
+          {"sub_agent_id": foreground_sub_agent_id}
+          if foreground_sub_agent_id is not None
+          else {}
+        ),
+        "admitted_task": admitted_task.model_dump(mode="json"),
+      }
+      if claim is not None:
+        # Journal, execute, and publish against the single registry-owned
+        # TaskEntry so live completion reads match the durable journal.
+        claim.metadata.update(foreground_metadata)
+        claim.capability_bind_receipt = execution.bind.to_json()
+        claim.admitted_task = admitted_task
+        foreground_entry = claim
+      else:
+        foreground_entry = TaskEntry(
+          task_id=admitted_task.attempt.physical_task_id,
+          task_type="foreground_agent",
+          agent_name=agent_name,
+          started_at=datetime.datetime.now(datetime.UTC).timestamp(),
+          metadata=foreground_metadata,
+          capability_bind_receipt=execution.bind.to_json(),
+          admitted_task=admitted_task,
+        )
       if foreground_completion_ready:
+        assert foreground_sub_agent_id is not None
         # Register before the child's attach, not at park/settlement: that
         # attach is the start of the attempt's reconstructible transcript.
         registration = build_own_journal_registration(
@@ -3279,10 +3877,7 @@ def make_run_agent_handler(
           admitted_task=admitted_task,
           capability_bind_receipt=execution.bind.to_json(),
           runner_id=runner._runner_id,
-          gateway_session_id=_derive_sub_agent_id(
-            parent_session if parent_session is not None else runner._full_session_id,
-            call_index,
-          ),
+          gateway_session_id=foreground_sub_agent_id,
         )
         # The task's writer session and its delegating parent are distinct.
         registration["parent_session_id"] = runner._gateway_session_id
@@ -3430,11 +4025,13 @@ def _spawn_root_context(
 ) -> ParentContext:
   """Re-mint the spawning turn's root with this handler's tool scope.
 
-  The root keeps the selection snapshot and provenance the turn edge captured
-  on the session: both are taken once per turn, so this re-mint names them
-  explicitly rather than dropping them (a dropped provenance loses the turn's
-  preset from every child it spawns). An admitted child's context is returned
-  unchanged by ``root_context``."""
+  The root keeps the selection snapshot, provenance and job identity the turn
+  edge captured on the session: each is taken once per turn, so this re-mint
+  names them explicitly rather than dropping them (a dropped provenance loses
+  the turn's preset from every child it spawns; a dropped job id re-roots a run
+  launched for a job, or continuing a parked call, at its task id, and its next
+  park no longer matches the job its launch signed). An admitted child's context
+  is returned unchanged by ``root_context``."""
 
   captured: ParentContext | None = getattr(
     parent_session, "admitted_job_context", None
@@ -3449,6 +4046,8 @@ def _spawn_root_context(
     selection_provenance=(
       captured.selection_provenance if captured is not None else None
     ),
+    job_id=captured.job_id if captured is not None else None,
+    tool_answer=captured.tool_answer if captured is not None else None,
   )
 
 
@@ -3543,6 +4142,7 @@ class _ResumeHandler(JobScopedHandler):
 class ApprovedCallRef:
   """Exact durable original call selected by a trusted continuation host."""
 
+  approval_id: str
   job_id: str
   tool_call_id: str
   nonce: str
@@ -3630,6 +4230,8 @@ class OperationResumeBinding:
   ]
   usage_aggregator: _UsageAggregator | None
   on_settled: Callable[[TaskEntry], Awaitable[None]] | None
+  extra_local_handlers: Mapping[str, LocalToolHandler] | None = None
+  excluded_tools: frozenset[str] = frozenset()
 
 
 def make_resume_handler(
@@ -3664,7 +4266,7 @@ def make_resume_handler(
     Callable[[CodeExecutionBundle | None], Callable[..., Any] | None] | None
   ) = None,
   code_execution_binder: (
-    Callable[[CodeExecutionBundle, ToolDispatcher], None] | None
+    Callable[[CodeExecutionBundle, ToolDispatcher, ToolSource | None], None] | None
   ) = None,
   commercial_work_start: Any | None = None,
   commercial_irreversible_recheck: Callable[[Any], None] | None = None,
@@ -3941,7 +4543,7 @@ def make_resume_handler(
     trusted_research_origin_required = _tool_grant_has_investment_claim_routes(
       original_admitted_task.tool_grant,
     )
-    artifact_writer_requires_fenced_identity = any(
+    fenced_identity_grant = trusted_research_origin_required or any(
       entry.tool_id in _ARTIFACT_EMIT_TOOLS
       or (
         entry.tool_id.startswith("fms_")
@@ -3949,33 +4551,58 @@ def make_resume_handler(
       )
       for entry in original_admitted_task.tool_grant.tools
     )
+    recorded_context = original_execution_snapshot.admitted_context
+    original_logical = original_admitted_task.logical_task
+    stage_binding: AdmittedResearchBinding | None = None
+    if isinstance(original_logical, PipelineStageTaskRef):
+      stage_binding, stage_error = _pipeline_stage_research_binding(
+        original_admitted_task,
+        root_task_id=await runner._resume_root_task_id(task_id),
+        tenant=root.tenant,
+        successor_context=successor_context,
+      )
+      if stage_error is not None:
+        return await _abandon(stage_error["code"], stage_error["message"])
     try:
       if (
         supplied_successor is not None
-        and isinstance(original_admitted_task.logical_task, WorkflowNodeTaskRef)
+        and isinstance(original_logical, WorkflowNodeTaskRef)
       ):
         assert successor_context is not None
         logical_invocation_owner = None
         admitted_ticker = successor_context.research_binding.ticker
         admitted_research_file_id = successor_context.research_binding.research_file_id
+      elif isinstance(original_logical, PipelineStageTaskRef):
+        assert stage_binding is not None
+        logical_invocation_owner = _logical_invocation_owner(original_admitted_task)
+        admitted_ticker = stage_binding.ticker
+        if ticker_required and admitted_ticker is None:
+          raise ValueError("ticker-required pipeline stage has no admitted ticker")
+        admitted_research_file_id = stage_binding.research_file_id
       else:
-        original_logical_task = _ordinary_logical_task(original_admitted_task)
-        logical_invocation_owner = _ordinary_logical_invocation_owner(
-          original_logical_task
-        )
+        logical_invocation_owner = _logical_invocation_owner(original_admitted_task)
         admitted_ticker = _ticker_from_admitted_inputs(
           original_admitted_task.inputs,
           required=ticker_required,
           owner_invocation_id=logical_invocation_owner,
         )
+        # A grant that can write claims or artifacts resumes under the research
+        # file its own admission recorded: the typed input, else the admitted
+        # context's binding. A child's grant carries its on-demand catalog, so
+        # holding such a route does not mean the operation required a file; an
+        # admission bound to none resumes unbound, as it first ran, and its
+        # claim door still refuses at dispatch. Only an admission that predates
+        # the recorded context is refused: its file is unknown.
         admitted_research_file_id = _research_file_id_from_admitted_inputs(
           original_admitted_task.inputs,
-          required=(
-            trusted_research_origin_required
-            or artifact_writer_requires_fenced_identity
-          ),
+          required=fenced_identity_grant and recorded_context is None,
           owner_invocation_id=logical_invocation_owner,
         )
+        if admitted_research_file_id is None and fenced_identity_grant:
+          assert recorded_context is not None
+          admitted_research_file_id = (
+            recorded_context.research_binding.research_file_id
+          )
     except ValueError as exc:
       return await _abandon(
         "invalid_task_metadata",
@@ -4045,7 +4672,7 @@ def make_resume_handler(
       execution = materialize_frozen_bind(
         capability_execution_resolver, original_bind,
         selection_lane=continuation.wire.selection_lane,
-        user_scope=getattr(parent_session, "risk_user_id", None),
+        user_scope=getattr(parent_session, "risk_user_id", 0) or None,
         base_config=getattr(parent_session, "auth_config", None) or {},
       )
     except CapabilityResolutionError as exc:
@@ -4304,7 +4931,7 @@ def make_resume_handler(
       restart_message = ""
     reconstructed_messages = (
       place_resume_messages(
-        [user_turn_message(restart_message)],
+        [user_turn_message(restart_message, origin="client")],
         [],
         parent_messages,
         operator_note,
@@ -4359,6 +4986,9 @@ def make_resume_handler(
     if fms_rebinder is not None and context_research_file_id is not None and context_research_file_id > 0:
       fms_rebinder(sub_local, context_research_file_id)
     resume_root_id = await runner._resume_root_task_id(task_id)
+    child_job_id = _child_job_id(
+      tool_ctx=tool_ctx, runner=runner, fallback=resume_root_id,
+    )
     successor_task_id = f"{resume_root_id}_r{depth + 1}"
     successor_task_id_ref[0] = successor_task_id
     if supplied_successor is not None:
@@ -4381,13 +5011,78 @@ def make_resume_handler(
         resume_of_task_id=task_id,
         resumer_job_id=resumer_job_id,
       )
+    # Chat continuations restore their own lineage from the session log; a
+    # registry child's lineage is its party's rows in the launch envelope.
+    successor_wire = successor_execution_snapshot.admitted_context
+    sealed_on_demand = (
+      successor_wire.on_demand_tool_ids if successor_wire is not None else ()
+    )
+    resume_task_entry_ref: list[Any] = [None]
+    registry_child = (
+      parent_session is not None
+      and parent_session.autonomous_call_row_reporter is not None
+    )
+    child_activation_fold = (
+      parent_session.mcp_activation_fold.for_party(successor_task_id)
+      if registry_child and parent_session is not None
+      else McpActivationFold()
+    )
+    sealed_tools: SealedToolSet | None = None
+    shown_mcp_definitions = {
+      str(definition.definition.get("name") or ""): definition.definition
+      for definition in successor_provider_definitions
+      if str(definition.definition.get("name") or "")
+    }
+    if registry_child and parent_session is not None:
+      child_activation_fold = child_activation_fold.for_party(
+        successor_task_id,
+        records=registry_party_loads_for_replay(
+          parent_session.autonomous_load_rows,
+          [segment.task_id for segment in lineage],
+        ),
+      )
+    elif (
+      sealed_loads_apply(admitted_dispatch_tools, sealed_on_demand)
+      or admitted_mcp_scope
+    ):
+      child_activation_fold = McpActivationFold(await restored_tool_loads(
+        durable_log, (segment.registration.event for segment in lineage),
+      ))
+    record_shown_mcp_grants(
+      child_activation_fold,
+      mcp_scope=admitted_mcp_scope,
+      on_demand=sealed_on_demand,
+      definitions_by_name=shown_mcp_definitions,
+      source=ACTIVATION_SOURCE_RUN_AGENT,
+    )
+    if sealed_loads_apply(admitted_dispatch_tools, sealed_on_demand):
+      try:
+        if not registry_child:
+          child_activation_fold.bind_sink(tool_load_recorder(
+            runner,
+            sub_agent_id=lambda: task_entry_sub_agent_id(resume_task_entry_ref[0]),
+          ), party_key=successor_task_id)
+        sealed_tools = sealed_tool_set_for_child(
+          [definition.definition for definition in successor_provider_definitions],
+          grant=[entry.tool_id for entry in original_admitted_task.tool_grant.tools],
+          on_demand=sealed_on_demand,
+          mcp_scope=admitted_mcp_scope,
+          activation_fold=child_activation_fold,
+        )
+      except SealedToolSetError as exc:
+        return await _abandon(
+          "sealed_tools_unavailable",
+          f"Task {task_id} cannot restore its sealed tools: {exc}",
+        )
     successor_admitted_task_ref: list[AdmittedTask | None] = [None]
 
     def _successor_context_ticker() -> str | None:
       successor_admitted_task = successor_admitted_task_ref[0]
       if successor_admitted_task is None:
         raise RuntimeError("successor admission is unavailable before dispatch")
-      if supplied_successor is not None:
+      if supplied_successor is not None or isinstance(
+        original_logical, PipelineStageTaskRef,
+      ):
         return admitted_ticker
       return _ticker_from_admitted_inputs(
         successor_admitted_task.inputs,
@@ -4427,6 +5122,8 @@ def make_resume_handler(
     # A current local handler may share the ID of a persisted MCP route. Drop
     # that handler, but keep the ID dispatchable through its admitted server.
     child_excluded |= candidate_local_names - admitted_dispatch_tools
+    if sealed_tools is not None and LOAD_TOOLS_TOOL_NAME in admitted_local_tool_ids:
+      sub_local[LOAD_TOOLS_TOOL_NAME] = make_sealed_load_tools_handler(sealed_tools)
     if supplied_successor is not None:
       successor_admitted_task = supplied_successor
     else:
@@ -4492,6 +5189,7 @@ def make_resume_handler(
     async def _dispatch_resume(_background_input: dict[str, Any], **background_kwargs: Any):
       background_call_index = int(background_kwargs.get("call_index", call_index) or 0)
       task_entry = background_kwargs.get("task_entry")
+      resume_task_entry_ref[0] = task_entry
       child_context = context_for_child(
         continuation,
         job_id=successor_admitted_task.attempt.physical_task_id,
@@ -4509,9 +5207,43 @@ def make_resume_handler(
           user_id=parent_session.user_id,
           user_email=parent_session.user_email,
         )
+        sub_session.mcp_activation_fold = child_activation_fold
+        # The parties whose rows this fold holds: the replayed lineage and the
+        # successor's own key, or the successor's alone when nothing was replayed.
+        sub_session.autonomous_load_party_keys = (
+          (*(segment.task_id for segment in lineage), successor_task_id)
+          if registry_child and sealed_tools is not None
+          else (successor_task_id,)
+        )
         capture_job_context(sub_session, child_context)
       try:
+        from .team_tools import (
+          bind_team_caller_role_handler,
+          get_current_team_child_override,
+        )
+        resume_team_override = get_current_team_child_override()
+        if resume_team_override is not None and resume_team_override.on_activity is not None:
+          _resume_on_activity = resume_team_override.on_activity
+          _resume_role = resume_team_override.role
+          _prev_sub_on_event = sub_log._on_event
+
+          def _on_resume_sub_event(event: dict[str, Any], sid: str) -> None:
+            try:
+              _resume_on_activity(_resume_role)
+            except Exception:
+              pass
+            if _prev_sub_on_event is not None:
+              _prev_sub_on_event(event, sid)
+
+          sub_log._on_event = _on_resume_sub_event
         child_local: dict[str, LocalToolHandler] = dict(sub_local)
+        if resume_team_override is not None and resume_team_override.board_tool_handlers:
+          for board_tool_name, board_handler in resume_team_override.board_tool_handlers.items():
+            if board_tool_name in child_local:
+              child_local[board_tool_name] = bind_team_caller_role_handler(
+                board_handler,
+                resume_team_override.role,
+              )
         child_spill_sink = (
           job_spill_sink(
             runner._spill_dir_provider,
@@ -4546,6 +5278,10 @@ def make_resume_handler(
             if not callable(stock):
               raise KeyError(tool_name)
             child_local[tool_name] = scope(stock)
+          for tool_name in operation_resume_binding.excluded_tools:
+            child_local.pop(tool_name, None)
+          for tool_name, handler in (operation_resume_binding.extra_local_handlers or {}).items():
+            child_local[tool_name] = handler
         sub_dispatcher = ToolDispatcher(
           capability_bind=original_bind,
           mcp_client=mcp_client,
@@ -4584,6 +5320,7 @@ def make_resume_handler(
             tool_ctx=tool_ctx,
             registry_scope=runner._dispatcher.run_context.registry_scope,
             skill_run_id=skill_run_id,
+            job_id=child_job_id,
             skill_name=agent_name,
             admitted_skill_execution_limits=SkillExecutionLimits(),
             research_file_id=context_research_file_id,
@@ -4592,19 +5329,31 @@ def make_resume_handler(
             approval_policy=getattr(parent_session, "approval_policy", None),
           ),
           allowed_mcp_tools_by_server=admitted_mcp_scope,
-          get_tool_definitions=_admitted_tool_definitions_getter(
-            successor_provider_definitions,
-            unavailable_local_tools=sub_local.keys() - child_local.keys(),
+          get_tool_definitions=(
+            _sealed_tool_definitions_getter(
+              sealed_tools,
+              unavailable_local_tools=sub_local.keys() - child_local.keys(),
+            )
+            if sealed_tools is not None
+            else _admitted_tool_definitions_getter(
+              successor_provider_definitions,
+              unavailable_local_tools=sub_local.keys() - child_local.keys(),
+            )
           ),
           commercial_work_start=commercial_work_start,
           commercial_irreversible_recheck=commercial_irreversible_recheck,
           commercial_mcp_servers=commercial_mcp_servers,
+          call_gate=(
+            sealed_tools.unloaded_call_refusal if sealed_tools is not None else None
+          ),
         )
         if code_execution is not None and code_execution_binder is not None:
-          code_execution_binder(code_execution, sub_dispatcher)
+          # The resumed child's rebuilt sealed set, or None: no hint, never its parent's.
+          code_execution_binder(code_execution, sub_dispatcher, sealed_tools)
         await _emit_skill_run_started()
         def _bind_resumed_runner(sub_runner: Any) -> None:
           child_runner_ref.append(sub_runner)
+          setattr(sub_runner, "sealed_tools", sealed_tools)
         return await runner.resume_sub_agent(
           original_task_id=task_id,
           reconstructed_messages=reconstructed_messages,
@@ -4620,10 +5369,12 @@ def make_resume_handler(
           system_prompt=system_prompt,
           dispatcher=sub_dispatcher,
           sub_session=sub_session,
+          mcp_activation_fold=child_activation_fold,
           bind_job_runner=_bind_resumed_runner,
           approved_call=approved_call,
           excluded_tools=child_excluded,
           skill_run_id=skill_run_id,
+          job_id=child_job_id,
           call_index=background_call_index,
           parent_turn_id=parent_turn_id,
           task_entry=task_entry,
@@ -4641,6 +5392,11 @@ def make_resume_handler(
             operation_resume_binding.usage_aggregator
             if operation_resume_binding is not None
             else runner._aggregator
+          ),
+          turn_budget_override=(
+            resume_team_override.turn_budget
+            if resume_team_override is not None
+            else None
           ),
         )
       finally:

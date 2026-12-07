@@ -8,12 +8,14 @@ import logging
 import time
 import types
 import uuid
-from typing import Awaitable, Callable, Iterable, Literal, Protocol, Sequence, TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union, cast
+from typing import Awaitable, Callable, Iterable, Literal, Mapping, Protocol, Sequence, TYPE_CHECKING, Any, Dict, List, Optional, Tuple, Union, cast
 
 from agent_workflow_contracts import AdmittedTask, AgentCompletionEnvelope
 
 from model_authority.spend_ledger import spend_context
+from hank_model_transport.spend_metering import ambient_spend_attrs
 
+from .session import run_attribution_spend_attrs
 from .context_capture import ContextCapture, build_context_manifest_event, canonical_manifest_digest
 from .event_adapter import TerminalDisposition
 from .fork_request_handoff import (
@@ -43,8 +45,10 @@ from .runner_limits import (
 )
 from .session_recap import build_context_composition_event, context_chars_by_group
 from .server_compaction import (
+  COMPACTION_SUMMARY_ANSWER_ERROR,
   CONTINUATION_NUDGE,
   MIN_COMPACT_GAIN_TOKENS,
+  is_compaction_summary_answer,
   maybe_compact_current_messages,
   portable_compaction_enabled,
 )
@@ -60,6 +64,7 @@ from .runner_background_tasks import (
 )
 from .runner_cleanup import attach_cleanup_failure
 from .runner_run_loop_defaults import (
+  CONTINUE_NUDGE as _CONTINUE_NUDGE,
   MAX_NOTIFICATIONS_PER_TURN as _MAX_NOTIFICATIONS_PER_TURN,
   MAX_TOKENS_NUDGE as _MAX_TOKENS_NUDGE,
 )
@@ -70,8 +75,12 @@ from .secret_boundary import (
 )
 from .skill_completion_wal import TopLevelSkillCompletionEffectPlan
 from .skill_context import reset_current_skill, set_current_skill
+from .skill_limits import ActiveSkillAdmission
 from .runner_session_events import (
   build_user_message_event as _build_user_message_event,
+  USER_MESSAGE_ORIGIN_CLIENT,
+  USER_MESSAGE_ORIGIN_RUNNER,
+  UserMessageOrigin,
   build_todo_snapshot_event as _build_todo_snapshot_event,
   build_assistant_message_event as _build_assistant_message_event,
   build_chat_done_log_data as _build_chat_done_log_data,
@@ -97,6 +106,7 @@ from .runner_soft_budget import (
   soft_budget_steer_notice,
 )
 from .commercial_work_start import commercial_budget_stop_fields
+from .runner_notifications import build_child_trust_policy as _build_child_trust_policy
 from .runner_state import (
   FinalAnswerVerdict,
   NoToolUseTurnOutcome,
@@ -109,7 +119,6 @@ from .runner_state import (
   model_visible_extra_blocks as _model_visible_extra_blocks,
   no_tool_use_turn_outcome as _no_tool_use_turn_outcome,
   normalized_run_config as _normalized_run_config,
-  record_reminder_hash as _record_reminder_hash,
   request_messages_aged as _request_messages_aged,
   request_messages_with_reminders as _request_messages_with_reminders,
   session_drain_state as _session_drain_state,
@@ -142,7 +151,6 @@ from .task_registry import (
   TaskState,
   format_parent_messages_for_model,
 )
-from .tool_display import resolve_display
 from .tool_dispatcher_approval_lifecycle import ApprovalPark
 
 if TYPE_CHECKING:
@@ -184,6 +192,7 @@ class _BuildStreamCompleteEvent(Protocol):
     estimated_cost: float,
     est_system_tokens: int,
     est_tools_tokens: int,
+    todo_measurements: Dict[str, int] | None = None,
     terminal_disposition: TerminalDisposition = "completed",
   ) -> Dict[str, Any]: ...
 
@@ -369,20 +378,21 @@ def _settle_held_repair_turn(
   next turn carries (a tool turn keeps it), or ``None`` once the reply is consumed.
 
   A completed reply was spliced and emitted by the stream. A reply the
-  provider cut off at ``max_tokens`` stays held: the continuation's text is
+  provider cut off at ``max_tokens``, or paused (``pause_turn``, ``compaction``:
+  the loop continues the same reply), stays held: the continuation's text is
   appended to it and the whole reply spliced once. A reply that failed
   mid-stream, or an empty reply, settles on the draft, so the client that
   cleared its draft on ``answer_revision_started`` shows the whole answer again
-  and no clause is replaced by a fragment (audit 1b7646d5b287)."""
+  and no clause is replaced by a fragment (audits 1b7646d5b287, d2b4f6e6e466)."""
   if transform is None or turn.tool_uses:
     return transform
   if turn.stop_reason == "end_turn" and turn.full_text:
     return None
-  if turn.stop_reason == "max_tokens":
+  if turn.stop_reason in ("max_tokens", "pause_turn", "compaction"):
     held = turn.full_text
     logger.info(
-      "[%s] Repair reply hit max_tokens on turn %d; holding %d chars for its continuation",
-      runner._sid, turn_count, len(held),
+      "[%s] Repair reply stopped on %s at turn %d; holding %d chars for its continuation",
+      runner._sid, turn.stop_reason, turn_count, len(held),
     )
     # An empty tail is the settlement signal: a continuation that fails or
     # comes back empty settles on the draft, never on the cut-off prefix.
@@ -538,6 +548,93 @@ def _discard_unavailable_background_result_acks(
       recovery_pairs.add(acknowledgement)
 
 
+async def _record_intervention(
+  runner: Any,
+  logger: logging.Logger,
+  *,
+  guard: str,
+  message: str,
+  **detail: Any,
+) -> None:
+  """Journal one loop intervention with the text it injected or the reason it
+  acted. Durable-only, like the delivery nudges: never on the client wire,
+  never replayed into context. A failed write is logged and dropped."""
+  try:
+    await runner._append_durable_event({
+      **_build_runtime_guard_event(guard=guard, message=message),
+      **detail,
+    })
+  except Exception as exc:
+    logger.warning(
+      "[%s] %s record suppressed | exception_type=%s",
+      runner._sid,
+      guard,
+      type(exc).__name__,
+    )
+
+
+def _tool_calls_skipped_after_stop(
+  tool_result_blocks: Sequence[Any],
+) -> set[str]:
+  """Call ids the tool loop answered with its skip error instead of
+  dispatching, because an earlier result ended the turn."""
+  skipped: set[str] = set()
+  for block in tool_result_blocks:
+    if not isinstance(block, dict) or block.get("is_error") is not True:
+      continue
+    content = block.get("content")
+    if not isinstance(content, str):
+      continue
+    try:
+      payload = json.loads(content)
+    except ValueError:
+      continue
+    error = payload.get("error") if isinstance(payload, dict) else None
+    if (
+      isinstance(error, dict)
+      and error.get("code") == "tool_skipped_after_terminal_result"
+    ):
+      skipped.add(str(block.get("tool_use_id") or ""))
+  return skipped
+
+
+async def _send_todo_reminder(
+  runner: Any,
+  todo_state: TodoSessionState,
+  *,
+  answer_turn: int | None,
+  current_messages: list[dict[str, Any]],
+  logger: logging.Logger,
+  user_turn_message: Callable[[Any], Dict[str, Any]],
+) -> None:
+  """Append the stop-time checklist reminder (§6) and record it as a
+  ``todo_reminder`` snapshot; ``answer_turn`` is the model turn whose reply
+  carried the answer, ``None`` for a stop that wrote none."""
+  reminder_text = todo_state.next_reminder(answer_turn=answer_turn)
+  current_messages.append(user_turn_message(reminder_text))
+  await _record_intervention(
+    runner,
+    logger,
+    guard="todo_reminder",
+    message=reminder_text,
+  )
+  try:
+    await runner._append_durable_event(
+      _build_todo_snapshot_event(
+        todo_state.checklist,
+        actor="agent",
+        op="todo_reminder",
+        gateway_session_id=todo_state.gateway_session_id,
+      )
+    )
+  except Exception as exc:
+    logger.warning(
+      "[%s] todo reminder record suppressed | exception_type=%s",
+      runner._sid,
+      type(exc).__name__,
+    )
+
+
 def _unread_settled_handle_entries(runner: Any) -> list[Any]:
   """Settled tasks whose delivered result handle was never read (CUR-E2E-08).
 
@@ -583,9 +680,56 @@ _UNREAD_HANDLE_NUDGE_MAX_TASKS = 10
 #: (m1-eval-research-build-journey-errors).
 MAX_TURNS_SYNTHESIS_REMINDER = (
   "The turn budget for this request is spent. This is your final turn: do not "
-  "start new work or call tools. Write your answer now from the evidence "
-  "already produced, and say plainly what is incomplete."
+  "start new work or call tools. Write your answer now from what you have, say "
+  "plainly which parts of the request you did not get to because you ran out "
+  "of steps (never another reason), and offer to continue them in the next "
+  "message."
 )
+
+
+def spend_ceiling_synthesis_reminder(spent_usd: float, ceiling_usd: float) -> str:
+  """The forced-final reminder when the run's dollar spend ceiling opened it."""
+
+  return (
+    f"The spend ceiling for this request is reached: ${spent_usd:.2f} spent "
+    f"against a ${ceiling_usd:.2f} ceiling. This is your final turn: do not "
+    "start new work or call tools. Write your answer now from the evidence "
+    "already produced, and say plainly what is incomplete."
+  )
+
+
+def _declared_doors_when_none_called(
+  doors: frozenset[str],
+  entries: Iterable[Any],
+  messages: Iterable[Any],
+) -> tuple[str, ...]:
+  """The declared doors, sorted, when the run called none of them; else ().
+
+  One called door settles the run's result: a skill with several doors names
+  alternatives, and a refused call has its own answer. A call counts from the
+  run's log (``tool_call_start``) or from the transcript's ``tool_use`` blocks,
+  so a resumed run whose log starts empty still sees its earlier calls.
+  """
+
+  called = {
+    event.get("tool_name")
+    for entry in entries
+    if isinstance(event := getattr(entry, "event", None), dict)
+    and event.get("type") == "tool_call_start"
+  }
+  for message in messages:
+    content = message.get("content") if isinstance(message, dict) else None
+    if message.get("role") != "assistant" if isinstance(message, dict) else True:
+      continue
+    if isinstance(content, list):
+      called.update(
+        block.get("name")
+        for block in content
+        if isinstance(block, dict) and block.get("type") == "tool_use"
+      )
+  if doors & called:
+    return ()
+  return tuple(sorted(doors))
 
 
 def _unread_result_handle_nudge(entries: list[Any]) -> str:
@@ -1037,6 +1181,9 @@ def _merge_usage_totals(usage_totals: Dict[str, Any], usage: dict[str, Any] | No
   for key in (
     "capability_bind",
     "provider_reported_model",
+    "tier",
+    "failover_reason",
+    "failed_over_from",
   ):
     value = usage.get(key)
     if value is not None:
@@ -1069,6 +1216,7 @@ class _NoToolTurnOutcome:
   terminal_failure: tuple[str, str] | None
   terminal_success_reason: str | None
   final_answer_check_performed: bool
+  terminal_door_reminder_performed: bool
   # A hold repair's splice still pending for the next reply.
   next_turn_text_transform: Callable[[str], str] | None = None
   # This answer's max_tokens segments so far, for the final answer check.
@@ -1089,14 +1237,16 @@ def _deliver_todo_analyst_note(
   todo_state: TodoSessionState | None,
   current_messages: list[dict[str, Any]],
   user_turn_message: Callable[[Any], Dict[str, Any]],
-) -> None:
+) -> str | None:
   """An analyst edit accepted while the turn ran reaches the model at the
-  next request boundary, once; delivering it marks the revision seen."""
+  next request boundary, once; delivering it marks the revision seen.
+  Returns the note delivered, if any."""
   if todo_state is None:
-    return
+    return None
   note = todo_state.take_analyst_note()
   if note is not None:
     current_messages.append(user_turn_message(note))
+  return note
 
 
 
@@ -1111,14 +1261,80 @@ def _anchored_compaction_estimate(
   return last_real_input + est_delta
 
 
+async def _try_reactive_compaction_retry(
+  runner: Any,
+  *,
+  client: Any,
+  config: dict[str, Any],
+  apply_portable_compaction: Callable[..., Awaitable[bool]],
+  is_context_window: bool,
+  reactive_retry_attempted: bool,
+  portable_compaction_applied: bool,
+  effective_compaction_trigger: int | None,
+  native_compaction: bool,
+  settle_stream_usage: bool = False,
+  upstream_model: str = "",
+  usage_before_stream: dict[str, Any] | None = None,
+  usage_totals: dict[str, Any] | None = None,
+  usage_delta_state_fn: Callable[[dict[str, Any], dict[str, Any]], Any] | None = None,
+) -> tuple[bool, Any, float, dict[str, Any] | None]:
+  """Attempt one reactive portable compaction and client rebuild on context-window exhaustion."""
+  settled_cost = 0.0
+  next_usage_before = usage_before_stream
+  if (
+    is_context_window
+    and settle_stream_usage
+    and usage_before_stream is not None
+    and usage_totals is not None
+    and usage_delta_state_fn is not None
+  ):
+    # Freeze and settle this billable provider request BEFORE awaiting
+    # reactive compaction so a paid summarizer is never double-counted
+    # into this request's delta and compaction errors cannot drop spend.
+    pre_retry_usage_state = usage_delta_state_fn(usage_before_stream, usage_totals)
+    if pre_retry_usage_state.has_tokens:
+      pre_retry_usage_event = runner._build_usage_event(
+        model=upstream_model, usage_totals=pre_retry_usage_state.usage,
+      )
+      settled_cost = pre_retry_usage_event.cost_usd
+      await runner._call_on_usage(pre_retry_usage_event)
+      next_usage_before = dict(usage_totals)
+  if not (
+    is_context_window
+    and not reactive_retry_attempted
+    and not portable_compaction_applied
+    and effective_compaction_trigger is not None
+    and not native_compaction
+  ):
+    return False, client, settled_cost, next_usage_before
+  applied = await apply_portable_compaction(force=True)
+  if usage_totals is not None:
+    # Any paid summarizer call already emitted its own usage receipt inside
+    # apply_portable_compaction; advance the baseline even when unapplied so
+    # the stream's final usage delta never emits a duplicate receipt.
+    next_usage_before = dict(usage_totals)
+  if not applied:
+    return False, client, settled_cost, next_usage_before
+  try:
+    await runner._close_client(client, timeout=2.0)
+  except Exception:
+    pass
+  await runner._prepare_credential(config)
+  rebuilt = runner._provider.create_client(config)
+  runner._set_client(rebuilt)
+  return True, rebuilt, settled_cost, next_usage_before
+
+
 class RunnerRunLoopMixin:
+  _on_runner_id_assigned: Callable[[str], None] | None = None
   _stream_started_at: float | None = None
   _approval_park: ApprovalPark | None = None
+  _continued_skill_admission: ActiveSkillAdmission | None = None
+  _request_reminders_carried: Mapping[str, object] = types.MappingProxyType({})
   _final_answer_check: Callable[
     [str], Awaitable[FinalAnswerVerdict | None]
   ] | None = None
   _final_answer_check_mode: Literal["hold", "append", "off"] = "hold"
-  _record_reminder: Callable[[], str] | None = None
 
   def background_completion_read(self) -> tuple[dict[str, Any], tuple[Any, ...]]:
     """Copy native background facts and the exact terminal fence fingerprint."""
@@ -1158,7 +1374,6 @@ class RunnerRunLoopMixin:
     _runner_id: str | None
     _request_id: str
     _usage_user_id: str
-    _active_skill_allow: set[str]
     _aggregator: _UsageAggregator
     _log: EventLog
     _parent_aggregator: _UsageAggregator | None
@@ -1179,6 +1394,7 @@ class RunnerRunLoopMixin:
 
     def _append(self, event: Dict[str, Any]) -> Any | None: ...
     def _credential_session_id(self) -> str | None: ...
+    def _resumed_task_ids_from_registry(self, task_id: str) -> list[str]: ...
     async def _execute_resume_approved_call(
       self,
       messages: List[Dict[str, Any]],
@@ -1276,6 +1492,8 @@ class RunnerRunLoopMixin:
 
     def _workflow_settlement_obstructed(self) -> bool: ...
 
+    def _declared_turn_end_doors(self) -> frozenset[str]: ...
+
     def _publish_top_level_skill_settlement(
       self,
       error: BaseException | None,
@@ -1309,6 +1527,7 @@ class RunnerRunLoopMixin:
       message: Dict[str, Any],
       *,
       analyst_turn: bool = False,
+      origin: UserMessageOrigin = USER_MESSAGE_ORIGIN_CLIENT,
     ) -> LogEntry | None: ...
 
     async def _emit_attach_event(self) -> None: ...
@@ -1403,6 +1622,12 @@ class RunnerRunLoopMixin:
 
     def _default_tool_definitions(self) -> List[Dict[str, Any]]: ...
 
+    def _display_for_tool(
+      self,
+      tool_name: str,
+      redacted_input: Dict[str, Any] | None,
+    ) -> Dict[str, str] | None: ...
+
     async def _emit_error_event(self, error: str) -> None: ...
 
     async def _emit_stub_response(
@@ -1486,6 +1711,8 @@ class RunnerRunLoopMixin:
     bool,
   ]:
     self._runner_id = runner_id
+    if self._on_runner_id_assigned is not None:
+      self._on_runner_id_assigned(runner_id)
     self._last_durable_seq = 0
     self._last_assistant_message_seq = None
     self._durable_attach_emitted = False
@@ -1609,13 +1836,15 @@ class RunnerRunLoopMixin:
           nudge_text = (
             _runner_attr(self, "_MAX_TOKENS_NUDGE", _MAX_TOKENS_NUDGE)
             if messages[-1].get("stop_reason") == "max_tokens"
-            else "Continue from where you left off."
+            else _CONTINUE_NUDGE
           )
           user_turn_message = _runner_attr(
             self, "_user_turn_message", _user_turn_message,
           )
           nudge_message = user_turn_message(nudge_text)
-          await self._append_user_message_event(nudge_message)
+          await self._append_user_message_event(
+            nudge_message, origin=USER_MESSAGE_ORIGIN_RUNNER,
+          )
           messages.append(nudge_message)
     elif self._context_builder is not None:
       # Autonomous / server-authoritative path: context_builder is the source
@@ -1822,6 +2051,17 @@ class RunnerRunLoopMixin:
       active_delivery_obligation,
     )
 
+  @property
+  def _forced_final_reminder_text(self) -> str:
+    """What the forced-final turn tells the model was exhausted: the dollar
+    spend ceiling once its final has been issued, else the turn budget."""
+    ceiling = getattr(self, "_spend_ceiling_usd", None)
+    if ceiling is not None and getattr(self, "_spend_ceiling_final_issued", False):
+      return spend_ceiling_synthesis_reminder(
+        float(getattr(self, "_spend_ceiling_spent_usd", 0.0)), float(ceiling),
+      )
+    return MAX_TURNS_SYNTHESIS_REMINDER
+
   async def _observe_provider_request_boundary(
     self,
     ladder: SoftBudgetLadder,
@@ -1851,6 +2091,38 @@ class RunnerRunLoopMixin:
         observed=float(commercial_budget["spent_microusd"]),
         threshold=float(commercial_budget["reserved_spend_microusd"]),
       )
+    spend_ceiling = getattr(self, "_spend_ceiling_usd", None)
+    if spend_ceiling is not None and spend_ceiling > 0.0:
+      spent_usd = float(getattr(self, "_spend_ceiling_spent_usd", 0.0))
+      if spent_usd >= spend_ceiling:
+        if not bool(getattr(self, "_spend_ceiling_final_issued", False)):
+          self._spend_ceiling_final_issued = True
+          self._append({
+            "type": "budget_exceeded",
+            "total_cost": round(spent_usd, 6),
+            "budget": float(spend_ceiling),
+          })
+          self._append(build_soft_budget_final_event("spend_usd", spent_usd, float(spend_ceiling)))
+          return SoftBudgetAction(
+            kind="spend_usd",
+            stage="final",
+            observed=spent_usd,
+            threshold=float(spend_ceiling),
+          )
+        self._request_boundary_stop_reason = "budget_exceeded"
+        await self._emit_interrupted_event(
+          "budget_exceeded",
+          extra_fields={
+            "total_cost": round(spent_usd, 6),
+            "budget": float(spend_ceiling),
+          },
+        )
+        return SoftBudgetAction(
+          kind="spend_usd",
+          stage="abort",
+          observed=spent_usd,
+          threshold=float(spend_ceiling),
+        )
     action = await self._observe_soft_budget(
       ladder,
       turn_count=turn_count,
@@ -1968,6 +2240,7 @@ class RunnerRunLoopMixin:
       estimated_cost=estimated_cost,
       est_system_tokens=initial_estimate.est_system_tokens,
       est_tools_tokens=initial_estimate.est_tools_tokens,
+      todo_measurements=todo_measurements,
     )
     terminal_event = completion_event
     if terminal_interruption_reason is not None:
@@ -2149,7 +2422,7 @@ class RunnerRunLoopMixin:
     pending_parent_message_acks: dict[tuple[str, int], ParentMessage],
     queue_empty: type[BaseException],
     reset_logical_response_lineage: Callable[[], None],
-    user_turn_message: Callable[[Any], Dict[str, Any]],
+    user_turn_message: Callable[..., Dict[str, Any]],
     continued_answer_text: str = "",
   ) -> tuple[bool, int, str]:
     parent_messages: list[ParentMessage] = []
@@ -2175,8 +2448,25 @@ class RunnerRunLoopMixin:
         reset_logical_response_lineage()
         max_tokens_continuation_pending = False
         max_tokens_continuations = 0
-      formatted = format_parent_messages(parent_messages)
-      current_messages.append(user_turn_message(formatted))
+      operator_msgs = [
+        message for message in parent_messages
+        if getattr(message, "origin", None) == "operator_inbox"
+      ]
+      non_operator_msgs = [
+        message for message in parent_messages
+        if getattr(message, "origin", None) != "operator_inbox"
+      ]
+      if non_operator_msgs:
+        current_messages.append(
+          user_turn_message(format_parent_messages(non_operator_msgs), origin="runner")
+        )
+      if operator_msgs:
+        operator_formatted = format_parent_messages(operator_msgs)
+        current_messages.append(
+          user_turn_message(operator_formatted, origin="client")
+        )
+      else:
+        operator_formatted = ""
       pending_parent_message_acks.update({
         (message.task_id, message.sent_seq): message
         for message in parent_messages
@@ -2185,15 +2475,11 @@ class RunnerRunLoopMixin:
           and message.sent_seq is not None
         )
       })
-      operator_msgs = [
-        message for message in parent_messages
-        if getattr(message, "origin", None) == "operator_inbox"
-      ]
       if operator_msgs:
         steer_event = _runner_attr(
           self, "_build_user_message_event", _build_user_message_event
         )(
-          content=formatted,
+          content=operator_formatted,
           client_kind="operator",
           received_at=_runner_attr(self, "time", time).time(),
           selected_content=(),
@@ -2351,13 +2637,26 @@ class RunnerRunLoopMixin:
   ) -> None:
     finalizer_errors: list[BaseException] = []
     settlement_succeeded = False
+    if (
+      isinstance(run_error, asyncio.CancelledError)
+      and not run_error.args
+      and getattr(self, "_disconnected", False)
+    ):
+      # A stopped run's cancellation is the caller's stop, whatever raised it.
+      # The stop sets the tool abort event before it cancels this task, so a
+      # tool call in flight (an MCP call, a local handler) or a model stream
+      # ends first with the bare `CancelledError()` of its abort, and the
+      # task's own cancel, which names the cause, lands later or never. The
+      # run's own stop boundaries already name it `caller_aborted`.
+      run_error = asyncio.CancelledError("caller_aborted").with_traceback(
+        run_error.__traceback__
+      )
     try:
       from .skill_context import clear_current_skill
 
       clear_current_skill()
     except Exception:
       pass
-    self._active_skill_allow.clear()
     running_entries = self._task_registry.list_tasks(state=task_state_cls.RUNNING)
     drain_state = session_drain_state(
       running_entries,
@@ -2536,9 +2835,10 @@ class RunnerRunLoopMixin:
     delivery_request_nudge_recorded: bool,
     logger: logging.Logger,
     pending_notifications_at_render: int,
+    rendered_notification_chars: int,
+    request_reminders: Sequence[tuple[str, str]],
     turn_count: int,
     turn_system_prompt: Optional[Union[str, List[Tuple[str, bool]]]],
-    record_reminder_hash: str | None,
   ) -> tuple[bool, bool]:
     if self._context_capture is not None:
       surfaces = self._context_surface_records()
@@ -2551,7 +2851,6 @@ class RunnerRunLoopMixin:
         digest = canonical_manifest_digest(
           surfaces,
           system_prompt_hash,
-          record_reminder_hash=record_reminder_hash,
         )
         if digest != self._last_context_manifest_digest:
           manifest_event = build_context_manifest_event(
@@ -2560,7 +2859,6 @@ class RunnerRunLoopMixin:
             session_id=self._full_session_id,
             request_id=self._request_id,
             turn=turn_count,
-            record_reminder_hash=record_reminder_hash,
           )
           await self._append_durable_event(manifest_event)
           self._append(manifest_event)
@@ -2590,6 +2888,7 @@ class RunnerRunLoopMixin:
           "turn": turn_count,
           "request_id": self._request_id,
           "pending_count": pending_notifications_at_render,
+          "rendered_chars": rendered_notification_chars,
           "notifications": [
             {
               "task_id": str(getattr(notification, "task_id", "")),
@@ -2630,10 +2929,43 @@ class RunnerRunLoopMixin:
           self._sid,
           type(exc).__name__,
         )
+    # Each tail reminder is recorded when it appears or changes: a reminder
+    # absent from a request is forgotten, so its return is recorded again.
+    carried: dict[str, object] = {}
+    for guard, text in request_reminders:
+      if not text:
+        continue
+      try:
+        # The background-task status restates elapsed seconds and tool counts
+        # on every request; what it reports is which tasks are running.
+        carried[guard] = (
+          tuple(sorted(
+            str(entry.task_id)
+            for entry in self._task_registry.list_tasks(
+              state=TaskState.RUNNING
+            )
+          ))
+          if guard == "request_reminder_background_tasks"
+          else text
+        )
+        if self._request_reminders_carried.get(guard) == carried[guard]:
+          continue
+        await self._append_durable_event({
+          **build_runtime_guard_event(guard=guard, message=text),
+          "turn": turn_count,
+        })
+      except Exception as exc:
+        logger.warning(
+          "[%s] %s record suppressed | exception_type=%s",
+          self._sid,
+          guard,
+          type(exc).__name__,
+        )
+    self._request_reminders_carried = carried
     return delivered_notifications_recorded, delivery_request_nudge_recorded
 
   def _child_trust_reminder(self, base_kwargs: Dict[str, Any]) -> str:
-    # The child-result trust policy rides the reminder only where child
+    # The child-result trust policy rides the system prompt only where child
     # results can arrive: run_agent is advertised to this run, or a child
     # notification is already queued (background tasks and forks enqueue
     # without the run_agent tool).
@@ -2644,7 +2976,7 @@ class RunnerRunLoopMixin:
         for tool in base_kwargs.get("tools") or []
       )
     )
-    return self._build_notification_reminder() if child_results_possible else ""
+    return _build_child_trust_policy() if child_results_possible else ""
 
   def _append_tool_calls_planned(self, turn: Any, turn_count: int) -> None:
     if turn.tool_uses:
@@ -2653,7 +2985,7 @@ class RunnerRunLoopMixin:
         calls=_planned_tool_calls(
           self._dispatcher,
           turn.tool_uses,
-          _runner_attr(self, "resolve_display", resolve_display),
+          self._display_for_tool,
         ),
       ))
 
@@ -2722,7 +3054,7 @@ class RunnerRunLoopMixin:
     token_estimate_snapshot: _TokenEstimateSnapshot,
     turn_count: int,
     turn_reminder: TurnReminderState,
-    user_turn_message: Callable[[Any], Dict[str, Any]],
+    user_turn_message: Callable[..., Dict[str, Any]],
   ) -> tuple[
     int | None,
     str | None,
@@ -2760,24 +3092,26 @@ class RunnerRunLoopMixin:
       )
 
     # The child-result trust policy is a standing instruction, so it stays
-    # system-authored: the system prompt carries it where child results are
-    # possible. Every other reminder changes from request to request and
-    # rides the request tail (``_request_messages_with_reminders``), so the
-    # rest of the system prompt stays byte-stable. Context pressure is decided
-    # from the request's size, so the estimate carries every other reminder
-    # and the decision's reminder joins the tail after.
+    # system-authored: the system prompt carries it, the same bytes on every
+    # request, where child results are possible. Everything that changes from
+    # request to request — the queued notifications included — rides the
+    # request tail (``_request_messages_with_reminders``), so the system
+    # prompt stays byte-stable and a notice does not send the whole history
+    # uncached. Context pressure is decided from the request's size, so the
+    # estimate carries every other reminder and the decision's reminder joins
+    # the tail after.
     turn_system_prompt = (
       self._inject_system_prompt_reminder(
         system_prompt,
-        turn_reminder.notification_reminder,
+        turn_reminder.trust_policy,
       )
-      if turn_reminder.notification_reminder
+      if turn_reminder.trust_policy
       else system_prompt
     )
     standing_reminders = (
+      turn_reminder.notifications,
       turn_reminder.text,
       wrap_up_reminder_text or "",
-      turn_reminder.record_reminder,
     )
     request_estimate = token_estimate_snapshot(
       system_text=system_prompt_estimate_text(turn_system_prompt),
@@ -2831,9 +3165,14 @@ class RunnerRunLoopMixin:
       pending_notifications_at_render=(
         pending_notifications_at_render
       ),
+      rendered_notification_chars=len(turn_reminder.notifications),
+      request_reminders=(
+        ("request_reminder_context_pressure", context_pressure_reminder),
+        ("request_reminder_background_tasks", turn_reminder.text),
+        ("request_reminder_wrap_up", wrap_up_reminder_text or ""),
+      ),
       turn_count=turn_count,
       turn_system_prompt=turn_system_prompt,
-      record_reminder_hash=_record_reminder_hash(turn_reminder.record_reminder),
     )
     return (
       last_ordinary_turn,
@@ -2845,6 +3184,32 @@ class RunnerRunLoopMixin:
       delivery_request_nudge_recorded,
       request_estimate.est_total_tokens,
     )
+
+  async def _emit_turn_terminal_error(
+    self,
+    turn: StreamTurnResult,
+    *,
+    after_compaction: bool,
+  ) -> bool:
+    """Emit the error that ends the run on this response; whether there was one."""
+    if turn.stop_reason in {"error", "aborted"}:
+      raw_reason = (
+        turn.stop_details.get("raw_stop_reason")
+        if isinstance(turn.stop_details, dict)
+        else None
+      )
+      raw_suffix = f" (raw_stop_reason={raw_reason!r})" if raw_reason else ""
+      await self._emit_error_event(
+        "provider_turn_error: provider response ended with "
+        f"stop_reason={turn.stop_reason!r}{raw_suffix} before completing the turn."
+      )
+      return True
+    # A summary is never the answer: a reply to the request right after a
+    # compaction that restates the compacted history ends the turn, once.
+    if after_compaction and not turn.tool_uses and is_compaction_summary_answer(turn.full_text):
+      await self._emit_error_event(COMPACTION_SUMMARY_ANSWER_ERROR)
+      return True
+    return False
 
   async def _handle_no_tool_turn(
     self,
@@ -2875,8 +3240,9 @@ class RunnerRunLoopMixin:
     turn_count: int,
     unread_handle_reminded_task_ids: set[str],
     upstream_model: str,
-    user_turn_message: Callable[[Any], Dict[str, Any]],
+    user_turn_message: Callable[..., Dict[str, Any]],
     final_answer_check_performed: bool = False,
+    terminal_door_reminder_performed: bool = False,
     next_turn_text_transform: Callable[[str], str] | None = None,
     continued_answer_text: str = "",
   ) -> _NoToolTurnOutcome:
@@ -2892,6 +3258,7 @@ class RunnerRunLoopMixin:
         terminal_failure=terminal_failure,
         terminal_success_reason=terminal_success_reason,
         final_answer_check_performed=final_answer_check_performed,
+        terminal_door_reminder_performed=terminal_door_reminder_performed,
         next_turn_text_transform=next_turn_text_transform,
         continued_answer_text=continued_answer_text,
       )
@@ -3151,13 +3518,70 @@ class RunnerRunLoopMixin:
         )
       return finish("continue")
     if (
-      todo_state is not None
-      and turn.stop_reason in {"end_turn", "refusal"}
-      and todo_state.reminder_due()
+      no_tool_outcome.reason == "no_tool_use_terminal"
+      and turn.stop_reason == "end_turn"
+      and not terminal_door_reminder_performed
       and not delivery_epoch_forced_final
       and (last_ordinary_turn is None or turn_count < last_ordinary_turn)
     ):
-      reminder_text = todo_state.next_reminder()
+      # A skill run ends on its declared result tool. A text-only end that
+      # never called one gets one corrective message naming it; the declaration
+      # decides, never the text. A second text-only end breaks as before, and
+      # a forced-final or last ordinary turn has to end.
+      declared_doors = self._declared_turn_end_doors()
+      uncalled_doors = (
+        _declared_doors_when_none_called(
+          declared_doors, self._log.entries, current_messages
+        )
+        if declared_doors
+        else ()
+      )
+      if uncalled_doors:
+        terminal_door_reminder_performed = True
+        current_messages.append(
+          assistant_turn_message(
+            turn.content_blocks,
+            provider=self._provider.name,
+            model=upstream_model,
+            stop_reason=turn.stop_reason,
+          )
+        )
+        terminal_door_text = (
+          f"This run has not called `{', '.join(uncalled_doors)}`, "
+          "the result its skill declares."
+        )
+        current_messages.append(user_turn_message(terminal_door_text))
+        try:
+          await self._append_durable_event(
+            build_runtime_guard_event(
+              guard="terminal_door_not_called",
+              message=terminal_door_text,
+            )
+          )
+        except Exception as exc:
+          logger.warning(
+            "[%s] terminal door reminder record suppressed | exception_type=%s",
+            self._sid,
+            type(exc).__name__,
+          )
+        return finish("continue")
+    # The checklist reminder (§6). A stop that wrote no answer is reminded
+    # here; a stop whose reply carries the answer is reminded only after the
+    # final answer check below has judged that answer, and asks for a
+    # checklist update alone (`_finish_tool_turn` settles on it).
+    answered = bool(answer_text.strip())
+    reminder_state = (
+      todo_state
+      if (
+        todo_state is not None
+        and turn.stop_reason in {"end_turn", "refusal"}
+        and todo_state.reminder_due()
+        and not delivery_epoch_forced_final
+        and (last_ordinary_turn is None or turn_count < last_ordinary_turn)
+      )
+      else None
+    )
+    if reminder_state is not None and not answered:
       current_messages.append(
         assistant_turn_message(
           turn.content_blocks,
@@ -3166,22 +3590,14 @@ class RunnerRunLoopMixin:
           stop_reason=turn.stop_reason,
         )
       )
-      current_messages.append(user_turn_message(reminder_text))
-      try:
-        await self._append_durable_event(
-          _build_todo_snapshot_event(
-            todo_state.checklist,
-            actor="agent",
-            op="todo_reminder",
-            gateway_session_id=todo_state.gateway_session_id,
-          )
-        )
-      except Exception as exc:
-        logger.warning(
-          "[%s] todo reminder record suppressed | exception_type=%s",
-          self._sid,
-          type(exc).__name__,
-        )
+      await _send_todo_reminder(
+        self,
+        reminder_state,
+        answer_turn=None,
+        current_messages=current_messages,
+        logger=logger,
+        user_turn_message=user_turn_message,
+      )
       return finish("continue")
     if (
       turn.stop_reason == "end_turn"
@@ -3214,6 +3630,7 @@ class RunnerRunLoopMixin:
         "turn": turn_count,
         "mode": self._final_answer_check_mode,
       })
+      verdict: FinalAnswerVerdict | None = None
       try:
         verdict = await self._final_answer_check(answer_text)
       except Exception as exc:
@@ -3222,30 +3639,57 @@ class RunnerRunLoopMixin:
           self._sid,
           type(exc).__name__,
         )
-      else:
-        if (
-          verdict is not None
-          and verdict.violation_count > 0
-          and not final_answer_check_performed
-          and self._final_answer_check_mode != "off"
-        ):
-          final_answer_check_performed = True
-          current_messages.extend([
-            assistant_turn_message(
-              turn.content_blocks,
-              provider=self._provider.name,
-              model=upstream_model,
-              stop_reason=turn.stop_reason,
-            ),
-            user_turn_message(verdict.revise_message),
-          ])
-          self._append({
-            "type": "answer_revision_started",
-            "turn": turn_count,
-            "mode": verdict.mode,
-            "violation_count": verdict.violation_count,
-          })
-          return replace(finish("continue"), next_turn_text_transform=verdict.text_transform)
+      # The check may take a cancel to write what its validation had finished
+      # and return. A cancel of this run's own task is the run being stopped,
+      # and it ends the run here: no revision is announced and the turn does
+      # not go on to complete. A cancel of the check's own work, which this
+      # task did not receive, leaves the run to finish on the answer.
+      run_task = asyncio.current_task()
+      if getattr(self, "_disconnected", False) or (
+        run_task is not None and run_task.cancelling() > 0
+      ):
+        raise asyncio.CancelledError("caller_aborted")
+      if (
+        verdict is not None
+        and verdict.violation_count > 0
+        and not final_answer_check_performed
+        and self._final_answer_check_mode != "off"
+      ):
+        final_answer_check_performed = True
+        current_messages.extend([
+          assistant_turn_message(
+            turn.content_blocks,
+            provider=self._provider.name,
+            model=upstream_model,
+            stop_reason=turn.stop_reason,
+          ),
+          user_turn_message(verdict.revise_message),
+        ])
+        self._append({
+          "type": "answer_revision_started",
+          "turn": turn_count,
+          "mode": verdict.mode,
+          "violation_count": verdict.violation_count,
+        })
+        return replace(finish("continue"), next_turn_text_transform=verdict.text_transform)
+    if reminder_state is not None and answered:
+      current_messages.append(
+        assistant_turn_message(
+          turn.content_blocks,
+          provider=self._provider.name,
+          model=upstream_model,
+          stop_reason=turn.stop_reason,
+        )
+      )
+      await _send_todo_reminder(
+        self,
+        reminder_state,
+        answer_turn=turn_count,
+        current_messages=current_messages,
+        logger=logger,
+        user_turn_message=user_turn_message,
+      )
+      return finish("continue")
     if turn.stop_reason in {"end_turn", "refusal"}:
       terminal_success_reason = turn.stop_reason
     elif turn.stop_reason == "partial_stream_failure":
@@ -3253,6 +3697,19 @@ class RunnerRunLoopMixin:
         "partial_stream_failure",
         f"partial_stream_failure: {(turn.stop_details or {}).get('error') or 'provider stream failed after partial output; partial output preserved.'}",
       )
+    elif turn.stop_reason == "context_window_exceeded":
+      terminal_failure = (
+        "context_window_exceeded",
+        "context_window_exceeded: provider stopped because the model context window was exceeded.",
+      )
+    elif turn.stop_reason == "error":
+      raw_reason = (turn.stop_details or {}).get("raw_stop_reason")
+      detail = (
+        f"provider stopped with unrecognized stop_reason={raw_reason!r}."
+        if raw_reason
+        else "provider turn ended with stop_reason='error'."
+      )
+      terminal_failure = ("provider_stop_error", f"provider_stop_error: {detail}")
     else:
       terminal_failure = (
         "terminal_outcome_unproven",
@@ -3310,11 +3767,12 @@ class RunnerRunLoopMixin:
     pending_model_visible_tool_result_ids: set[str],
     task_state_cls: type[TaskState],
     terminal_failure: tuple[str, str] | None,
+    tool_result_blocks: Sequence[Any],
     terminal_success_reason: str | None,
     turn: StreamTurnResult,
     turn_count: int,
     unread_handle_reminded_task_ids: set[str],
-    user_turn_message: Callable[[Any], Dict[str, Any]],
+    user_turn_message: Callable[..., Dict[str, Any]],
   ) -> _ToolTurnOutcome:
     def finish(action: Literal["break", "continue"]) -> _ToolTurnOutcome:
       return _ToolTurnOutcome(
@@ -3372,9 +3830,45 @@ class RunnerRunLoopMixin:
           "stop-after-tool-results reason is not a settlement: "
           f"{stop_after_tool_results_reason!r}"
         )
+      skipped_call_ids = _tool_calls_skipped_after_stop(tool_result_blocks)
+      dispatched_call_ids = [
+        tool_id
+        for tool_id, _, _ in turn.tool_uses
+        if tool_id not in skipped_call_ids
+      ]
+      await _record_intervention(
+        self,
+        logger,
+        guard="early_end_after_tool_result",
+        message=(
+          terminal_failure[1]
+          if terminal_failure is not None
+          else (
+            f"{stop_after_tool_results_reason}: run settled after "
+            f"{stop_after_tool_results_tool_name or 'tool result'} "
+            "without a further model turn."
+          )
+        ),
+        reason=stop_after_tool_results_reason,
+        tool_name=stop_after_tool_results_tool_name,
+        tool_call_id=dispatched_call_ids[-1] if dispatched_call_ids else None,
+        skipped_calls=len(skipped_call_ids),
+        turn=turn_count,
+      )
       return finish("break")
 
-    if turn.stop_reason == "end_turn":
+    # The reply to a reminder sent after the answer only updated the checklist
+    # and left nothing open: settle as a stop would, without a model turn to
+    # read the `todo` results, so the answer stays the last text.
+    closed_after_answer = todo_state is not None and todo_state.closes_after_answer(
+      turn=turn_count,
+      tool_names=[tool_name for _, tool_name, _ in turn.tool_uses],
+    )
+    if closed_after_answer:
+      pending_model_visible_tool_result_ids.difference_update(
+        model_visible_tool_result_ids
+      )
+    if turn.stop_reason == "end_turn" or closed_after_answer:
       if (
         self._background_notifications_enabled
         and self._notification_queue.pending_count == 0
@@ -3466,24 +3960,30 @@ class RunnerRunLoopMixin:
         and not delivery_epoch_forced_final
         and (last_ordinary_turn is None or turn_count < last_ordinary_turn)
       ):
-        reminder_text = todo_state.next_reminder()
-        current_messages.append(user_turn_message(reminder_text))
-        try:
-          await self._append_durable_event(
-            _build_todo_snapshot_event(
-              todo_state.checklist,
-              actor="agent",
-              op="todo_reminder",
-              gateway_session_id=todo_state.gateway_session_id,
-            )
-          )
-        except Exception as exc:
-          logger.warning(
-            "[%s] todo reminder record suppressed | exception_type=%s",
-            self._sid,
-            type(exc).__name__,
-          )
+        await _send_todo_reminder(
+          self,
+          todo_state,
+          answer_turn=None,
+          current_messages=current_messages,
+          logger=logger,
+          user_turn_message=user_turn_message,
+        )
         return finish("continue")
+      if closed_after_answer:
+        await _record_intervention(
+          self,
+          logger,
+          guard="early_end_after_tool_result",
+          message=(
+            "todo_closed_after_answer: run settled on a checklist-only "
+            "reply after the answer without a further model turn."
+          ),
+          reason="todo_closed_after_answer",
+          tool_name=turn.tool_uses[-1][1],
+          tool_call_id=turn.tool_uses[-1][0],
+          skipped_calls=0,
+          turn=turn_count,
+        )
       terminal_success_reason = "end_turn_after_tools"
       return finish("break")
     return finish("continue")
@@ -3514,19 +4014,22 @@ class RunnerRunLoopMixin:
   ) -> None:
     """Execute the full chat loop and stream events into `EventLog`.
 
-    Every run starts with no ambient skill admission and restores its
-    caller's on exit. The ambient admission belongs to the run whose
-    `invoke_skill` set it; a child run awaited in its parent's task, or in a
-    task that copied the parent's contextvars, carries its own admission on
-    its dispatcher's `RunContext` instead.
+    Every run starts with no ambient skill admission and restores its caller's
+    on exit, except the run of a runner built to continue a parked call, which
+    starts under the admission that call was asked under. The ambient admission
+    belongs to the run whose `invoke_skill` set it; a child run awaited in its
+    parent's task, or in a task that copied the parent's contextvars, carries
+    its own admission on its dispatcher's `RunContext` instead.
     """
-    admission_token = set_current_skill(None)
+    admission_token = set_current_skill(self._continued_skill_admission)
     run_owner = (
       str(self._gateway_session.risk_user_id)
       if self._gateway_session is not None and self._gateway_session.risk_user_id > 0
       else self._usage_user_id
     )
-    with spend_context(run_owner=run_owner):
+    with spend_context(run_owner=run_owner), ambient_spend_attrs(
+      **run_attribution_spend_attrs(getattr(self._gateway_session, "run_attribution", None))
+    ):
       try:
         await self._run_chat_loop(
           messages,
@@ -3850,6 +4353,7 @@ class RunnerRunLoopMixin:
       self._ensure_sub_agent_semaphore()
       turn_count = 0
       final_answer_check_performed = False
+      terminal_door_reminder_performed = False
       # A hold repair's splice; it stays pending until a completed no-tool
       # reply consumes it (a tool turn or a cut-off reply in between keeps it).
       next_turn_text_transform: Callable[[str], str] | None = None
@@ -3991,7 +4495,16 @@ class RunnerRunLoopMixin:
           user_turn_message=user_turn_message,
           continued_answer_text=continued_answer_text,
         )
-        _deliver_todo_analyst_note(todo_state, current_messages, user_turn_message)
+        analyst_edit_note = _deliver_todo_analyst_note(
+          todo_state, current_messages, user_turn_message
+        )
+        if analyst_edit_note is not None:
+          await _record_intervention(
+            self,
+            logger,
+            guard="todo_analyst_edit_note",
+            message=analyst_edit_note,
+          )
 
         continuing_provider_segment = (
           is_child_logical_response
@@ -4134,18 +4647,13 @@ class RunnerRunLoopMixin:
           turn_count=turn_count,
         )
 
-        bg_reminder = self._background_task_reminder_text()
-        notif_reminder = self._child_trust_reminder(base_kwargs)
-        # The run record's reminder is rebuilt per provider request, so the
-        # request after the last tool batch carries the settled record.
-        record_reminder = self._record_reminder() if self._record_reminder is not None else ""
         turn_reminder = turn_reminder_state(
-          bg_reminder,
-          notif_reminder,
+          self._background_task_reminder_text(),
+          trust_policy=self._child_trust_reminder(base_kwargs),
+          notifications=self._build_notification_reminder(),
           pending_notification_count=self._notification_queue.pending_count,
           max_notifications_per_turn=max_notifications_per_turn,
           delivered=self._notification_delivery_set(),
-          record_reminder=record_reminder,
         )
         # The delivered set for this provider request. Recorded once per
         # outer turn (the inner request-preparation loop re-sends the same
@@ -4175,7 +4683,7 @@ class RunnerRunLoopMixin:
         # retrieve an omitted background result carries its own nudge. The
         # ladder's steer rides the one turn it fired on.
         wrap_up_reminder_text: str | None = (
-          MAX_TURNS_SYNTHESIS_REMINDER
+          self._forced_final_reminder_text
           if delivery_epoch_forced_final
           and (
             active_delivery_obligation is None
@@ -4207,6 +4715,18 @@ class RunnerRunLoopMixin:
           nonlocal last_real_stream_est_tokens
           nonlocal estimated_cost
           nonlocal turn_cost
+          raw_system = base_kwargs.get("system")
+          if isinstance(raw_system, str):
+            session_system_prompt: str | None = raw_system
+          elif isinstance(raw_system, list):
+            parts = [
+              str(block.get("text") or "")
+              for block in raw_system
+              if isinstance(block, dict) and block.get("text")
+            ]
+            session_system_prompt = "\n".join(parts) if parts else None
+          else:
+            session_system_prompt = None
           compact_result = await maybe_compact_current_messages(
             current_messages,
             self._compaction_instructions,
@@ -4232,28 +4752,37 @@ class RunnerRunLoopMixin:
             failed_est_at=None if force else getattr(self, "_portable_compaction_failed_est_at", None),
             preserve_tool_result_ids=pending_model_visible_tool_result_ids,
             tools=base_kwargs.get("tools") or [],
+            system_prompt=session_system_prompt,
             force=force,
             on_event=self._append,
             session_id=self._credential_session_id(),
           )
-          if compact_result.summarize_usage is not None:
-            _merge_usage_totals(usage_totals, compact_result.summarize_usage)
-            # Compaction is a separate provider request, even when its
-            # tokens share the following turn's accounting payload.
+          # Each summarising request is its own provider call, priced and
+          # published under its own bind, even when its tokens share the
+          # following turn's accounting payload.
+          for summarize_usage in compact_result.summarize_usages:
+            _merge_usage_totals(usage_totals, summarize_usage)
+            serving_bind = summarize_usage.get("capability_bind")
+            compaction_model = (
+              str(serving_bind.get("upstream_model") or upstream_model)
+              if isinstance(serving_bind, dict)
+              else upstream_model
+            )
             compaction_usage_event = self._build_usage_event(
-              model=upstream_model,
-              usage_totals=compact_result.summarize_usage,
+              model=compaction_model,
+              usage_totals=summarize_usage,
             )
             estimated_cost += compaction_usage_event.cost_usd
             turn_cost += compaction_usage_event.cost_usd
             await self._call_on_usage(compaction_usage_event)
           if compact_result.applied:
             current_messages = compact_result.messages
+            # The anchor's continuation nudge rides this request only.
             if (
-              len(current_messages) == 2
-              and current_messages[-1] == {"role": "user", "content": CONTINUATION_NUDGE}
+              len(current_messages) >= 2
+              and current_messages[1] == {"role": "user", "content": CONTINUATION_NUDGE}
             ):
-              request_scoped_nudge_message = current_messages[-1]
+              request_scoped_nudge_message = current_messages[1]
             _discard_unavailable_background_result_acks(
               self,
               available_tool_result_ids=_tool_result_ids(
@@ -4301,7 +4830,13 @@ class RunnerRunLoopMixin:
                 "text": (compact_result.anchor_block or {}).get("content", ""),
                 "source_model": upstream_model,
                 "source_provider": self._provider.name,
-                "usage": dict(compact_result.summarize_usage or {}),
+                # The call whose reply became the anchor; an earlier
+                # attempt in the same compaction is listed beside it.
+                "usage": dict(compact_result.summarize_usages[-1]) if compact_result.summarize_usages else {},
+                **(
+                  {"earlier_attempt_usages": [dict(usage) for usage in compact_result.summarize_usages[:-1]]}
+                  if len(compact_result.summarize_usages) > 1 else {}
+                ),
               })
             est_for_compaction = compact_result.est_after
             self._portable_compaction_last_turn = turn_count
@@ -4467,49 +5002,51 @@ class RunnerRunLoopMixin:
           )
           native_compaction = model_info.supports_native_compaction
           context_limit = model_context_window(model_info, containment)
+          remove_current_message(request_scoped_nudge_message)
+          request_scoped_nudge_message = None
+          remove_current_message(delivery_request_nudge_message)
+          delivery_request_nudge_message = None
+          if turn_result is None:
+            # _stream_turn emitted its error event before returning None.
+            clean_detach_reason = "error"
+            return
+          is_ctx_failure = (
+            turn_result.is_context_length
+            if isinstance(turn_result, StreamTurnFailure)
+            else (
+              turn_result[1].stop_reason == "context_window_exceeded"
+              and not turn_result[1].tool_uses
+            )
+          )
+          retried_compact, client, pre_retry_cost, next_usage_before = await _try_reactive_compaction_retry(
+            self,
+            client=client if isinstance(turn_result, StreamTurnFailure) else turn_result[0],
+            config=config,
+            apply_portable_compaction=apply_portable_compaction,
+            is_context_window=is_ctx_failure,
+            reactive_retry_attempted=reactive_retry_attempted,
+            portable_compaction_applied=portable_compaction_applied,
+            effective_compaction_trigger=effective_compaction_trigger,
+            native_compaction=native_compaction,
+            settle_stream_usage=not isinstance(turn_result, StreamTurnFailure),
+            upstream_model=upstream_model,
+            usage_before_stream=usage_before_stream,
+            usage_totals=usage_totals,
+            usage_delta_state_fn=usage_delta_state,
+          )
+          estimated_cost += pre_retry_cost
+          turn_cost += pre_retry_cost
+          if next_usage_before is not None:
+            usage_before_stream = next_usage_before
+          if is_ctx_failure:
+            reactive_retry_attempted = True
+          if retried_compact:
+            continue
           if isinstance(turn_result, StreamTurnFailure):
-            remove_current_message(request_scoped_nudge_message)
-            request_scoped_nudge_message = None
-            remove_current_message(
-              delivery_request_nudge_message
-            )
-            delivery_request_nudge_message = None
-            can_reactive_compact = (
-              turn_result.is_context_length
-              and not reactive_retry_attempted
-              and not portable_compaction_applied
-              and effective_compaction_trigger is not None
-              and not native_compaction
-            )
-            if can_reactive_compact:
-              reactive_retry_attempted = True
-              if await apply_portable_compaction(force=True):
-                try:
-                  await self._close_client(client, timeout=2.0)
-                except Exception:
-                  pass
-                await self._prepare_credential(config)
-                client = self._provider.create_client(config)
-                self._set_client(client)
-                continue
             clean_detach_reason = "error"
             await self._emit_error_event(turn_result.formatted_error)
             await self._close_client(client, timeout=5.0)
             return
-          if turn_result is None:
-            # _stream_turn emitted its error event before returning None.
-            clean_detach_reason = "error"
-            remove_current_message(request_scoped_nudge_message)
-            remove_current_message(
-              delivery_request_nudge_message
-            )
-            return
-          remove_current_message(request_scoped_nudge_message)
-          request_scoped_nudge_message = None
-          remove_current_message(
-            delivery_request_nudge_message
-          )
-          delivery_request_nudge_message = None
           break
         if getattr(self, "_request_boundary_stop_reason", None) == "commercial_budget_reached":
           mark_terminal_interruption("commercial_budget_reached")
@@ -4688,12 +5225,10 @@ class RunnerRunLoopMixin:
         )
         self._last_reported_cost = cost_progress.last_reported_cost
 
-        if turn.stop_reason in {"error", "aborted"}:
+        if await self._emit_turn_terminal_error(
+          turn, after_compaction=portable_compaction_applied,
+        ):
           clean_detach_reason = "error"
-          await self._emit_error_event(
-            "provider_turn_error: provider response ended with "
-            f"stop_reason={turn.stop_reason!r} before completing the turn."
-          )
           await self._close_client(client, timeout=5.0)
           return
 
@@ -4736,6 +5271,7 @@ class RunnerRunLoopMixin:
             upstream_model=upstream_model,
             user_turn_message=user_turn_message,
             final_answer_check_performed=final_answer_check_performed,
+            terminal_door_reminder_performed=terminal_door_reminder_performed,
             next_turn_text_transform=next_turn_text_transform,
             continued_answer_text=continued_answer_text,
           )
@@ -4753,6 +5289,9 @@ class RunnerRunLoopMixin:
           terminal_success_reason = no_tool_turn.terminal_success_reason
           final_answer_check_performed = (
             no_tool_turn.final_answer_check_performed
+          )
+          terminal_door_reminder_performed = (
+            no_tool_turn.terminal_door_reminder_performed
           )
           next_turn_text_transform = no_tool_turn.next_turn_text_transform
           continued_answer_text = no_tool_turn.continued_answer_text
@@ -4852,6 +5391,7 @@ class RunnerRunLoopMixin:
           ),
           task_state_cls=task_state_cls,
           terminal_failure=terminal_failure,
+          tool_result_blocks=tool_loop.tool_results_content,
           terminal_success_reason=terminal_success_reason,
           todo_state=todo_state,
           turn=turn,
@@ -4867,6 +5407,10 @@ class RunnerRunLoopMixin:
         if tool_turn.action == "continue":
           continue
         break
+      if self._approval_park is None:
+        self._approval_park = await self._open_descendant_approval_park(
+          task_state_cls
+        )
       if self._approval_park is not None:
         self._terminal_closure_event = build_stream_complete_event(
           usage_totals=usage_totals,
@@ -4944,3 +5488,77 @@ class RunnerRunLoopMixin:
         time_module=time_module,
         was_cancelled=was_cancelled,
       )
+
+  async def _open_descendant_approval_park(
+    self,
+    task_state_cls: Any,
+  ) -> Any | None:
+    """Project an open parked descendant's ``ApprovalPark`` onto its owner run."""
+    from .approval_route import (
+      route_parks_owner_on_child_park,
+      session_approval_route,
+    )
+    from .tool_dispatcher_approval_lifecycle import ApprovalPark
+
+    if not route_parks_owner_on_child_park(
+      session_approval_route(self._gateway_session)
+    ):
+      return None
+    open_entries = [
+      entry
+      for entry in self._task_registry.list_tasks(
+        state=task_state_cls.AWAITING_APPROVAL
+      )
+      if not self._resumed_task_ids_from_registry(entry.task_id)
+    ]
+    if not open_entries:
+      return None
+    for entry in open_entries:
+      in_memory = getattr(entry, "_approval_park", None)
+      if isinstance(in_memory, ApprovalPark):
+        return in_memory
+    durable_log = self._agent_session_log
+    if durable_log is None:
+      return None
+    reg_events, _ = await durable_log.query(
+      event_types={"task_registered"}, order="desc",
+    )
+    sub_sid_by_task: dict[str, str] = {}
+    for reg_entry in reg_events:
+      reg_ev = reg_entry.event
+      tid = reg_ev.get("task_id")
+      sid = reg_ev.get("sub_agent_id")
+      if isinstance(tid, str) and tid and isinstance(sid, str) and sid:
+        sub_sid_by_task.setdefault(tid, sid)
+    park_events, _ = await durable_log.query(
+      event_types={"stream_complete"}, order="desc",
+    )
+    for entry in open_entries:
+      sub_agent_id = (
+        entry.metadata.get("sub_agent_id")
+        if isinstance(entry.metadata, dict)
+        else None
+      ) or sub_sid_by_task.get(entry.task_id)
+      for log_entry in park_events:
+        ev = log_entry.event
+        if ev.get("terminal_disposition") != "awaiting_approval":
+          continue
+        if (
+          (isinstance(sub_agent_id, str) and ev.get("sub_agent_id") == sub_agent_id)
+          or ev.get("job_id") == entry.task_id
+        ):
+          job_id = ev.get("job_id")
+          approval_id = ev.get("approval_id")
+          original_call_id = ev.get("original_tool_call_id")
+          if (
+            isinstance(job_id, str) and job_id
+            and isinstance(approval_id, str) and approval_id
+            and isinstance(original_call_id, str) and original_call_id
+          ):
+            return ApprovalPark(
+              job_id=job_id,
+              original_tool_call_id=original_call_id,
+              approval_id=approval_id,
+              nonce="",
+            )
+    return None

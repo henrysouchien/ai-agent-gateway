@@ -228,7 +228,7 @@ async def stream_subscriber_sse(
   wait_for_fn: Callable[..., Any],
   timeout_error: type[BaseException],
   event_for_wire_fn: Callable[[Any, EventLog], dict[str, Any]],
-  write_turn_transcript_entry_fn: Callable[..., None],
+  write_turn_transcript_entry_fn: Callable[..., Any],
   adapt_event_fn: Callable[[dict[str, Any], int], dict[str, Any] | None] = adapt_event,
   stream_envelope_fn: Callable[..., dict[str, Any]] = stream_envelope,
   json_dumps_fn: Callable[[Any], str] = _json_dumps,

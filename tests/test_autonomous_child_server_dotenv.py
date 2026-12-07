@@ -109,7 +109,7 @@ def test_cron_templates_render_declared_tls_setting_without_missing_env(
   monkeypatch.setattr(os, "environ", child_env)
   child_env["AUTONOMOUS_USER_ID"] = "1"
   monkeypatch.setattr(mcp_config.user_identity, "resolve_storage_user_id", lambda *_: "1")
-  monkeypatch.setattr(mcp_config, "_resolve_gateway_api_key", lambda *_: "selected-mcp-key")
+  monkeypatch.setattr(mcp_config, "_resolve_gateway_api_key", lambda *_, **__: "selected-mcp-key")
   monkeypatch.setattr(mcp_config, "_PRIVATE_TMP", tmp_path / "rendered")
 
   render = mcp_config._materialize_mcp_config("1", "alice@example.com", "analyst")
@@ -185,7 +185,7 @@ def test_local_topology_keeps_authenticated_child_on_its_selected_gateway(
   assert "GATEWAY_URL" not in child_env
   monkeypatch.setattr(os, "environ", child_env)
   monkeypatch.setattr(mcp_config.user_identity, "resolve_storage_user_id", lambda *_: "1")
-  monkeypatch.setattr(mcp_config, "_resolve_gateway_api_key", lambda *_: "selected-mcp-key")
+  monkeypatch.setattr(mcp_config, "_resolve_gateway_api_key", lambda *_, **__: "selected-mcp-key")
   monkeypatch.setattr(mcp_config, "_PRIVATE_TMP", tmp_path / "rendered")
   render = mcp_config._materialize_mcp_config("1", "alice@example.com", "analyst")
   servers = json.loads(render.path.read_text(encoding="utf-8"))["mcpServers"]
@@ -241,3 +241,36 @@ def test_detached_local_model_servers_materialize_replay_routing(
   assert {name: server_env[name] for name in routing} == routing
   assert "OLLAMA_CLOUD_API_KEY" not in server_env
   assert parent_env["OLLAMA_CLOUD_API_KEY"] not in server_env.values()
+
+
+@pytest.mark.parametrize("first_reader", ["manager", "dotenv"])
+def test_child_dotenv_choice_uses_the_managers_config_snapshot(
+  tmp_path: Path, first_reader: str,
+) -> None:
+  from agent_gateway.mcp_client import McpClientManager
+
+  original_root = tmp_path / "original-sibling"
+  replacement_root = tmp_path / "replacement-sibling"
+  for root in (original_root, replacement_root):
+    root.mkdir()
+    (root / ".env").write_text(f"CONFIG_CHOICE={root.name}\n", encoding="utf-8")
+  config_path = tmp_path / "mcp.json"
+  original = {"sibling": {"command": "/external/bin/python", "cwd": str(original_root)}}
+  config_path.write_text(json.dumps({"mcpServers": original}), encoding="utf-8")
+  environ = {"MCP_CONFIG_PATH": str(config_path), "MCP_CONFIG_TEMPLATE": str(config_path)}
+  manager = McpClientManager(config_path=config_path)
+  if first_reader == "manager":
+    assert manager.get_configured_server_configs({"sibling"}) == original
+  else:
+    payload = server_dotenv.server_dotenv_payload(environ, gateway_environ={})
+    assert payload is not None
+    assert json.loads(payload) == {"sibling": {"CONFIG_CHOICE": "original-sibling"}}
+  replacement = tmp_path / "replacement.json"
+  replacement.write_text(json.dumps({"mcpServers": {
+    "sibling": {"command": "/external/bin/python", "cwd": str(replacement_root)},
+  }}), encoding="utf-8")
+  replacement.replace(config_path)
+  assert manager.get_configured_server_configs({"sibling"}) == original
+  payload = server_dotenv.server_dotenv_payload(environ, gateway_environ={})
+  assert payload is not None
+  assert json.loads(payload) == {"sibling": {"CONFIG_CHOICE": "original-sibling"}}

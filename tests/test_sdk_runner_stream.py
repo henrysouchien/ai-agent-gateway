@@ -6,6 +6,7 @@ import sys
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -51,6 +52,7 @@ def _make_runner(
   prepare_registered_mcp_tool_call_for_sdk_tool=None,
   redact_registered_mcp_tool_input_for_sdk_tool=None,
   settle_registered_mcp_tool_result_for_sdk_tool=None,
+  get_tool_definitions=None,
 ) -> AgentSDKRunner:
   if (
     registered_mcp_descriptor_for_sdk_tool is not None
@@ -79,6 +81,7 @@ def _make_runner(
     system_prompt="test",
     on_tool_timing=on_tool_timing,
     on_tool_result=on_tool_result,
+    get_tool_definitions=get_tool_definitions,
     registered_mcp_descriptor_for_sdk_tool=(
       registered_mcp_descriptor_for_sdk_tool
     ),
@@ -238,8 +241,11 @@ def test_sdk_runner_non_success_flush_interrupts_pending_tool() -> None:
   assert "tool-1" not in runner._pending_tool_calls
 
 
-def test_sdk_runner_stream_uses_canonical_display_for_tool_start(monkeypatch: pytest.MonkeyPatch) -> None:
-  runner = _make_runner()
+def _sdk_tool_start_events(
+  runner: Any,
+  monkeypatch: pytest.MonkeyPatch,
+  tool_name: str,
+) -> list[dict[str, Any]]:
   monkeypatch.setattr(
     runner,
     "_redact_sdk_tool_input_for_event",
@@ -251,7 +257,7 @@ def test_sdk_runner_stream_uses_canonical_display_for_tool_start(monkeypatch: py
   runner._handle_stream_event(
     {
       "type": "content_block_start",
-      "content_block": {"type": "tool_use", "id": "tool-1", "name": "mcp__portfolio-reads-mcp__preview_trade"},
+      "content_block": {"type": "tool_use", "id": "tool-1", "name": tool_name},
     }
   )
   runner._handle_stream_event(
@@ -262,17 +268,43 @@ def test_sdk_runner_stream_uses_canonical_display_for_tool_start(monkeypatch: py
   )
   runner._handle_stream_event({"type": "content_block_stop"})
 
-  events = [entry.event for entry in runner._log.entries]
+  return [entry.event for entry in runner._log.entries]
+
+
+def test_sdk_runner_stream_display_reads_the_title_the_tool_surface_declares(
+  monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  runner = _make_runner(
+    get_tool_definitions=lambda: [{"name": "preview_trade", "title": "Preview trade order"}],
+  )
+
+  events = _sdk_tool_start_events(runner, monkeypatch, "mcp__portfolio-reads-mcp__preview_trade")
+
   assert events == [
     {
       "type": "tool_call_start",
       "tool_call_id": "tool-1",
       "tool_name": "mcp__portfolio-reads-mcp__preview_trade",
       "tool_input": {"redacted": True},
-      "display": {"label": "Preview trade"},
+      "display": {"label": "Preview trade order"},
       "product_id": "hank-test",
     }
   ]
+
+
+@pytest.mark.parametrize("declared", [None, [{"name": "preview_trade"}]])
+def test_sdk_runner_stream_has_no_display_when_the_surface_declares_no_title(
+  monkeypatch: pytest.MonkeyPatch,
+  declared: list[dict[str, Any]] | None,
+) -> None:
+  runner = _make_runner(
+    get_tool_definitions=None if declared is None else (lambda: declared),
+  )
+
+  events = _sdk_tool_start_events(runner, monkeypatch, "mcp__portfolio-reads-mcp__preview_trade")
+
+  assert [event["type"] for event in events] == ["tool_call_start"]
+  assert "display" not in events[0]
 
 
 def test_sdk_registered_tool_result_reuses_detached_start_redaction() -> None:

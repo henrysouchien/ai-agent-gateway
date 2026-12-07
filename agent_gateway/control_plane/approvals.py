@@ -14,14 +14,21 @@ from agent_gateway.approvals import (
   _approval_request_to_dict,
   _record_durable_vote_and_continue,
   _record_vote_and_unblock,
+  _require_decider_may_decide,
+  approval_view_caller_kind,
+  require_decider_caller,
 )
-from agent_gateway.approval_store import TERMINAL_STATES, SQLiteApprovalStore
+from agent_gateway.approval_store import (
+  TERMINAL_STATES,
+  ApprovalLedgerUnavailable,
+  SQLiteApprovalStore,
+)
 from agent_gateway.autonomous_runner import AutonomousRegistry, AutonomousTask
 from agent_gateway.batch_approval_projection import (
   ApprovalProjection,
   approval_record_matches_projection,
 )
-from agent_gateway.session import AuthManager, GatewaySession
+from agent_gateway.session import AuthManager, CallerKind, GatewaySession
 
 from .runs_helpers import (
   _record_owner_user_id,
@@ -32,6 +39,7 @@ from .runs_helpers import (
 from .autonomous_approval_delivery import (
   autonomous_approval_authoritative_identity,
   autonomous_approval_delivery_context,
+  answer_vote_on_ask_of_ended_run,
   autonomous_decision_unavailable,
   autonomous_run_accepts_approval_decisions,
   deliver_autonomous_approval_outbox,
@@ -45,6 +53,7 @@ class ControlApprovalDecisionRequest(BaseModel):
   approved: bool
   allow_tool_type: bool = False
   reason: str | None = None
+  passkey_assertion: dict[str, Any] | None = None
 
 
 def _require_bearer_session(request: Request, auth: AuthManager) -> GatewaySession:
@@ -69,6 +78,7 @@ def _target_chat_session_for_user(
   run_id: str,
   user_id: str,
   channel: str | None,
+  caller_kind: CallerKind | None = None,
 ) -> GatewaySession | None:
   session = _interactive_chat_session_for_user(
     auth,
@@ -78,7 +88,7 @@ def _target_chat_session_for_user(
   )
   if session is None:
     return None
-  if not _channel_matches(session.channel, channel):
+  if not _channel_matches(session.channel, channel, caller_kind=caller_kind):
     return None
   return session
 
@@ -88,10 +98,13 @@ def _normalize_channel(value: str | None) -> str | None:
   return normalized
 
 
-def _channel_matches(record_channel: str | None, authenticated_channel: str | None) -> bool:
+def _channel_matches(
+  record_channel: str | None, authenticated_channel: str | None,
+  *, caller_kind: CallerKind | None = None,
+) -> bool:
   expected = _normalize_channel(record_channel)
   actual = _normalize_channel(authenticated_channel)
-  return expected is None or actual == expected
+  return caller_kind == "human" or expected is None or actual == expected
 
 
 def _autonomous_target_for_user(
@@ -99,13 +112,14 @@ def _autonomous_target_for_user(
   run_id: str,
   user_id: str,
   channel: str | None,
+  caller_kind: CallerKind | None = None,
 ) -> tuple[AutonomousRegistry, AutonomousTask] | None:
   if registry is None:
     return None
   record = registry._find_by_control_run_id(run_id)
   if record is None or _record_owner_user_id(record) != user_id:
     return None
-  if not _channel_matches(record.channel, channel):
+  if not _channel_matches(record.channel, channel, caller_kind=caller_kind):
     return None
   return registry, record
 
@@ -120,10 +134,10 @@ def _autonomous_pending_event(record: AutonomousTask, approval_id: str) -> dict[
 
 
 def _find_pending_approval(session: GatewaySession, approval_id: str) -> tuple[str, dict[str, Any]] | None:
-  for tool_call_id, pending in session.pending_tools.items():
-    if str(pending.get("approval_id") or "") == approval_id:
-      return tool_call_id, pending
-  return None
+  pending = session.pending_tools.get(approval_id)
+  if pending is None or str(pending.get("approval_id") or "") != approval_id:
+    return None
+  return str(pending.get("tool_call_id") or ""), pending
 
 
 def _delegation_id_for_approval(request_record: Any) -> str | None:
@@ -256,21 +270,35 @@ async def _parked_approval_records(
   channel: str | None,
   listed_approval_ids: set[str],
   delegation_grant_cache: dict[str, Any | None],
+  caller_kind: CallerKind | None = None,
+  autonomous_registry: AutonomousRegistry | None = None,
 ) -> list[dict[str, Any]]:
-  # A parked request has no live pending_tools entry; it is visible exactly as
-  # `_resolve_parked_approval_decision` decides it: channel match, else delegation.
+  # Human owners see every channel; agents retain channel/delegation visibility.
   approvals: list[dict[str, Any]] = []
   for request_record in await store.list_parked_requests(owner_user_id):
     if request_record.approval_id in listed_approval_ids:
       continue
-    if not _channel_matches(request_record.channel, channel) and not await _approval_visible_via_delegation(
+    if not _channel_matches(request_record.channel, channel, caller_kind=caller_kind) and not await _approval_visible_via_delegation(
       store,
       request_record,
       owner_user_id,
       delegation_grant_cache,
     ):
       continue
-    approvals.append(_approval_request_to_dict(request_record))
+    declined_reason: str | None = None
+    if autonomous_registry is not None and request_record.run_id is not None:
+      run = autonomous_registry.run_for_owner(request_record.run_id, owner_user_id)
+      if run is not None and not autonomous_run_accepts_approval_decisions(run):
+        continue
+      if run is None:
+        declined = autonomous_registry.declined_run_for_owner(request_record.run_id, owner_user_id)
+        if declined is not None:
+          declined_reason = declined.reason
+    projected = _approval_request_to_dict(request_record)
+    if declined_reason is not None:
+      projected["run_unreadable"] = True
+      projected["run_unreadable_reason"] = declined_reason
+    approvals.append(projected)
   return approvals
 
 
@@ -353,10 +381,17 @@ def _batch_projection_for_user(
   approval_id: str,
   owner_user_id: str,
   channel: str | None,
+  caller_kind: CallerKind | None = None,
 ) -> ApprovalProjection | None:
   projections = getattr(batch_task_registry, "approval_projections", None)
   if projections is None:
     return None
+  if caller_kind == "human":
+    return next((
+      projection for projection in projections.all_projections()
+      if projection.owner_user_id == owner_user_id
+      and projection.run_id == run_id and projection.approval_id == approval_id
+    ), None)
   return projections.find_projection(
     run_id=run_id,
     approval_id=approval_id,
@@ -384,15 +419,18 @@ async def _approval_records_for_batches(
   *,
   owner_user_id: str,
   channel: str | None,
+  caller_kind: CallerKind | None = None,
 ) -> list[dict[str, Any]]:
   projections = getattr(batch_task_registry, "approval_projections", None)
   if projections is None:
     return []
   approvals: list[dict[str, Any]] = []
-  for projection in projections.projections_for_owner(
-    owner_user_id=owner_user_id,
-    channel=channel,
-  ):
+  candidates = (
+    [item for item in projections.all_projections() if item.owner_user_id == owner_user_id]
+    if caller_kind == "human"
+    else projections.projections_for_owner(owner_user_id=owner_user_id, channel=channel)
+  )
+  for projection in candidates:
     validated = await _validated_batch_projection(projection)
     if validated is None:
       continue
@@ -417,9 +455,16 @@ async def _visible_pending_approval_for_run(
   approval_id: str,
   authenticated: GatewaySession,
   batch_task_registry: Any = None,
+  caller_kind: CallerKind | None = None,
 ) -> tuple[Any, Any] | None:
   owner_user_id = _session_owner_user_id(authenticated)
-  target_session = _target_chat_session_for_user(auth, run_id, owner_user_id, authenticated.channel)
+  target_session = _target_chat_session_for_user(
+    auth,
+    run_id,
+    owner_user_id,
+    authenticated.channel,
+    caller_kind,
+  )
   if target_session is not None and store is not None:
     pending = _find_pending_approval(target_session, approval_id)
     if pending is not None:
@@ -447,6 +492,7 @@ async def _visible_pending_approval_for_run(
     approval_id=approval_id,
     owner_user_id=owner_user_id,
     channel=authenticated.channel,
+    caller_kind=caller_kind,
   )
   validated = await _validated_batch_projection(batch_projection)
   if validated is not None:
@@ -458,18 +504,50 @@ async def _visible_pending_approval_for_run(
     run_id,
     owner_user_id,
     authenticated.channel,
+    caller_kind,
   )
-  if autonomous_target is None:
-    return None
-  _, record = autonomous_target
-  if not autonomous_run_accepts_approval_decisions(record):
-    return None
-  if _autonomous_pending_event(record, approval_id) is None:
-    return None
+  if autonomous_target is not None:
+    _, record = autonomous_target
+    if (
+      autonomous_run_accepts_approval_decisions(record)
+      and _autonomous_pending_event(record, approval_id) is not None
+      and store is not None
+    ):
+      request_record = await _store_get(store, approval_id, owner_user_id=owner_user_id)
+      if request_record is not None:
+        return store, request_record
+
   if store is None:
     return None
-  request_record = await _store_get(store, approval_id, owner_user_id=owner_user_id)
-  return (store, request_record) if request_record is not None else None
+  request_record = await _store_get(store, approval_id, session=authenticated)
+  if request_record is None:
+    return None
+  if run_id not in {
+    getattr(request_record, "session_id", None),
+    getattr(request_record, "run_id", None),
+  }:
+    return None
+  if not _channel_matches(
+    getattr(request_record, "channel", None),
+    authenticated.channel,
+    caller_kind=caller_kind,
+  ) and not await _approval_visible_via_delegation(
+    store,
+    request_record,
+    owner_user_id,
+    {},
+  ):
+    return None
+  record_run_id = getattr(request_record, "run_id", None)
+  if (
+    autonomous_registry is not None
+    and record_run_id is not None
+    and getattr(request_record, "state", None) not in TERMINAL_STATES
+  ):
+    run = autonomous_registry.run_for_owner(record_run_id, owner_user_id)
+    if run is not None and not autonomous_run_accepts_approval_decisions(run):
+      return None
+  return store, request_record
 
 
 def _approval_retry_state_error(request_record: Any, approval_id: str) -> JSONResponse | None:
@@ -497,6 +575,8 @@ async def _resolve_parked_approval_decision(
   request: Request,
   auth: AuthManager,
   authenticated: GatewaySession,
+  caller_kind: CallerKind | None,
+  view_caller_kind: CallerKind | None,
   approval_id: str,
   payload: ControlApprovalDecisionRequest,
 ) -> JSONResponse | None:
@@ -515,7 +595,7 @@ async def _resolve_parked_approval_decision(
   # A captured native call or linked SDK root has an actual durable job.
   if locator.job_id is None:
     return None
-  if not _channel_matches(request_record.channel, authenticated.channel):
+  if not _channel_matches(request_record.channel, authenticated.channel, caller_kind=view_caller_kind):
     if not await _approval_visible_via_delegation(
       store,
       request_record,
@@ -523,13 +603,21 @@ async def _resolve_parked_approval_decision(
       {},
     ):
       return _json_error(404, "Run approval not found")
+  answer = await answer_vote_on_ask_of_ended_run(
+    registry=getattr(request.app.state, "subprocess_registry", None),
+    store=store,
+    request_record=request_record,
+    approved=payload.approved,
+  )
+  if answer is not None:
+    return JSONResponse(answer.body, status_code=answer.status_code)
   target_session = (
     auth.session_store.get_session(request_record.session_id)
     if request_record.session_id is not None
     else None
   )
   pending = (
-    target_session.pending_tools.get(request_record.tool_call_id)
+    target_session.pending_tools.get(request_record.approval_id)
     if target_session is not None and _session_matches_owner(target_session, tenant_storage_id)
     else None
   )
@@ -538,7 +626,7 @@ async def _resolve_parked_approval_decision(
       pending is not None
       and pending.get("durable_approval") is not True
       and target_session is not None
-      and target_session.approval_queues.get(request_record.tool_call_id) is not None
+      and target_session.approval_queues.get(request_record.approval_id) is not None
     ):
       result = await _record_vote_and_unblock(
         target_session=target_session,
@@ -547,10 +635,16 @@ async def _resolve_parked_approval_decision(
         nonce=original_nonce,
         decider_id=_session_owner_user_id(authenticated),
         decider_role=getattr(authenticated, "role", None),
+        caller_kind=caller_kind,
+        decider_signed_in=authenticated.signed_in_person,
+        decider_sign_in_method=authenticated.sign_in_method,
+        decider_connection_id=authenticated.connection_id,
         approved=payload.approved,
         allow_tool_type=payload.allow_tool_type,
         reason=payload.reason,
         app_state=request.app.state,
+        decider_session=authenticated,
+        passkey_assertion=payload.passkey_assertion,
       )
     else:
       policy = getattr(request.app.state, "gateway_approval_policy", None)
@@ -566,10 +660,15 @@ async def _resolve_parked_approval_decision(
         policy=policy,
         decider_id=_session_owner_user_id(authenticated),
         decider_role=getattr(authenticated, "role", None),
+        caller_kind=caller_kind,
+        decider_signed_in=authenticated.signed_in_person,
+        decider_sign_in_method=authenticated.sign_in_method,
+        decider_connection_id=authenticated.connection_id,
         approved=payload.approved,
         allow_tool_type=payload.allow_tool_type,
         reason=payload.reason,
         app_state=request.app.state,
+        passkey_assertion=payload.passkey_assertion,
       )
   except ApprovalActionError as exc:
     return JSONResponse(exc.payload, status_code=exc.status_code)
@@ -585,8 +684,11 @@ def build_approvals_router(
 
   @router.get("/approvals")
   async def list_approvals(request: Request) -> JSONResponse:
-    authenticated = _require_bearer_session(request, auth)
+    token = AuthManager.get_bearer_token(request.headers.get("Authorization"))
+    authenticated, caller_kind = auth.verify_token_caller_kind(token)
     _require_control_session(authenticated)
+    # A live deny_only connection lists the user's asks across channels, its caller kind still `agent`.
+    caller_kind = approval_view_caller_kind(caller_kind, authenticated)
     owner_user_id = _session_owner_user_id(authenticated)
     store: SQLiteApprovalStore | None = getattr(request.app.state, "gateway_approval_store", None)
 
@@ -596,7 +698,7 @@ def build_approvals_router(
       for session in auth.session_store.visible_sessions_snapshot():
         if session.kind != "chat" or not _session_matches_owner(session, owner_user_id):
           continue
-        if _channel_matches(session.channel, authenticated.channel):
+        if _channel_matches(session.channel, authenticated.channel, caller_kind=caller_kind):
           approvals.extend(await _approval_records_for_session(store, session))
           continue
         approvals.extend(
@@ -608,10 +710,8 @@ def build_approvals_router(
           )
         )
     if store is not None and autonomous_registry is not None:
-      for record in autonomous_registry._tasks.values():
-        if _record_owner_user_id(record) != owner_user_id:
-          continue
-        if not _channel_matches(record.channel, authenticated.channel):
+      for record in autonomous_registry.runs_for_owner(owner_user_id):
+        if not _channel_matches(record.channel, authenticated.channel, caller_kind=caller_kind):
           continue
         approvals.extend(await _approval_records_for_autonomous_task(store, record))
     approvals.extend(
@@ -619,6 +719,7 @@ def build_approvals_router(
         getattr(request.app.state, "batch_task_registry", None),
         owner_user_id=owner_user_id,
         channel=authenticated.channel,
+        caller_kind=caller_kind,
       )
     )
     if store is not None:
@@ -627,8 +728,10 @@ def build_approvals_router(
           store,
           owner_user_id=owner_user_id,
           channel=authenticated.channel,
+          caller_kind=caller_kind,
           listed_approval_ids={str(approval.get("approval_id")) for approval in approvals},
           delegation_grant_cache=delegation_grant_cache,
+          autonomous_registry=autonomous_registry,
         )
       )
     if store is None and not approvals:
@@ -637,8 +740,10 @@ def build_approvals_router(
 
   @router.get("/approvals/{approval_id}")
   async def get_approval(request: Request, approval_id: str) -> JSONResponse:
-    authenticated = _require_bearer_session(request, auth)
+    token = AuthManager.get_bearer_token(request.headers.get("Authorization"))
+    authenticated, caller_kind = auth.verify_token_caller_kind(token)
     _require_control_session(authenticated)
+    caller_kind = approval_view_caller_kind(caller_kind, authenticated)
     store: SQLiteApprovalStore | None = getattr(request.app.state, "gateway_approval_store", None)
     if store is None:
       return _json_error(503, "Approval subsystem unavailable")
@@ -646,7 +751,7 @@ def build_approvals_router(
     request_record = await _store_get(store, approval_id, session=authenticated)
     if request_record is None:
       return _json_error(404, "Run approval not found")
-    if not _channel_matches(request_record.channel, authenticated.channel) and not await _approval_visible_via_delegation(
+    if not _channel_matches(request_record.channel, authenticated.channel, caller_kind=caller_kind) and not await _approval_visible_via_delegation(
       store,
       request_record,
       owner_user_id,
@@ -657,8 +762,10 @@ def build_approvals_router(
 
   @router.post("/runs/{run_id}/approvals/{approval_id}/notifications/retry")
   async def retry_approval_notification(request: Request, run_id: str, approval_id: str) -> JSONResponse:
-    authenticated = _require_bearer_session(request, auth)
+    token = AuthManager.get_bearer_token(request.headers.get("Authorization"))
+    authenticated, caller_kind = auth.verify_token_caller_kind(token)
     _require_control_session(authenticated)
+    view_caller_kind = approval_view_caller_kind(caller_kind, authenticated)
     store: SQLiteApprovalStore | None = getattr(request.app.state, "gateway_approval_store", None)
     visible = await _visible_pending_approval_for_run(
       auth=auth,
@@ -668,6 +775,7 @@ def build_approvals_router(
       approval_id=approval_id,
       authenticated=authenticated,
       batch_task_registry=getattr(request.app.state, "batch_task_registry", None),
+      caller_kind=view_caller_kind,
     )
     if visible is None:
       if store is None:
@@ -702,6 +810,80 @@ def build_approvals_router(
       }
     )
 
+  @router.post("/runs/{run_id}/approvals/{approval_id}/notifications/resend")
+  async def resend_unknown_approval_notification(
+    request: Request,
+    run_id: str,
+    approval_id: str,
+  ) -> JSONResponse:
+    token = AuthManager.get_bearer_token(request.headers.get("Authorization"))
+    authenticated, caller_kind = auth.verify_token_caller_kind(token)
+    _require_control_session(authenticated)
+    view_caller_kind = approval_view_caller_kind(caller_kind, authenticated)
+    try:
+      raw_body = await request.json()
+    except Exception:
+      return _json_error(400, "Invalid JSON payload")
+    if not isinstance(raw_body, dict):
+      return _json_error(400, "JSON object payload is required")
+    channel = str(raw_body.get("channel") or "").strip()
+    destination = str(raw_body.get("destination") or "").strip()
+    raw_attempt_id = raw_body.get("attempt_id")
+    attempt_id = (
+      str(raw_attempt_id).strip() if raw_attempt_id is not None else ""
+    ) or None
+    accept_duplicate = raw_body.get("accept_duplicate") is True
+    if not channel or not destination:
+      return _json_error(400, "channel and destination are required")
+
+    store: SQLiteApprovalStore | None = getattr(request.app.state, "gateway_approval_store", None)
+    visible = await _visible_pending_approval_for_run(
+      auth=auth,
+      store=store,
+      autonomous_registry=autonomous_registry,
+      run_id=run_id,
+      approval_id=approval_id,
+      authenticated=authenticated,
+      batch_task_registry=getattr(request.app.state, "batch_task_registry", None),
+      caller_kind=view_caller_kind,
+    )
+    if visible is None:
+      if store is None:
+        return _json_error(503, "Approval subsystem unavailable")
+      return _json_error(404, "Run approval not found")
+    authoritative_store, request_record = visible
+
+    state_error = _approval_retry_state_error(request_record, approval_id)
+    if state_error is not None:
+      return state_error
+
+    resend_fn = getattr(authoritative_store, "resend_unknown_approval_notification", None)
+    if resend_fn is None:
+      return _json_error(503, "Approval notification resend unavailable")
+    resend_result = await resend_fn(
+      approval_id,
+      channel,
+      destination,
+      attempt_id=attempt_id,
+      accept_duplicate=accept_duplicate,
+    )
+    requeued = int(resend_result.get("requeued") or 0)
+    notification = resend_result.get("notification")
+    delivery_scheduled = False
+    if requeued > 0:
+      schedule_delivery = getattr(authoritative_store, "schedule_approval_notification_delivery", None)
+      if schedule_delivery is not None:
+        delivery_scheduled = bool(schedule_delivery())
+    return JSONResponse(
+      {
+        "status": "queued" if requeued > 0 else "not_resent",
+        "approval_id": approval_id,
+        "requeued": requeued,
+        "delivery_scheduled": delivery_scheduled,
+        "notification": notification,
+      }
+    )
+
   @router.post("/runs/{run_id}/approvals/{approval_id}")
   async def resolve_approval(
     request: Request,
@@ -709,19 +891,30 @@ def build_approvals_router(
     approval_id: str,
     payload: ControlApprovalDecisionRequest,
   ) -> JSONResponse:
-    authenticated = _require_bearer_session(request, auth)
+    token = AuthManager.get_bearer_token(request.headers.get("Authorization"))
+    authenticated, caller_kind = auth.verify_token_caller_kind(token)
     _require_control_session(authenticated)
+    try:
+      require_decider_caller(caller_kind, authenticated, approved=payload.approved)
+    except ApprovalActionError as exc:
+      return JSONResponse(exc.payload, status_code=exc.status_code)
+    # Which asks the caller sees follows the kind the listing reads; the vote keeps `caller_kind`.
+    view_caller_kind = approval_view_caller_kind(caller_kind, authenticated)
     owner_user_id = _session_owner_user_id(authenticated)
     parked_decision = await _resolve_parked_approval_decision(
       request=request,
       auth=auth,
       authenticated=authenticated,
+      caller_kind=caller_kind,
+      view_caller_kind=view_caller_kind,
       approval_id=approval_id,
       payload=payload,
     )
     if parked_decision is not None:
       return parked_decision
-    target_session = _target_chat_session_for_user(auth, run_id, owner_user_id, authenticated.channel)
+    target_session = _target_chat_session_for_user(
+      auth, run_id, owner_user_id, authenticated.channel, view_caller_kind,
+    )
     batch_request_record = None
     batch_projection = None
     if target_session is None:
@@ -731,6 +924,7 @@ def build_approvals_router(
         approval_id=approval_id,
         owner_user_id=owner_user_id,
         channel=authenticated.channel,
+        caller_kind=view_caller_kind,
       )
       validated = await _validated_batch_projection(projection)
       if validated is not None:
@@ -758,6 +952,7 @@ def build_approvals_router(
           run_id,
           owner_user_id,
           authenticated.channel,
+          view_caller_kind,
         )
         if autonomous_target is None:
           return _json_error(404, "Run approval not found")
@@ -784,15 +979,39 @@ def build_approvals_router(
           nonce=nonce,
         )
         if existing_delivery is not None:
-          wake_autonomous_approval_delivery(request.app.state)
           request_record = await _store_get(store, approval_id, owner_user_id=owner_user_id)
           if request_record is None:
             return _json_error(
               409,
               "Autonomous approval delivery has no durable request",
             )
+          # A replay delivers the decision already recorded, so it needs the same role and
+          # signed-in person as the vote it repeats (`_require_decider_may_decide`), before the
+          # outbox is touched or the delivery woken.
+          replay_policy = getattr(request.app.state, "gateway_approval_policy", None)
+          if replay_policy is None:
+            return _json_error(503, "Approval subsystem unavailable")
           try:
-            await deliver_autonomous_approval_outbox(
+            await _require_decider_may_decide(
+              policy=replay_policy,
+              store=store,
+              request_record=request_record,
+              decider_role=getattr(authenticated, "role", None),
+              decider_signed_in=authenticated.signed_in_person,
+              decider_sign_in_method=authenticated.sign_in_method,
+              approved=payload.approved,
+            )
+          except ApprovalActionError as exc:
+            return JSONResponse(exc.payload, status_code=exc.status_code)
+          wake_autonomous_approval_delivery(request.app.state)
+          prior_locator = await store.locate_request(
+            approval_id=approval_id, tenant_storage_id=owner_user_id,
+          )
+          prior_had_refusal = (
+            prior_locator is not None and prior_locator.continuation_refusal is not None
+          )
+          try:
+            delivered_outcome = await deliver_autonomous_approval_outbox(
               registry=registry,
               store=store,
               record=record,
@@ -803,7 +1022,8 @@ def build_approvals_router(
               nonce=nonce,
               approved=existing_delivery["approved"],
               user_id=owner_user_id,
-              channel=authenticated.channel,
+              channel=record.channel,
+              app_state=request.app.state,
             )
           except PermissionError:
             return _json_error(404, "Run approval not found")
@@ -812,14 +1032,58 @@ def build_approvals_router(
               409,
               f"Autonomous approval inbox unavailable: {exc}",
             )
+          except ApprovalLedgerUnavailable:
+            # The store's own refusal reaches the app's named 503, not a 409.
+            raise
           except (RuntimeError, ValueError) as exc:
             return _json_error(409, str(exc))
-          return JSONResponse(_approval_replay_result(request_record, approved=payload.approved))
-        unavailable = autonomous_decision_unavailable(record)
-        if unavailable is not None:
-          return _json_error(409, unavailable)
+          replay_doc = _approval_replay_result(request_record, approved=payload.approved)
+          # Any delivered outcome that carries a refusal tells the voter nothing
+          # will run; only a commercial refusal is recorded here (the others are
+          # recorded by the continuation that refused).
+          if delivered_outcome is not None and (
+            delivered_outcome.status == "commercial_reauthorization_refused"
+            or delivered_outcome.refusal is not None
+          ):
+            refusal = delivered_outcome.refusal
+            if refusal is not None and delivered_outcome.status == "commercial_reauthorization_refused":
+              await store.record_continuation_refusal(
+                approval_id=approval_id, reason_code=refusal.reason_code, message=refusal.message,
+                resolvable_by_retry=(refusal.next_call or {}).get("action") == "retry_approve",
+              )
+            replay_doc["continuation"] = {
+              "status": delivered_outcome.status,
+              "job_id": delivered_outcome.job_id,
+              "tool_call_id": delivered_outcome.tool_call_id,
+              **(refusal.to_continuation_fields() if refusal is not None else {}),
+            }
+          elif prior_had_refusal:
+            await store.clear_continuation_refusal(approval_id)
+          return JSONResponse(replay_doc)
+        request_record = await _store_get(store, approval_id, owner_user_id=owner_user_id)
+        # A decided row is the vote owner's to answer below (identity, expiry,
+        # replay) whatever became of the run; only an open ask needs a running
+        # run to receive its decision, and an ask whose run has ended is the
+        # ended-run close's to settle: no vote is recorded on it.
+        if request_record is not None and request_record.state == "pending_user":
+          ended_run_answer = await answer_vote_on_ask_of_ended_run(
+            registry=registry,
+            store=store,
+            request_record=request_record,
+            approved=payload.approved,
+          )
+          if ended_run_answer is not None:
+            return JSONResponse(
+              ended_run_answer.body,
+              status_code=ended_run_answer.status_code,
+            )
+        if request_record is None or request_record.state not in TERMINAL_STATES:
+          unavailable = autonomous_decision_unavailable(record)
+          if unavailable is not None:
+            return _json_error(409, unavailable)
         pending_entry = {
           "approval_id": approval_id,
+          "tool_call_id": tool_call_id,
           "nonce": nonce,
           "requested_at": pending_event.get("ts") or int(time.time()),
           "status": "approval_pending",
@@ -843,18 +1107,13 @@ def build_approvals_router(
           channel=record.channel,
         )
         shim_session.raw_user_id = getattr(record, "raw_user_id", None) or record.user_id
-        shim_session.pending_tools[tool_call_id] = pending_entry
-        shim_session.approval_queues[tool_call_id] = approval_queue
-        request_record = await _store_get(store, approval_id, owner_user_id=owner_user_id)
+        shim_session.pending_tools[approval_id] = pending_entry
+        shim_session.approval_queues[approval_id] = approval_queue
         authoritative_identity = autonomous_approval_authoritative_identity(
           record,
           approval_id=approval_id,
           tool_call_id=tool_call_id,
         )
-        if request_record is not None and _channel_matches(
-          authoritative_identity["channel"], request_record.channel,
-        ):
-          authoritative_identity["channel"] = request_record.channel
         try:
           result = await _record_vote_and_unblock(
             target_session=shim_session,
@@ -863,10 +1122,15 @@ def build_approvals_router(
             nonce=nonce,
             decider_id=_session_owner_user_id(authenticated),
             decider_role=getattr(authenticated, "role", None),
+            caller_kind=caller_kind,
+            decider_signed_in=authenticated.signed_in_person,
+            decider_sign_in_method=authenticated.sign_in_method,
+            decider_connection_id=authenticated.connection_id,
             approved=payload.approved,
             allow_tool_type=payload.allow_tool_type,
             reason=payload.reason,
             app_state=request.app.state,
+            passkey_assertion=payload.passkey_assertion,
             authoritative_store=store,
             authoritative_policy=getattr(
               request.app.state,
@@ -880,6 +1144,7 @@ def build_approvals_router(
               tool_call_id=tool_call_id,
               nonce=nonce,
             ),
+            decider_session=authenticated,
           )
         except ApprovalActionError as exc:
           return JSONResponse(exc.payload, status_code=exc.status_code)
@@ -897,8 +1162,14 @@ def build_approvals_router(
               503,
               "Autonomous approval delivery outbox commit unavailable",
             )
+          prior_locator = await store.locate_request(
+            approval_id=approval_id, tenant_storage_id=owner_user_id,
+          )
+          prior_had_refusal = (
+            prior_locator is not None and prior_locator.continuation_refusal is not None
+          )
           try:
-            await deliver_autonomous_approval_outbox(
+            delivered_outcome = await deliver_autonomous_approval_outbox(
               registry=registry,
               store=store,
               record=record,
@@ -909,14 +1180,36 @@ def build_approvals_router(
               nonce=nonce,
               approved=delivery["approved"],
               user_id=owner_user_id,
-              channel=authenticated.channel,
+              channel=record.channel,
+              app_state=request.app.state,
             )
           except PermissionError:
             return _json_error(404, "Run approval not found")
           except OSError as exc:
             return _json_error(409, f"Autonomous approval inbox unavailable: {exc}")
+          except ApprovalLedgerUnavailable:
+            # The store's own refusal reaches the app's named 503, not a 409.
+            raise
           except (RuntimeError, ValueError) as exc:
             return _json_error(409, str(exc))
+          if delivered_outcome is not None and (
+            delivered_outcome.status == "commercial_reauthorization_refused"
+            or delivered_outcome.refusal is not None
+          ):
+            refusal = delivered_outcome.refusal
+            if refusal is not None and delivered_outcome.status == "commercial_reauthorization_refused":
+              await store.record_continuation_refusal(
+                approval_id=approval_id, reason_code=refusal.reason_code, message=refusal.message,
+                resolvable_by_retry=(refusal.next_call or {}).get("action") == "retry_approve",
+              )
+            result["continuation"] = {
+              "status": delivered_outcome.status,
+              "job_id": delivered_outcome.job_id,
+              "tool_call_id": delivered_outcome.tool_call_id,
+              **(refusal.to_continuation_fields() if refusal is not None else {}),
+            }
+          elif prior_had_refusal:
+            await store.clear_continuation_refusal(approval_id)
         return JSONResponse(result)
 
     if delegated_pending is None:
@@ -935,10 +1228,16 @@ def build_approvals_router(
         nonce=str(pending_entry.get("nonce") or ""),
         decider_id=_session_owner_user_id(authenticated),
         decider_role=getattr(authenticated, "role", None),
+        caller_kind=caller_kind,
+        decider_signed_in=authenticated.signed_in_person,
+        decider_sign_in_method=authenticated.sign_in_method,
+        decider_connection_id=authenticated.connection_id,
         approved=payload.approved,
         allow_tool_type=payload.allow_tool_type,
         reason=payload.reason,
         app_state=request.app.state,
+        decider_session=authenticated,
+        passkey_assertion=payload.passkey_assertion,
         authoritative_store=(
           batch_projection.store if batch_projection is not None else None
         ),

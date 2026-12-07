@@ -7,7 +7,6 @@ from gateway_test_support.dispatcher_factory_test_support import (
   _deps,
   _local_handler,
   _never_needs_approval,
-  _request_approval,
   _session,
 )
 
@@ -94,7 +93,6 @@ def test_integrity_guard_uses_a_real_raise_after_session_kind_changes() -> None:
       run_context=run_context_for_test(registry_scope=NoRegistryScope()),
       event_log=None,
       session_id=session.session_id,
-      request_approval=None,
       needs_approval=None,
       local_tool_handlers={},
     )
@@ -132,7 +130,6 @@ try:
     run_context=run_context_for_test(registry_scope=NoRegistryScope()),
     event_log=None,
     session_id="session",
-    request_approval=None,
     needs_approval=None,
     local_tool_handlers={},
   )
@@ -165,7 +162,6 @@ def test_chat_embedded_golden_attribute_snapshot_matches_easy_inline() -> None:
     "local": _local_handler,
   }
   needs_approval = _never_needs_approval
-  request_approval = _request_approval
   event_log = EventLog()
 
   def qualifier(_name: str, _args: dict[str, Any]) -> str:
@@ -187,7 +183,6 @@ def test_chat_embedded_golden_attribute_snapshot_matches_easy_inline() -> None:
     mcp_client=mcp_client,
     local_tool_handlers=local_handlers,
     needs_approval=needs_approval,
-    request_approval=request_approval,
     event_log=event_log,
     session_id=session.session_id,
     mcp_session_inject_servers=mcp_session_servers,
@@ -212,7 +207,6 @@ def test_chat_embedded_golden_attribute_snapshot_matches_easy_inline() -> None:
     run_context=expected.run_context,
     local_tool_handlers=local_handlers,
     needs_approval=needs_approval,
-    request_approval=request_approval,
     event_log=event_log,
     session_id=session.session_id,
     mcp_session_inject_servers=mcp_session_servers,

@@ -6,12 +6,14 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from typing import Any
 
 import pytest
 
 from agent_gateway.control_skill_catalog import (
   ControlSkillCatalog,
   ControlSkillDetail,
+  ControlSkillLaunchRefusal,
   ControlSkillSummary,
   ControlSkillUnavailableError,
   is_control_skill_name,
@@ -45,6 +47,7 @@ def _summary_arguments() -> dict[str, object]:
     "credential_requirements": ["market_data"],
     "schedule_eligible": True,
     "can_launch": True,
+    "launch_refusal": None,
     "can_schedule": True,
     "blocked_reason": None,
     "path": "skills/strict-skill.md",
@@ -88,6 +91,7 @@ def test_control_summary_and_detail_have_exact_frozen_wire_fields() -> None:
     "credential_requirements",
     "schedule_eligible",
     "can_launch",
+    "launch_refusal",
     "can_schedule",
     "blocked_reason",
     "path",
@@ -99,7 +103,7 @@ def test_control_summary_and_detail_have_exact_frozen_wire_fields() -> None:
     *expected_summary,
     "body",
   )
-  assert len(expected_summary) == 25
+  assert len(expected_summary) == 26
   summary = _summary()
   detail = _detail()
   with pytest.raises(FrozenInstanceError):
@@ -194,6 +198,34 @@ def test_control_summary_rejects_invalid_optional_text(
     _summary(**{field_name: value})
 
 
+def test_control_summary_carries_the_launchers_refusal_only_when_not_launchable() -> None:
+  refusal = ControlSkillLaunchRefusal(
+    code="autonomous_context_unsuppliable",
+    message="no typed field supplies industry",
+  )
+  refused = _summary(can_launch=False, can_schedule=False, launch_refusal=refusal)
+  assert refused.launch_refusal is refusal
+  with pytest.raises(ValueError, match="launch_refusal"):
+    _summary(can_launch=True, launch_refusal=refusal)
+  with pytest.raises(TypeError, match="launch_refusal"):
+    _summary(
+      can_launch=False,
+      launch_refusal={"code": refusal.code, "message": refusal.message},
+    )
+
+
+@pytest.mark.parametrize("field_name", ["code", "message"])
+@pytest.mark.parametrize("value", [1, None, "", " padded "])
+def test_control_launch_refusal_requires_canonical_text(
+  field_name: str,
+  value: object,
+) -> None:
+  values: dict[str, Any] = {"code": "refused", "message": "Refused."}
+  values[field_name] = value
+  with pytest.raises((TypeError, ValueError), match=f"launch_refusal {field_name}"):
+    ControlSkillLaunchRefusal(**values)
+
+
 _BOOLEAN_SUMMARY_FIELDS = (
   "requires_portfolio_context",
   "agent_callable",
@@ -282,6 +314,9 @@ def test_control_catalog_protocol_and_typed_error_are_dependency_neutral() -> No
   class Catalog:
     def list_skills(self) -> tuple[ControlSkillSummary, ...]:
       return (summary,)
+
+    def list_unlisted_skill_names(self) -> tuple[str, ...]:
+      return ()
 
     def resolve_skill(self, _selector: object) -> ControlSkillDetail:
       return detail

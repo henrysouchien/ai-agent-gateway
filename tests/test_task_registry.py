@@ -77,12 +77,12 @@ from agent_gateway.task_registry import (
   ResumeSuccessorConflictError,
   TaskDurableEventConflictError,
   TASK_NOTIFICATION_INLINE_PAYLOAD_MAX_BYTES,
+  TERMINAL_TASK_STATES,
   TaskEntry,
   TaskResultSettlementError,
   TaskRegistry,
   TaskState,
   _ADMISSION_SLOT_STATES,
-  _TERMINAL_STATES,
   job_output_handles,
   job_read_subtree,
   make_progress_tracker,
@@ -266,30 +266,61 @@ def test_completion_read_preserves_raw_states_and_copies_child_facts() -> None:
   assert all(child["task_id"] != pending.task_id for child in excluded["children"])
 
 
-def test_completion_read_replay_keeps_unknown_coverage_even_without_observations() -> None:
-  registry = TaskRegistry()
-  fresh = registry.completion_read()
-  assert fresh["coverage"] == "current"
-  assert fresh["count"] == fresh["observed_count"] == 0
-  assert fresh["epoch"] != TaskRegistry().completion_read()["epoch"]
-
-  registry.load_from_events([])
-  restored = registry.completion_read()
-  assert restored["epoch"] == fresh["epoch"]
-  assert restored["coverage"] == "unknown"
-  assert restored["observed_count"] == 0
-  assert restored["count"] is None
-  assert restored["children"] == []
-  assert restored["state_counts"] == {state.value: 0 for state in TaskState}
-
-  registry.load_from_events([{
+def _restored_park() -> dict[str, object]:
+  """A durable registration with no completion: a child a prior epoch left."""
+  return {
     "type": "task_registered",
     "event_schema_version": 2,
     "task_id": "plan_7",
     "task_type": "plan_run",
     "started_at": 100.0,
     "metadata": {"sub_agent_id": "restored-session"},
-  }])
+  }
+
+
+def test_complete_replay_establishes_current_coverage_even_when_empty() -> None:
+  registry = TaskRegistry()
+  fresh = registry.completion_read()
+  assert fresh["coverage"] == "current"
+  assert fresh["count"] == fresh["observed_count"] == 0
+  assert fresh["epoch"] != TaskRegistry().completion_read()["epoch"]
+
+  registry.load_from_events([], complete=True)
+  restored = registry.completion_read()
+  assert restored["epoch"] == fresh["epoch"]
+  assert restored["coverage"] == "current"
+  assert restored["count"] == restored["observed_count"] == 0
+  assert restored["children"] == []
+  assert restored["state_counts"] == {state.value: 0 for state in TaskState}
+
+
+def test_complete_replay_reports_a_non_terminal_child_raw() -> None:
+  registry = TaskRegistry()
+
+  registry.load_from_events([_restored_park()], complete=True)
+
+  restored = registry.completion_read()
+  assert restored["coverage"] == "current"
+  assert restored["count"] == restored["observed_count"] == 1
+  assert restored["state_counts"]["parked"] == 1
+  assert restored["children"][0]["task_id"] == "plan_7"
+  assert restored["children"][0]["state"] == "parked"
+  assert restored["children"][0]["reconstructed_from_log"] is True
+  registry.register("background_agent")
+  assert registry.completion_read()["count"] == 2
+
+
+def test_incomplete_replay_keeps_unknown_coverage_even_without_observations() -> None:
+  registry = TaskRegistry()
+  registry.load_from_events([], complete=False)
+  restored = registry.completion_read()
+  assert restored["coverage"] == "unknown"
+  assert restored["observed_count"] == 0
+  assert restored["count"] is None
+  assert restored["children"] == []
+  assert restored["state_counts"] == {state.value: 0 for state in TaskState}
+
+  registry.load_from_events([_restored_park()], complete=False)
   restored = registry.completion_read()
   assert restored["coverage"] == "unknown"
   assert restored["count"] is None
@@ -299,6 +330,19 @@ def test_completion_read_replay_keeps_unknown_coverage_even_without_observations
   assert restored["children"][0]["reconstructed_from_log"] is True
   registry.register("background_agent")
   assert registry.completion_read()["count"] is None
+
+
+def test_failed_replay_keeps_unknown_coverage_even_when_stated_complete() -> None:
+  registry = TaskRegistry()
+  assert registry.completion_read()["coverage"] == "current"
+  conflicting = {**_restored_park(), "started_at": 101.0}
+
+  with pytest.raises(TaskDurableEventConflictError):
+    registry.load_from_events([_restored_park(), conflicting], complete=True)
+
+  facts = registry.completion_read()
+  assert facts["coverage"] == "unknown"
+  assert facts["count"] is None
 
 
 def _linked_registry_runner(
@@ -917,6 +961,120 @@ async def _durably_park_stop_entry(
   return entry
 
 
+def test_a_skill_result_settling_past_the_wait_still_completes_the_child() -> None:
+  # R34 f0097: 1.8-2.1 MB child results took 6.3-9.3 s to settle against the
+  # 5 s wait, the finalizer raised after the durable completion committed, and
+  # the child stayed RUNNING with its parent never told.
+  async def _case() -> None:
+    settle = asyncio.Event()
+
+    class _SlowSettlementHarness(_BackgroundLifecycleHarness):
+      published: list[str] = []
+
+      async def _persist_required_skill_result_once(self, bg_task: TaskEntry) -> bool:
+        await settle.wait()
+        return True
+
+      async def _ensure_agent_completion_published(self, bg_task: TaskEntry) -> None:
+        self.published.append(bg_task.task_id)
+
+    harness = _SlowSettlementHarness()
+    harness._background_completion_persist_timeout_seconds = 0.01
+    entry = harness._task_registry.register("background_agent", task_id="bg_slow_settle")
+    entry.metadata["required_skill_lifecycle"] = {
+      "schema_version": 2,
+      "skill_run_id": "skill-run-slow",
+      "skill": "earnings-review",
+      "scope": "ticker",
+      "ticker": "PCTY",
+      "portfolio_id": None,
+    }
+    harness._task_registry.transition(entry.task_id, TaskState.RUNNING)
+
+    with pytest.raises(asyncio.TimeoutError):
+      await harness._finalize_background_agent(
+        entry,
+        final_state=TaskState.COMPLETED,
+        result=_child_report("done"),
+        error=None,
+      )
+    assert entry.state is TaskState.RUNNING
+    assert entry.completion_finalizer_detached is True
+    assert harness.published == []
+
+    settle.set()
+    for _ in range(50):
+      if entry.state is TaskState.COMPLETED:
+        break
+      await asyncio.sleep(0)
+
+    assert entry.state is TaskState.COMPLETED
+    assert entry.result == _child_report("done")
+    assert entry.completion_finalizer_detached is False
+    assert harness.published == ["bg_slow_settle"]
+
+  _run(_case())
+
+
+def test_a_late_commit_whose_publication_fails_stays_pending_and_logged(
+  caplog: pytest.LogCaptureFixture,
+) -> None:
+  # The settlement outlasts the wait, then publishing agent_completion fails:
+  # the child must read as completion pending (detached) with the lease held
+  # for the rebuild, and the failure must be logged, never silently consumed.
+  async def _case() -> None:
+    settle = asyncio.Event()
+
+    class _FailingPublicationHarness(_BackgroundLifecycleHarness):
+      async def _persist_required_skill_result_once(self, bg_task: TaskEntry) -> bool:
+        await settle.wait()
+        return True
+
+      async def _ensure_agent_completion_published(self, bg_task: TaskEntry) -> None:
+        raise OSError("agent_completion append failed")
+
+    harness = _FailingPublicationHarness()
+    harness._background_completion_persist_timeout_seconds = 0.01
+    entry = harness._task_registry.register("background_agent", task_id="bg_publish_fails")
+    entry.metadata["required_skill_lifecycle"] = {
+      "schema_version": 2,
+      "skill_run_id": "skill-run-publish-fails",
+      "skill": "earnings-review",
+      "scope": "ticker",
+      "ticker": "PCTY",
+      "portfolio_id": None,
+    }
+    harness._task_registry.transition(entry.task_id, TaskState.RUNNING)
+    harness._writer_lease_poisoned = False
+
+    with pytest.raises(asyncio.TimeoutError):
+      await harness._finalize_background_agent(
+        entry,
+        final_state=TaskState.COMPLETED,
+        result=_child_report("done"),
+        error=None,
+      )
+    settle.set()
+    for _ in range(50):
+      if harness._writer_lease_poisoned:
+        break
+      await asyncio.sleep(0)
+
+    assert entry.state is TaskState.RUNNING
+    assert entry.completion_finalizer_detached is True
+    assert entry.completion_persistence_state == "committed"
+    assert harness._writer_lease_poisoned is True
+    failures = [
+      record.exc_info[1] for record in caplog.records
+      if record.exc_info and "bg_publish_fails" in record.getMessage()
+    ]
+    assert len(failures) == 1
+    assert isinstance(failures[0], OSError)
+
+  _run(_case())
+
+
+
 def test_parked_stop_journals_once_preserves_usage_and_replays(
   tmp_path: Path,
 ) -> None:
@@ -1001,7 +1159,7 @@ def test_parked_stop_journals_once_preserves_usage_and_replays(
     ]
     for source in (durable_events, list(reversed(durable_events))):
       replay = TaskRegistry()
-      replay.load_from_events(source)
+      replay.load_from_events(source, complete=False)
       restored = replay.get(entry.task_id)
       assert restored is not None
       assert restored.state is TaskState.KILLED
@@ -1317,7 +1475,7 @@ def test_parked_stop_replay_accepts_exact_duplicate_and_rejects_conflict() -> No
     {**events[0], "_durable_seq": 4},
     {**events[1], "_durable_seq": 5},
     {**events[-1], "_durable_seq": 6},
-  ])
+  ], complete=False)
   restored = replay.get("bg_7")
   assert restored is not None
   assert restored.state is TaskState.KILLED
@@ -1330,7 +1488,7 @@ def test_parked_stop_replay_accepts_exact_duplicate_and_rejects_conflict() -> No
     TaskRegistry().load_from_events([
       *events,
       {**events[-1], "_durable_seq": 4, "completed_at": 151.0},
-    ])
+    ], complete=False)
 
 
 @pytest.mark.parametrize(
@@ -1357,7 +1515,7 @@ def test_parked_stop_replay_quarantines_invalid_termination(tamper: str) -> None
     else:
       events[1]["final_state"] = "completed"
   replay = TaskRegistry()
-  replay.load_from_events(events)
+  replay.load_from_events(events, complete=False)
   restored = replay.get("bg_7")
   assert restored is not None
   assert restored.state is TaskState.FAILED
@@ -1566,7 +1724,7 @@ def test_background_finalizer_persists_canonical_termination_result(
     assert [
       transition
       for transition in harness.listener.transitions
-      if transition[2] in _TERMINAL_STATES
+      if transition[2] in TERMINAL_TASK_STATES
     ] == [(entry.task_id, TaskState.RUNNING, TaskState.KILLED)]
 
   _run(_case())
@@ -1692,7 +1850,7 @@ def test_background_finalizer_preserves_result_accepted_during_kill_race() -> No
     assert [
       transition
       for transition in harness.listener.transitions
-      if transition[2] in _TERMINAL_STATES
+      if transition[2] in TERMINAL_TASK_STATES
     ] == [(entry.task_id, TaskState.RUNNING, TaskState.COMPLETED)]
 
   _run(_case())
@@ -1791,7 +1949,7 @@ def test_background_finalizer_append_failure_does_not_publish_success() -> None:
     assert [
       transition
       for transition in harness.listener.transitions
-      if transition[2] in _TERMINAL_STATES
+      if transition[2] in TERMINAL_TASK_STATES
     ] == [(entry.task_id, TaskState.RUNNING, TaskState.INTERRUPTED)]
 
   _run(_case())
@@ -1963,7 +2121,7 @@ def test_background_finalizer_hanging_append_and_shield_cancel_are_bounded() -> 
     assert [
       transition
       for transition in harness.listener.transitions
-      if transition[2] in _TERMINAL_STATES
+      if transition[2] in TERMINAL_TASK_STATES
     ] == [
       (entry.task_id, TaskState.RUNNING, TaskState.INTERRUPTED),
       (entry.task_id, TaskState.INTERRUPTED, TaskState.COMPLETED),
@@ -2092,7 +2250,7 @@ def test_shutdown_routes_intent_and_durably_reconciles(
     assert [
       transition
       for transition in harness.listener.transitions
-      if transition[2] in _TERMINAL_STATES
+      if transition[2] in TERMINAL_TASK_STATES
     ] == [(entry.task_id, TaskState.RUNNING, TaskState.KILLED)]
 
   _run(_case())
@@ -2158,7 +2316,7 @@ def test_shutdown_drain_error_still_durably_reconciles_once(
     assert [
       transition
       for transition in harness.listener.transitions
-      if transition[2] in _TERMINAL_STATES
+      if transition[2] in TERMINAL_TASK_STATES
     ] == [(entry.task_id, TaskState.RUNNING, TaskState.KILLED)]
 
   _run(_case())
@@ -2199,7 +2357,7 @@ def test_shutdown_reconciles_done_but_live_task_without_duplicate_append() -> No
     assert [
       transition
       for transition in harness.listener.transitions
-      if transition[2] in _TERMINAL_STATES
+      if transition[2] in TERMINAL_TASK_STATES
     ] == [(entry.task_id, TaskState.RUNNING, TaskState.COMPLETED)]
 
   _run(_case())
@@ -2224,7 +2382,7 @@ def test_shutdown_reconciles_running_entry_without_asyncio_handle() -> None:
     assert [
       transition
       for transition in harness.listener.transitions
-      if transition[2] in _TERMINAL_STATES
+      if transition[2] in TERMINAL_TASK_STATES
     ] == [(entry.task_id, TaskState.RUNNING, TaskState.KILLED)]
 
   _run(_case())
@@ -2283,7 +2441,7 @@ def test_late_cancellation_resistant_handler_cannot_replace_shutdown_result() ->
     assert [
       transition
       for transition in harness.listener.transitions
-      if transition[2] in _TERMINAL_STATES
+      if transition[2] in TERMINAL_TASK_STATES
     ] == [(entry.task_id, TaskState.RUNNING, TaskState.KILLED)]
 
   _run(_case())
@@ -3016,7 +3174,7 @@ def test_interrupted_is_terminal_for_send_kill_and_completion() -> None:
   entry.state = TaskState.INTERRUPTED
   entry.completed_at = time.time()
 
-  assert TaskState.INTERRUPTED in _TERMINAL_STATES
+  assert TaskState.INTERRUPTED in TERMINAL_TASK_STATES
   assert entry.completed is True
   assert registry.kill(entry.task_id) is False
 
@@ -3030,7 +3188,7 @@ def test_parked_and_idle_are_open_transitionable_and_killable(
   registry.transition(entry.task_id, TaskState.RUNNING)
   registry.transition(entry.task_id, state)
 
-  assert state not in _TERMINAL_STATES
+  assert state not in TERMINAL_TASK_STATES
   assert state not in _ADMISSION_SLOT_STATES
   assert entry.completed is False
   assert entry.completed_at is None
@@ -3119,7 +3277,7 @@ def test_resumable_exhaustion_settles_and_replays_parked(reason: str) -> None:
       "result": parked.model_dump(mode="json"),
       "error": None,
     },
-  ])
+  ], complete=False)
 
   entry = registry.get("bg_7")
   assert entry is not None
@@ -3257,7 +3415,8 @@ def test_load_from_events_reconstructs_tasks_restores_seq_and_bypasses_listeners
         "sent_at": 210.0,
         "_durable_seq": 4,
       },
-    ]
+    ],
+    complete=False,
   )
 
   completed = registry.get("bg_7")
@@ -3318,7 +3477,7 @@ def test_load_from_events_accepts_exact_duplicate_task_events() -> None:
     {**registration, "_durable_seq": 2},
     {**completion, "_durable_seq": 3},
     {**completion, "_durable_seq": 4},
-  ])
+  ], complete=False)
 
   entry = registry.get("bg_7")
   assert entry is not None
@@ -3356,7 +3515,7 @@ def test_load_from_events_loudly_skips_unsupported_schema_version(
     event["event_schema_version"] = event_schema_version
 
   with caplog.at_level("WARNING", logger="agent_gateway.task_registry"):
-    registry.load_from_events([event])
+    registry.load_from_events([event], complete=False)
 
   assert registry.get("bg_7") is None
   assert registry.list_tasks() == []
@@ -3425,7 +3584,7 @@ def test_load_from_events_recovers_canonical_authority_independent_of_receipt(
   registry = TaskRegistry()
   listener = _RecordingListener()
   registry.add_listener(listener)
-  registry.load_from_events([registration, *messages])
+  registry.load_from_events([registration, *messages], complete=False)
 
   entry = registry.get("bg_7")
   assert entry is not None
@@ -3463,7 +3622,7 @@ def test_load_from_events_retains_noncanonical_registration_without_receipt() ->
     "started_at": 100.0,
     "original_task_id": "bg_3",
     "metadata": metadata,
-  }])
+  }], complete=False)
 
   entry = registry.get("bg_7")
   assert entry is not None
@@ -3497,7 +3656,7 @@ def test_load_from_events_detects_canonical_corruption_without_receipt(
     "task_type": "background_agent",
     "started_at": 100.0,
     "metadata": {"admitted_task": payload},
-  }])
+  }], complete=False)
 
   entry = registry.get("bg_7")
   assert entry is not None
@@ -3541,7 +3700,7 @@ def test_load_from_events_preserves_canonical_result_identity_without_receipt(
       "result": result,
       "error": None,
     },
-  ])
+  ], complete=False)
 
   entry = registry.get("bg_7")
   assert entry is not None
@@ -3599,7 +3758,7 @@ def test_load_from_events_preserves_canonical_awaiting_approval_result() -> None
       "result": result,
       "error": None,
     },
-  ])
+  ], complete=False)
 
   entry = registry.get(task_id)
   assert entry is not None
@@ -3653,8 +3812,8 @@ def test_load_from_events_skip_warns_once_per_task_and_reason(
   }
 
   with caplog.at_level("WARNING", logger="agent_gateway.task_registry"):
-    registry.load_from_events([dict(event)])
-    registry.load_from_events([dict(event)])
+    registry.load_from_events([dict(event)], complete=False)
+    registry.load_from_events([dict(event)], complete=False)
 
   skip_records = [
     record
@@ -3700,7 +3859,7 @@ def test_load_from_events_rejects_conflicting_duplicate_task_events(
     TaskDurableEventConflictError,
     match=f"conflicting durable {event_type}",
   ):
-    registry.load_from_events(events)
+    registry.load_from_events(events, complete=False)
 
 
 @pytest.mark.parametrize(
@@ -3738,7 +3897,7 @@ def test_load_from_events_quarantines_task_result_settlement_mismatch(
       "result": _canonical_skipped_result(),
       "error": error,
     },
-  ])
+  ], complete=False)
 
   entry = registry.get("bg_7")
   assert entry is not None
@@ -3777,7 +3936,7 @@ def test_load_from_events_quarantines_nonagent_live_completion(
     {**events[1], "result": {"response": result["response"], "steps": ["first", "second"]}},
   ]
 
-  registry.load_from_events(events)
+  registry.load_from_events(events, complete=False)
 
   entry = registry.get("plan_7")
   assert entry is not None
@@ -3799,7 +3958,7 @@ def test_load_from_events_quarantines_nonagent_live_completion(
   lock = entry.finalization_lock
   assert canonical.adopt_reconstructed(entry) is entry
   replay = TaskRegistry()
-  replay.load_from_events(events)
+  replay.load_from_events(events, complete=False)
   repeated = replay.get("plan_7")
   assert repeated is not None
   assert repeated is not entry
@@ -3839,7 +3998,8 @@ def test_load_from_events_rejects_raw_completed_child_payload() -> None:
         "result": raw_result,
         "error": None,
       },
-    ]
+    ],
+    complete=False,
   )
 
   reconstructed = registry.get("bg_3")
@@ -3888,7 +4048,8 @@ def test_load_from_events_rejects_malformed_child_error(
         "result": completed_result,
         "error": stored_error,
       },
-    ]
+    ],
+    complete=False,
   )
 
   reconstructed = registry.get("bg_5")
@@ -3948,7 +4109,8 @@ def test_load_from_events_quarantines_legacy_cancelled_report_completion() -> No
           model="claude-sonnet-4-6",
         ),
       },
-    ]
+    ],
+    complete=False,
   )
 
   reconstructed = registry.get("bg_4")
@@ -3979,7 +4141,8 @@ def test_load_from_events_ignores_resume_suffix_for_seq_base() -> None:
           model="claude-sonnet-4-6",
         ),
       },
-    ]
+    ],
+    complete=False,
   )
 
   assert registry.register("background_agent").task_id == "bg_0"
@@ -4215,13 +4378,13 @@ def test_job_read_custody_stays_in_its_tenant_journal_after_completion_eviction(
 
     events, _ = await alice_log.query(event_types={"task_registered", "task_completed", "agent_completion"})
     retained = TaskRegistry()
-    retained.load_from_events([item.event for item in events])
+    retained.load_from_events([item.event for item in events], complete=False)
     retained_successor = retained.get("alice-successor")
     assert retained_successor is not None
     assert retained_successor.state is TaskState.COMPLETED
     assert retained_successor.admitted_task == successor
     registry = TaskRegistry(max_retained=0)
-    registry.load_from_events([item.event for item in events])
+    registry.load_from_events([item.event for item in events], complete=False)
     assert registry.list_tasks() == []
     replay = AgentSessionLog(tmp_path / "alice" / "session.jsonl")
     assert await job_output_handles(replay, job_id="actor") == frozenset({

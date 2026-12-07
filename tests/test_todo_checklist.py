@@ -8,6 +8,7 @@ from agent_gateway.todo_checklist import (
   EMPTY_CHECKLIST,
   TodoChecklist,
   TodoError,
+  TodoSessionState,
   apply_analyst_edit,
   apply_model_op,
   build_todo_snapshot_payload,
@@ -209,6 +210,39 @@ def test_renderers_name_open_items_and_the_bound() -> None:
   projection = render_checklist_projection(checklist)
   assert projection.startswith("Current checklist (revision 2)")
   assert "[x] Reconcile revenue" in projection
+
+
+def test_reminder_after_answer_asks_for_the_checklist_update_alone() -> None:
+  checklist = apply_model_op(_init(), {"op": "done", "item": "Reconcile revenue"}, base_revision=1)
+  reminder = render_open_items_reminder(checklist, sent=1, bound=3, after_answer=True)
+  assert reminder.startswith("You stopped with 2 checklist items still open:")
+  assert "- Research\n  - [>] Customer concentration" in reminder
+  assert "The analyst already has your answer." in reminder
+  assert "update the checklist with `todo` alone and write nothing more" in reminder
+  assert "If work is left, continue it." in reminder
+  assert "Continue them" not in reminder
+  assert reminder.endswith("(Reminder 1 of 3.)")
+
+
+def test_only_a_todo_reply_closing_the_list_after_an_answer_reminder_closes() -> None:
+  state = TodoSessionState(_init(), gateway_session_id="s", scope_to_run=False)
+  assert "Continue them" in state.next_reminder(answer_turn=None)
+  for item in ("Reconcile revenue", "Customer concentration", "Assess thesis"):
+    state.apply_model({"op": "done", "item": item})
+  assert state.closes_after_answer(turn=5, tool_names=["todo"]) is False
+
+  state = TodoSessionState(_init(), gateway_session_id="s", scope_to_run=False)
+  assert "already has your answer" in state.next_reminder(answer_turn=4)
+  state.apply_model({"op": "done", "item": "Reconcile revenue"})
+  assert state.closes_after_answer(turn=5, tool_names=["todo"]) is False
+  state.apply_model({"op": "done", "item": "Customer concentration"})
+  state.apply_model({"op": "block", "item": "Assess thesis", "reason": "Awaiting analyst: which year?"})
+  assert state.closes_after_answer(turn=5, tool_names=["todo", "todo"]) is True
+  assert state.closes_after_answer(turn=5, tool_names=["todo", "web_search"]) is False
+  assert state.closes_after_answer(turn=5, tool_names=[]) is False
+  assert state.closes_after_answer(turn=6, tool_names=["todo"]) is False
+  state.reset_turn()
+  assert state.closes_after_answer(turn=5, tool_names=["todo"]) is False
 
 
 def test_describe_change_reports_reorder_only() -> None:
@@ -673,6 +707,30 @@ def test_nudge_and_operator_messages_do_not_start_a_turn() -> None:
   _load(state, log)
   assert state.root_deliverable == "Build me a model for PAYC."
   assert state.invoked_skills == ("build-model", "critical-factors")
+
+
+def test_turn_scan_trusts_the_recorded_origin_over_the_wording() -> None:
+  # A client request that happens to open with a nudge's words is the request;
+  # a runner row is skipped whatever it says.
+  log = _JournalLog([
+    _user("Build me a model for PAYC.", origin="client"),
+    _skill("build-model"),
+    _user("You stopped with the PAYC model half done; finish the DCF tab.", origin="client"),
+    _skill("dcf"),
+    _user("Unrecognised runner wording", origin="runner"),
+  ])
+  state = _state()
+  _load(state, log)
+  assert state.root_deliverable == "You stopped with the PAYC model half done; finish the DCF tab."
+  assert state.invoked_skills == ("dcf",)
+
+  unmarked = _state()
+  _load(unmarked, _JournalLog([
+    _user("Build me a model for PAYC."),
+    _skill("build-model"),
+    _user("You stopped with 2 checklist items still open: finish them."),
+  ]))
+  assert unmarked.root_deliverable == "Build me a model for PAYC."
 
 
 def test_load_refreshes_the_turn_each_call_but_folds_snapshots_once() -> None:

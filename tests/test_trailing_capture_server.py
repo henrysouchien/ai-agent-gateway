@@ -25,6 +25,8 @@ from agent_gateway.server_chat_helpers import (
 )
 from agent_gateway.server_models import ChatMessage, ChatRequest, ChatRuntime, ChatTurnInputs
 from agent_gateway.session import GatewaySession, SessionStream
+from agent_gateway.session import SlotReservedOutcome
+from gateway_test_support.approval_policy_test_support import tenant_approval_store
 
 
 _SERVICE_HANDLE = CredentialHandle(
@@ -69,12 +71,13 @@ async def _collect(log: EventLog) -> list[dict[str, Any]]:
 
 
 def _session(*, kind: str = "chat", channel: str | None = None) -> GatewaySession:
-  return GatewaySession(
+  session = GatewaySession(
     session_id="sess-trailing",
     api_key_hash="hash",
     created_at=1,
     expires_at=4_000_000_000,
     user_id="alice",
+    owner_user_id="alice",
     kind=kind,  # type: ignore[arg-type]
     tenant_id=_SERVICE_HANDLE.tenant_id,
     allow_service_for_interactive=True,
@@ -82,6 +85,10 @@ def _session(*, kind: str = "chat", channel: str | None = None) -> GatewaySessio
     model_entitled_capabilities=CAPABILITY_IDS,
     model_entitled_keys=frozenset(INITIAL_MODEL_REGISTRY.models),
   )
+  # A chat turn binds its tenant's approval setting at entry, read from the
+  # store the session reaches; a product session always has an owner and one.
+  session.approval_store = tenant_approval_store()
+  return session
 
 
 def _inputs(*, profile: str | None = None) -> ChatTurnInputs:
@@ -374,7 +381,7 @@ def test_dispatch_cancelled_at_first_await_after_publish_finishes_cleanup() -> N
 
     assert entered_builder.is_set()
     assert turn.settled.is_set()
-    assert session.stream_active is False
+    assert session.turn_phase() == "idle"
     assert event_log.closed is True
     assert [entry.event["type"] for entry in event_log.entries].count("stream_complete") == 1
 
@@ -426,9 +433,11 @@ def test_dispatch_pre_lifecycle_rejections_preserve_scoped_close(
     blocker: asyncio.Task[Any] | None = None
     if rejection == "turn-busy":
       blocker = asyncio.create_task(asyncio.Event().wait())
-      session.active_turn = SessionStream(event_log=EventLog(), runner_task=blocker)
+      res = session.reserve_turn("chat")
+      assert isinstance(res, SlotReservedOutcome)
+      session.attach_turn(res.claim, SessionStream(event_log=EventLog(), runner_task=blocker))
     elif rejection == "stream-active":
-      session.stream_active = True
+      session.reserve_turn("chat")
     elif rejection == "invalid-profile":
       session.channel = "excel"
 

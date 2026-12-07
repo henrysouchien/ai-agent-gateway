@@ -5,18 +5,57 @@ from typing import Annotated, Any, Literal, Union
 from fastapi import Body
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from agent_workflow_contracts.input_requests import RequestedInput
+from agent_workflow_contracts.models import DeclaredToolNotHeld
 from agent_workflow_contracts.research_file_contract import is_research_file_id
 from agent_gateway.control_run_lifecycle import ControlRunState
+from agent_gateway.events import Confidence
 from agent_gateway.completion_reads import CompletionRead
+from agent_workflow_contracts.exact_refs import (
+  ArtifactRef,
+  CriticalFactorsArtifactRef,
+  ForecastAssumptionSetRef,
+  ScenarioSetRef,
+  SourceBundleId,
+)
+from agent_gateway.launch_facts import IndustryName, LaunchModelVersionRef
+from agent_gateway.tool_availability import ToolRulesDocument, ToolRulesField
 from model_authority.thinking import parse_effort
 
 ChatRunState = ControlRunState
 AutonomousRunState = ControlRunState
 
+MAX_OPERATOR_MESSAGE_ID_LEN = 2048
+MAX_PENDING_APPROVALS_CLOSE_REASON_LEN = 20_000
+
+
+def validate_operator_message_id(value: object) -> str:
+  if not isinstance(value, str) or not 1 <= len(value) <= MAX_OPERATOR_MESSAGE_ID_LEN:
+    raise ValueError("operator message_id must contain 1 to 2048 characters")
+  if value[0].isspace() or value[-1].isspace():
+    raise ValueError("operator message_id must not contain leading or trailing whitespace")
+  return value
+
+
+def validate_pending_approvals_close_reason(
+  status: Literal["closed", "not_yet_closed"],
+  reason: str | None,
+) -> None:
+  if status == "closed":
+    if reason is not None:
+      raise ValueError("closed pending_approvals_close cannot carry a reason")
+  else:
+    if not isinstance(reason, str) or not 1 <= len(reason) <= MAX_PENDING_APPROVALS_CLOSE_REASON_LEN:
+      raise ValueError("not_yet_closed pending_approvals_close reason must contain 1 to 20000 characters")
+    if reason[0].isspace() or reason[-1].isspace():
+      raise ValueError("not_yet_closed pending_approvals_close reason must not contain leading or trailing whitespace")
+    if "\x00" in reason:
+      raise ValueError("not_yet_closed pending_approvals_close reason must not contain NUL")
+
 
 class VerdictSummaryResponse(BaseModel):
   verdict_token: str
-  confidence: str | None
+  confidence: Confidence | None
   one_line_summary: str
   skill_run_id: str
 
@@ -72,6 +111,16 @@ class AutonomousResultReference(BaseModel):
   skill_run_id: str | None = None
 
 
+class AutonomousTerminalFailureCause(BaseModel):
+  model_config = ConfigDict(extra="forbid")
+
+  tool_name: str | None = None
+  code: str | None = None
+  invariant: str | None = None
+  message: str | None = None
+  next_call: dict[str, Any] | str | None = None
+
+
 class AutonomousTerminalReceipt(BaseModel):
   model_config = ConfigDict(extra="forbid")
 
@@ -81,10 +130,12 @@ class AutonomousTerminalReceipt(BaseModel):
     "failed",
     "interrupted",
     "cancelled",
+    "paused",
   ]
   # The last process's exit status; `disposition` is the outcome (a cancelled run carries 0 here).
   exit_code: int | None
   error: str | None
+  failure_cause: AutonomousTerminalFailureCause | None = None
   terminal_reason: Literal["writer_lease_already_held"] | None
   completed_at: str
   log_ref: str = Field(..., min_length=1)
@@ -93,7 +144,7 @@ class AutonomousTerminalReceipt(BaseModel):
   @model_validator(mode="after")
   def _validate_terminal_outcome(self) -> AutonomousTerminalReceipt:
     if self.disposition == "completed" and (
-      self.exit_code != 0 or self.error is not None
+      self.exit_code != 0 or self.error is not None or self.failure_cause is not None
     ):
       raise ValueError(
         "completed terminal receipt requires exit_code=0 and error=null"
@@ -110,7 +161,6 @@ class AutonomousTerminalReceipt(BaseModel):
 class AutonomousRunRecordPaths(BaseModel):
   model_config = ConfigDict(extra="forbid")
 
-  task_manifest: str | None = None
   log: str | None = None
   events: str | None = None
   tool_result_spill: str | None = None
@@ -171,7 +221,41 @@ class ChatRunResponse(BaseModel):
   completion: CompletionRead | None = None
 
 
+class PendingApprovalsClose(BaseModel):
+  model_config = ConfigDict(extra="forbid")
+
+  status: Literal["closed", "not_yet_closed"]
+  reason: str | None = None
+
+  @model_validator(mode="after")
+  def _validate_reason(self) -> "PendingApprovalsClose":
+    validate_pending_approvals_close_reason(self.status, self.reason)
+    return self
+
+
+class AutonomousInputAnswer(BaseModel):
+  model_config = ConfigDict(extra="forbid", strict=True)
+  decision_id: str
+  tool_call_id: str
+  answer: dict[str, Any]
+
+
+class InputRequestResponse(BaseModel):
+  model_config = ConfigDict(extra="forbid", strict=True)
+  decision_id: str
+  tool_call_id: str
+  control_run_id: str
+  request: RequestedInput
+  requested_at: str
+  delivered: bool
+  state: Literal["pending", "delivered", "acknowledged", "withdrawn"]
+  answer_digest: str | None
+  acknowledged_at: str | None
+
+
 class AutonomousRunResponse(BaseModel):
+  input_requests: list[InputRequestResponse] = Field(default_factory=list)
+  input_requests_status: Literal["ok", "unreadable"] = "ok"
   kind: Literal["autonomous"]
   run_id: str
   task_id: str
@@ -192,6 +276,7 @@ class AutonomousRunResponse(BaseModel):
   identity_status: str | None = None
   state: AutonomousRunState
   exit_code: int | None = None
+  pending_approvals_close: PendingApprovalsClose | None = None
   error: str | None = None
   terminal_receipt: AutonomousTerminalReceipt | None = None
   record_paths: AutonomousRunRecordPaths | None = None
@@ -203,6 +288,9 @@ class AutonomousRunResponse(BaseModel):
   current_verdict: VerdictSummaryResponse | None
   staged_proposals: list[StagedProposalResponse] = Field(default_factory=list)
   resumable: bool = False
+  # The run is live and the owner could resume it once stopped: pause is offered.
+  pausable: bool = False
+  pause_requested: bool = False
   resumed_from: str | None = None
   resumed_as: list[str] = Field(default_factory=list)
   latest_resume_run_id: str | None = None
@@ -210,6 +298,17 @@ class AutonomousRunResponse(BaseModel):
   schedule_id: str | None = None
   schedule_name: str | None = None
   completion: CompletionRead | None = None
+  # Declared tools the launch cap did not hold. Empty when the cap held every
+  # declared tool, or when the record predates the field.
+  declared_tools_not_held: list[DeclaredToolNotHeld] = Field(default_factory=list)
+  consumed_operator_message_ids: list[str] = Field(default_factory=list)
+
+  @field_validator("consumed_operator_message_ids")
+  @classmethod
+  def _validate_consumed_operator_message_ids(cls, values: list[str]) -> list[str]:
+    for value in values:
+      validate_operator_message_id(value)
+    return values
 
 
 class ChatMessage(BaseModel):
@@ -264,6 +363,23 @@ class AutonomousDispatchRequest(BaseModel):
   deliver: bool = Field(default=True, strict=True)
   # A published preset name the skill launch's subtree admits under.
   model_preset: str | None = None
+  # The caller's instruction for a skill run, rendered in its first message
+  # between the binding header and the skill's own invocation. Never parsed
+  # for a binding: ticker and research file ride their typed fields.
+  objective: str | None = None
+  # Exact refs an earlier step already produced. Admission counts a present
+  # value; the child receives the same value and fetches that artifact.
+  model_version_ref: LaunchModelVersionRef | None = None
+  source_bundle_id: SourceBundleId | None = None
+  forecast_assumption_set_ref: ForecastAssumptionSetRef | None = None
+  scenario_set_ref: ScenarioSetRef | None = None
+  critical_factors_ref: CriticalFactorsArtifactRef | None = None
+  industry: IndustryName | None = None
+  artifact_ref: ArtifactRef | None = None
+  # Rules that narrow this run's tools: a rules document, parsed here into the
+  # tool-availability owner's typed document and carried as that to the run
+  # owner, which stores it with the run. Absent, the run carries no launch rules.
+  tool_rules: Annotated[ToolRulesDocument, ToolRulesField("control-door launch tool_rules")] | None = None
 
   @field_validator("research_file_id", mode="before")
   @classmethod
@@ -284,8 +400,22 @@ class AutonomousDispatchRequest(BaseModel):
       raise ValueError("model_preset must be a published preset name")
     return name
 
+  @field_validator("objective")
+  @classmethod
+  def _require_objective_text(cls, value: str | None) -> str | None:
+    if value is None:
+      return None
+    text = value.strip()
+    if not text:
+      raise ValueError("objective must be non-empty text")
+    if "\x00" in text:
+      raise ValueError("objective must not contain NUL")
+    return text
+
   @model_validator(mode="after")
   def _require_exclusive_mode_payload(self) -> "AutonomousDispatchRequest":
+    if self.objective is not None and self.mode != "skill":
+      raise ValueError("objective requires mode='skill'")
     if self.mode is None:
       return self
     skill = (self.skill or "").strip()
@@ -383,11 +513,17 @@ class AutonomousRunMessageRequest(BaseModel):
   message: str = Field(..., min_length=1)
   message_id: str | None = None
 
+  @field_validator("message_id")
+  @classmethod
+  def _validate_message_id(cls, value: str | None) -> str | None:
+    return validate_operator_message_id(value) if value is not None else None
+
 
 class AutonomousResumeRequest(BaseModel):
   context: str | None = None
   message: str | None = None
   request_id: str | None = None
+  input_answer: AutonomousInputAnswer | None = None
 
 
 RunMessageRequest = Union[ChatContinuationRequest, AutonomousRunMessageRequest]
@@ -396,7 +532,7 @@ RunMessageRequest = Union[ChatContinuationRequest, AutonomousRunMessageRequest]
 class RunEnvelopeResponse(BaseModel):
   run: RunResponse
   message_id: str | None = None
-  delivery_status: Literal["delivered", "duplicate"] | None = None
+  delivery_status: Literal["delivered", "continued", "duplicate"] | None = None
 
 
 __all__ = [
@@ -408,6 +544,7 @@ __all__ = [
   "AutonomousRunRecordPaths",
   "AutonomousRunResponse",
   "AutonomousRunState",
+  "AutonomousTerminalFailureCause",
   "AutonomousTerminalReceipt",
   "ChatContinuationRequest",
   "ChatDispatchRequest",
@@ -418,6 +555,7 @@ __all__ = [
   "ControlRunDispatchRequest",
   "DispatchScope",
   "PendingApprovalResponse",
+  "PendingApprovalsClose",
   "RunDispatchResponse",
   "RunEnvelopeResponse",
   "RunLogsResponse",
@@ -426,4 +564,8 @@ __all__ = [
   "RunsListResponse",
   "ToolResultSummaryResponse",
   "VerdictSummaryResponse",
+  "MAX_OPERATOR_MESSAGE_ID_LEN",
+  "MAX_PENDING_APPROVALS_CLOSE_REASON_LEN",
+  "validate_operator_message_id",
+  "validate_pending_approvals_close_reason",
 ]

@@ -8,9 +8,8 @@ from typing import Any
 import pytest
 
 ROOT = Path(__file__).resolve().parents[3]
-for path in (ROOT / "api", ROOT / "packages" / "excel-mcp" / "python"):
-  if str(path) not in sys.path:
-    sys.path.insert(0, str(path))
+if str(ROOT / "api") not in sys.path:
+  sys.path.insert(0, str(ROOT / "api"))
 
 from agent.interactive.tool_dispatcher import ExcelToolDispatcher  # noqa: E402
 from agent_gateway import ToolDispatcher  # noqa: E402
@@ -26,7 +25,6 @@ def dispatchers(request: pytest.FixtureRequest) -> tuple[ToolDispatcher, ToolDis
   base = ToolDispatcher(
     mcp_client=McpClientManager(config_path=None),
     capability_bind=TEST_CAPABILITY_BIND,
-    allowed_mcp_tools_by_server={"research": {"lookup"}},
     run_context=run_context_for_test(
       registry_scope=RegistryScope("run", "admission-reads", "/tmp/test-store"),
     ),
@@ -44,17 +42,13 @@ def dispatchers(request: pytest.FixtureRequest) -> tuple[ToolDispatcher, ToolDis
   )
 
 
-def test_public_admission_reads_are_live_and_read_only(dispatchers: tuple[Any, Any]) -> None:
+def test_public_admission_reads_are_read_only(dispatchers: tuple[Any, Any]) -> None:
   base, dispatcher = dispatchers
   assert dispatcher.mcp_client is base.mcp_client
-  allowed = dispatcher.allowed_mcp_tools_by_server
-  assert allowed is base.allowed_mcp_tools_by_server
-  assert allowed == {"research": {"lookup"}}
-  allowed["research"].add("describe")
-  assert dispatcher.allowed_mcp_tools_by_server["research"] == {"lookup", "describe"}
-  for name in ("mcp_client", "allowed_mcp_tools_by_server"):
-    with pytest.raises(AttributeError):
-      setattr(dispatcher, name, None)
+  # The dispatcher publishes no allowed-MCP-tools scope: a chat's admission is its tool answer.
+  assert not hasattr(dispatcher, "allowed_mcp_tools_by_server")
+  with pytest.raises(AttributeError):
+    setattr(dispatcher, "mcp_client", None)
 
 
 def test_bound_sequence_catalog_is_snapshotted(dispatchers: tuple[Any, Any]) -> None:

@@ -10,6 +10,7 @@ from agent_workflow_contracts.context_refs import (
   project_report_envelope_receipt,
 )
 from .autonomous_event_channel import autonomous_event_fits_frame
+from .code_execution._tool_defs import is_code_cell_ledger_event
 from .tool_result_spill import SpillPublication, SpillSink, normalize_spill_sink, write_spill_set
 from .tool_result_semantics import status_error_has_detail
 from hank_model_transport.policy_imports import load_server_policy_module
@@ -18,6 +19,7 @@ MODEL_TOOL_RESULT_MAX_CHARS = 60_000
 MODEL_TOOL_RESULT_MAX_CHARS_ENV = "AGENT_GATEWAY_MAX_MODEL_TOOL_RESULT_CHARS"
 MODEL_TOOL_RESULT_MIN_CHARS = 4_000
 SPILL_TRUNCATED_TOOL_RESULTS_ENV = "AGENT_GATEWAY_SPILL_TRUNCATED_TOOL_RESULTS"
+RENDERED_MODEL_COPY_MARK = "_rendered_model_copy"
 
 
 def model_tool_result_max_chars() -> int:
@@ -397,12 +399,17 @@ def truncate_model_tool_result_content(
     "tool_name": tool_name,
     "original_chars": len(content),
     "message": (
-      "The full tool result was retained in the gateway event log. This model-bound "
-      "copy keeps the result's own shape and elides only bulk: every elision is marked "
-      f"in place with {_ELIDED_ITEMS_KEY}, {_ELIDED_KEYS_KEY}, {_ELIDED_DEPTH_KEY}, or "
-      f"'{_ELIDED_CHARS_MARKER}'. Unmarked values are complete and may be reported as-is. "
-      "Narrow the tool query (filters, pagination, fewer fields) if you need the elided "
-      "detail. If a spill_ref is listed below, use tool_result_read for the full result."
+      "This model-bound copy keeps the result's own shape and elides only bulk: every "
+      f"elision is marked in place with {_ELIDED_ITEMS_KEY}, {_ELIDED_KEYS_KEY}, "
+      f"{_ELIDED_DEPTH_KEY}, or '{_ELIDED_CHARS_MARKER}'. Unmarked values are complete "
+      "and may be reported as-is. Narrow the tool query (filters, pagination, fewer "
+      "fields) if you need the elided detail."
+      + (
+        " The full result is readable with tool_result_read(spill_ref), one bounded "
+        "page per call or by query search."
+        if spill_ref is not None
+        else ""
+      )
     ),
   }
   if spill_ref is not None:
@@ -527,6 +534,20 @@ def compact_model_tool_result_entry(
   two are the same object and the durable entry is the live entry.
   """
   retained = result_entry if retained_entry is None else retained_entry
+  preserve_whole = result_entry.get(RENDERED_MODEL_COPY_MARK) is True
+  if preserve_whole:
+    return (
+      {key: value for key, value in result_entry.items() if key != RENDERED_MODEL_COPY_MARK},
+      {key: value for key, value in retained.items() if key != RENDERED_MODEL_COPY_MARK},
+    )
+  if RENDERED_MODEL_COPY_MARK in result_entry:
+    result_entry = {
+      key: value for key, value in result_entry.items() if key != RENDERED_MODEL_COPY_MARK
+    }
+  if RENDERED_MODEL_COPY_MARK in retained:
+    retained = {
+      key: value for key, value in retained.items() if key != RENDERED_MODEL_COPY_MARK
+    }
   content = result_entry.get("content")
   if not isinstance(content, str):
     return result_entry, retained
@@ -613,7 +634,7 @@ def compact_model_tool_result_entry(
       if on_spill_publication is not None:
         on_spill_publication(publication)
       # The model's preview keeps its prior text; only the pointer and summary
-      # come from the projected spill set.
+      # come from the projected spill set, and the notice then names the reader.
       if live_truncated:
         live_compacted_content, _ = truncate_model_tool_result_content(
         content,
@@ -663,6 +684,73 @@ def compact_model_tool_result_entry(
   return live_entry, durable_entry
 
 
+_NESTED_COMPLETION_RESULT_ENVELOPE_KEYS = frozenset({
+  "status",
+  "gate_code",
+  "error",
+  "next_call",
+  "artifact_ref",
+  "artifact_path",
+  "dashboard_ref",
+  "proposal_id",
+  "file",
+  "written",
+})
+
+
+def _compact_nested_completion_for_stream(
+  completion: Dict[str, Any],
+  *,
+  max_items: int,
+  max_string_chars: int,
+  max_entries: int,
+) -> Dict[str, Any]:
+  projected = dict(completion)
+  comp_result = completion.get("result")
+  if isinstance(comp_result, dict):
+    compact_res = _project_value(
+      comp_result,
+      max_items=max_items,
+      max_string_chars=max_string_chars,
+      max_entries=max_entries,
+      depth=0,
+      max_depth=1,
+    )
+    if isinstance(compact_res, dict):
+      for key in _NESTED_COMPLETION_RESULT_ENVELOPE_KEYS:
+        if key in comp_result:
+          compact_res[key] = comp_result[key]
+    projected["result"] = compact_res
+  return projected
+
+
+def _compact_code_cell_nested_calls_for_stream(
+  nested_calls: Any,
+  *,
+  max_items: int,
+  max_string_chars: int,
+  max_entries: int,
+) -> Any:
+  if not isinstance(nested_calls, list):
+    return nested_calls
+  compacted: list[Any] = []
+  for item in nested_calls:
+    if not isinstance(item, dict):
+      compacted.append(item)
+      continue
+    next_item = {k: v for k, v in item.items() if k != "completion"}
+    completion = item.get("completion")
+    if isinstance(completion, dict):
+      next_item["completion"] = _compact_nested_completion_for_stream(
+        completion,
+        max_items=max_items,
+        max_string_chars=max_string_chars,
+        max_entries=max_entries,
+      )
+    compacted.append(next_item)
+  return compacted
+
+
 def project_tool_call_complete_for_stream(
   event: Dict[str, Any],
   *,
@@ -679,10 +767,15 @@ def project_tool_call_complete_for_stream(
   ``compact_model_tool_result_entry``: they say whether the model saw a
   compacted copy and supply its spill metadata, and no text of theirs reaches
   the streamed event except the ``spill_ref``/``spill_summary`` that the
-  projected spill set minted.  A live stream can be a bounded transport — the
-  autonomous event channel refuses any event line over 2 MiB — so an event too
-  large for that frame is streamed with its result elided, never as the bulk
-  payload the spill set already holds.
+  projected spill set minted.  The model saw a compacted copy exactly when
+  ``live_entry``'s content is not ``result_entry``'s: compaction replaces the
+  content and nothing else does.  A distinct entry with the same content — a
+  rendered model copy kept whole, or an entry stripped of the rendered-copy
+  mark — is the result as the model saw it, not a compacted copy.  A live
+  stream can be a bounded transport — the autonomous event channel refuses
+  any event line over 2 MiB — so an event too large for that frame whose
+  model copy was compacted is streamed with its result elided, never as the
+  bulk payload the spill set already holds.
 
   The size question is put to the channel, on this event: the model-facing
   content is a different object, rewritten by the ``on_tool_result`` hooks
@@ -705,34 +798,68 @@ def project_tool_call_complete_for_stream(
   input or blocks alone outgrow the frame.  A non-object result, which has no
   envelope to keep, streams under ``content_projection``.
 
-  Returns ``event`` itself when the streamed and durable copies are the same
-  object.
+  Returns ``event`` itself when the model saw the result's own content —
+  whatever the event's size, as for any result compaction left whole; the
+  durable event is appended by the caller either way — or when the frame
+  carries the event.
   """
 
-  if live_entry is result_entry:
+  is_code_cell = is_code_cell_ledger_event(event)
+  if not is_code_cell and live_entry.get("content") == result_entry.get("content"):
     return event
   if autonomous_event_fits_frame(event):
     return event
-  # Compaction only ever returns a distinct entry for a string content, and it
-  # writes a JSON object there: the compacted preview or a semantic receipt.
-  model_copy = json.loads(live_entry["content"])
+  # Compaction replaced the content, and it only ever writes a JSON object
+  # there: the compacted preview or a semantic receipt. Anything else is a
+  # broken compaction and fails here.
+  try:
+    parsed_live = json.loads(live_entry.get("content") or "{}")
+  except (TypeError, ValueError):
+    if not is_code_cell:
+      raise
+    parsed_live = {}
+  model_copy = parsed_live if isinstance(parsed_live, dict) else {}
+  raw_result_content = result_entry.get("content")
+  original_chars = (
+    len(raw_result_content)
+    if isinstance(raw_result_content, str)
+    else len(json.dumps(event.get("result"), default=str))
+  )
   truncation: Dict[str, Any] = {
     "_runner_truncated": True,
-    "original_chars": len(result_entry["content"]),
+    "original_chars": original_chars,
   }
   for key in ("spill_ref", "spill_summary"):
     if key in model_copy:
       truncation[key] = model_copy[key]
   projected = dict(event)
+  raw_event_result = event.get("result")
+  raw_nested = (
+    raw_event_result.get("nested_calls")
+    if is_code_cell and isinstance(raw_event_result, dict)
+    else None
+  )
+  base_result = (
+    {k: v for k, v in raw_event_result.items() if k != "nested_calls"}
+    if is_code_cell and isinstance(raw_event_result, dict) and raw_nested is not None
+    else raw_event_result
+  )
   for (max_items, max_string_chars, max_entries), max_depth in _STREAM_PROJECTION_LADDER:
     value = _project_value(
-      event.get("result"),
+      base_result,
       max_items=max_items,
       max_string_chars=max_string_chars,
       max_entries=max_entries,
       depth=0,
       max_depth=max_depth,
     )
+    if is_code_cell and isinstance(value, dict) and raw_nested is not None:
+      value["nested_calls"] = _compact_code_cell_nested_calls_for_stream(
+        raw_nested,
+        max_items=max_items,
+        max_string_chars=max_string_chars,
+        max_entries=max_entries,
+      )
     projected["result"] = (
       {**value, **truncation}
       if isinstance(value, dict)

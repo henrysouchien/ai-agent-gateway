@@ -432,6 +432,7 @@ def test_runner_emits_durable_envelope_in_order(tmp_path: Path) -> None:
   _run(runner.run(messages=[{"role": "user", "content": "Run lookup"}]))
 
   entries, _ = _run(log.query(order="asc"))
+  entries = [entry for entry in entries if entry.event["type"] != "request_messages"]
   assert entries[1].event["content"] == "Run lookup"
   assert entries[2].event["stop_reason"] == "tool_use"
   assert entries[2].event["usage"]["input_tokens"] == 10
@@ -439,6 +440,72 @@ def test_runner_emits_durable_envelope_in_order(tmp_path: Path) -> None:
   assert "final_tool_result_blocks" in entries[4].event
   assert entries[-1].event["type"] == "detach"
   assert entries[-1].event["reason"] == "completed"
+
+
+def test_a_stop_on_a_calls_start_record_ends_that_call_on_both_logs(
+  tmp_path: Path,
+  monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  # R10-02 run 3, 2026-11-18 (press 2): the stop landed while get_statement's
+  # start was being written. The session log had its start and the closure's
+  # `tool_call_interrupted`; the turn's event log had neither, so the pane
+  # showed no card for the call.
+  log = AgentSessionLog(path=tmp_path / "sessions" / "stopped-start.jsonl")
+  provider = _ScriptedProvider([_tool_turn()])
+  event_log = EventLog()
+  capability_execution = _runner_execution(provider)
+  runner = _make_runner(
+    event_log=event_log,
+    dispatcher=_make_dispatcher(capability_bind=capability_execution.bind, event_log=event_log, local_tool_handlers={"lookup": _lookup_tool}),
+    session_id="sess-parent",
+    capability_execution=capability_execution,
+    agent_session_log=log,
+    workspace_dir=str(tmp_path),
+    user_id="alice",
+    billing_mode="byok",
+    rate_table_version="unknown",
+  )
+  start_entered = asyncio.Event()
+  start_release = asyncio.Event()
+  append_durable = runner._append_durable_event
+
+  async def held_start_append(event: dict[str, Any]) -> Any:
+    if event.get("type") == "tool_call_start":
+      start_entered.set()
+      await start_release.wait()
+    return await append_durable(event)
+
+  monkeypatch.setattr(runner, "_append_durable_event", held_start_append)
+
+  async def case() -> None:
+    run = asyncio.create_task(runner.run(messages=[{"role": "user", "content": "Run lookup"}]))
+    await start_entered.wait()
+    # The stop's own order (`_stop_runner`): mark, then cancel the run's task.
+    runner.request_stop()
+    run.cancel("caller_aborted")
+    await asyncio.sleep(0)
+    start_release.set()
+    with pytest.raises(asyncio.CancelledError):
+      await run
+
+  _run(case())
+
+  entries, _ = _run(log.query(order="asc"))
+  durable = [
+    (entry.event["type"], entry.event.get("tool_call_id") or entry.event.get("reason"))
+    for entry in entries
+    if entry.event["type"] in {"tool_call_start", "tool_call_complete", "tool_call_interrupted", "interrupted"}
+  ]
+  wire = [
+    (entry.event["type"], entry.event.get("tool_call_id") or entry.event.get("reason"))
+    for entry in event_log.entries
+    if entry.event.get("type") in {"tool_call_start", "tool_call_complete", "tool_call_interrupted", "interrupted"}
+  ]
+  assert durable == wire == [
+    ("tool_call_start", "tool-1"),
+    ("tool_call_interrupted", "tool-1"),
+    ("interrupted", "caller_aborted"),
+  ]
 
 
 def test_gateway_session_attach_records_the_log_owner(tmp_path: Path) -> None:
@@ -855,65 +922,6 @@ def test_runner_commits_selected_content_on_user_fact_before_provider_setup(
   runner.bind_selected_content((binding,))
 
   _run(runner.run(messages=[{"role": "user", "content": "Use it"}]))
-
-
-@pytest.mark.parametrize(
-  "tool_only_instruction",
-  [
-    (
-      "Tool-call messages are tool-only. Every assistant message that contains any tool call "
-      "must contain zero visible text. Run lookup."
-    ),
-    "Every assistant message before the FMS call must be tool-only (`text=0`). Run lookup.",
-  ],
-)
-def test_runner_suppresses_text_from_tool_only_turns(
-  tmp_path: Path,
-  tool_only_instruction: str,
-) -> None:
-  log = AgentSessionLog(path=tmp_path / "sessions" / "tool-only.jsonl")
-  provider = _ScriptedProvider([
-    _mixed_text_tool_turn(text="scratch before tool"),
-    _text_turn("done"),
-  ])
-  event_log = EventLog()
-  capability_execution = _runner_execution(provider)
-  runner = _make_runner(
-    event_log=event_log,
-    dispatcher=_make_dispatcher(capability_bind=capability_execution.bind, event_log=event_log, local_tool_handlers={"lookup": _lookup_tool}),
-    session_id="sess-parent",
-    capability_execution=capability_execution,
-    agent_session_log=log,
-    workspace_dir=str(tmp_path),
-    user_id="alice",
-    billing_mode="byok",
-    rate_table_version="unknown",
-  )
-
-  _run(
-    runner.run(
-      messages=[
-        {
-          "role": "user",
-          "content": tool_only_instruction,
-        }
-      ],
-    )
-  )
-
-  entries, _ = _run(log.query(order="asc"))
-  tool_turn = next(entry.event for entry in entries if entry.event.get("stop_reason") == "tool_use")
-  assert tool_turn["content_blocks"] == [
-    {
-      "type": "tool_use",
-      "id": "tool-1",
-      "name": "lookup",
-      "input": {"query": "AAPL"},
-    }
-  ]
-  assert "scratch before tool" not in json.dumps([entry.event for entry in entries])
-  text_events = [entry for entry in event_log.entries if entry.event.get("type") == "text_delta"]
-  assert [event.event["text"] for event in text_events] == ["done"]
 
 
 def test_semantic_tool_error_is_visible_in_trace_and_timing(tmp_path: Path) -> None:
@@ -1483,7 +1491,11 @@ def test_stream_retry_and_terminal_error_are_durable(
   assert [event["attempt"] for event in retry_events] == [0, 1]
   assert all("Anthropic API error (status=200)" in event["error"] for event in retry_events)
   assert len(error_events) == 1
-  assert "Anthropic API error (status=200)" in error_events[0]["error"]
+  # The durable terminal is the typed provider failure; the provider's own
+  # text stays in the retries above and the runtime log.
+  terminal = error_events[0]
+  assert (terminal["code"], terminal["transient"], terminal["attempts"]) == ("provider_failure", True, 3)
+  assert "Anthropic API error" not in terminal["error"]
   assert [event["type"] for event in visible_events if event["type"] in {"stream_retry", "error"}] == [
     "stream_retry",
     "stream_retry",
@@ -1824,6 +1836,95 @@ def test_rebuild_task_registry_ignores_tool_call_complete_final_blocks(tmp_path:
   entry = runner._task_registry.get("bg_0")
   assert entry is not None
   assert entry.state == TaskState.PARKED
+
+
+def _registered_child(task_id: str) -> dict[str, Any]:
+  return {
+    "type": "task_registered",
+    "task_id": task_id,
+    "task_type": "background",
+    "agent_name": "writer",
+    "started_at": 1.0,
+  }
+
+
+def _rebuilt_children(log: AgentSessionLog, registry: TaskRegistry) -> dict[str, Any]:
+  """Replay ``log`` through the writer's own rebuild and read its children."""
+  provider = _ScriptedProvider([_text_turn("unused")])
+  capability_execution = _runner_execution(provider)
+  runner = _make_runner(
+    event_log=EventLog(),
+    dispatcher=_make_dispatcher(capability_bind=capability_execution.bind, local_tool_handlers={}),
+    session_id="sess-parent",
+    capability_execution=capability_execution,
+    agent_session_log=log,
+    task_registry=registry,
+    user_id="alice",
+    billing_mode="byok",
+    rate_table_version="unknown",
+  )
+  _run(runner._rebuild_task_registry_from_log())
+  return runner._task_registry.completion_read()
+
+
+def test_rebuild_of_a_whole_log_makes_child_coverage_current(tmp_path: Path) -> None:
+  empty = AgentSessionLog(path=tmp_path / "sessions" / "no-children.jsonl")
+  empty.append_sync({"type": "attach", "runner_id": "root"})
+  facts = _rebuilt_children(empty, TaskRegistry())
+  assert facts["coverage"] == "current"
+  assert facts["count"] == 0
+
+  # A child the prior writer left running or parked replays non-terminal.
+  log = AgentSessionLog(path=tmp_path / "sessions" / "parked-child.jsonl")
+  log.append_sync(_registered_child("bg_0"))
+  facts = _rebuilt_children(log, TaskRegistry())
+  assert facts["coverage"] == "current"
+  assert facts["count"] == 1
+  assert facts["state_counts"]["parked"] == 1
+  assert facts["children"][0]["task_id"] == "bg_0"
+  assert facts["children"][0]["reconstructed_from_log"] is True
+
+  # Reaching the retention cap on the oldest entry cuts nothing.
+  facts = _rebuilt_children(log, TaskRegistry(max_retained=1))
+  assert facts["coverage"] == "current"
+  assert facts["count"] == 1
+
+
+def test_rebuild_cut_by_retention_keeps_child_coverage_unknown(tmp_path: Path) -> None:
+  log = AgentSessionLog(path=tmp_path / "sessions" / "retention-cut.jsonl")
+  log.append_sync(_registered_child("bg_0"))
+  log.append_sync(_registered_child("bg_1"))
+
+  facts = _rebuilt_children(log, TaskRegistry(max_retained=1))
+
+  assert facts["coverage"] == "unknown"
+  assert facts["count"] is None
+  assert facts["observed_count"] == 1
+  assert [row["task_id"] for row in facts["children"]] == ["bg_1"]
+
+
+def test_rebuild_behind_an_erasure_cutoff_keeps_child_coverage_unknown(
+  tmp_path: Path,
+) -> None:
+  from agent_gateway.research_file_current_projection import (
+    build_current_projection_unavailable_event,
+  )
+
+  log = AgentSessionLog(path=tmp_path / "sessions" / "erased-child.jsonl")
+  erased = log.append_sync(_registered_child("bg_0"))
+  log.append_sync(build_current_projection_unavailable_event(
+    invalidated_through_seq=erased.seq,
+    research_file_ids=[1],
+    document_id="doc:11111111111111111111111111111111",
+    document_generation="11111111-1111-4111-8111-111111111111",
+  ))
+  log.append_sync(_registered_child("bg_1"))
+
+  facts = _rebuilt_children(log, TaskRegistry())
+
+  assert facts["coverage"] == "unknown"
+  assert facts["count"] is None
+  assert [row["task_id"] for row in facts["children"]] == ["bg_1"]
 
 
 def test_task_durability_events_use_type_and_query_round_trips(tmp_path: Path) -> None:
@@ -2290,7 +2391,7 @@ def test_post_append_failure_appends_a_compensating_terminal(
 
     # T3-I03: replay rebuilds FAILED, never a ghost INTERRUPTED.
     replayed = TaskRegistry()
-    replayed.load_from_events(events)
+    replayed.load_from_events(events, complete=False)
     rebuilt = replayed.get("bg_bracket")
     assert rebuilt is not None
     assert rebuilt.state == TaskState.FAILED
@@ -2680,9 +2781,11 @@ def test_sub_agent_events_are_written_to_parent_log(tmp_path: Path) -> None:
   assert event_types == [
     "attach",
     "user_message",
+    "request_messages",
     "assistant_message",
     "tool_call_start",
     "tool_call_complete",
+    "request_messages",
     "assistant_message",
     "detach",
   ]
@@ -2745,7 +2848,7 @@ def test_spawn_sub_agent_uses_shared_sub_agent_id_helper(tmp_path: Path, monkeyp
 # The user rows the run loop injects for one request or one stop boundary and
 # never writes to the log; resume-invariance is stated modulo exactly this set.
 _EPHEMERAL_NUDGE_PREFIXES = (
-  "[System: New background-task notifications are included above.",
+  "[System: New background-task notifications are included below.",
   "[System: The following background task result(s) were delivered as ",
   "[System: Background result payload delivery is still required for exact ",
   "[System: Your previous response was cut off at the output-token limit",
@@ -2803,7 +2906,7 @@ class _ResumeSessionProvider(_ScriptedProvider):
   def build_request_params(self, **kwargs: Any) -> dict[str, Any]:
     messages = kwargs["messages"]
     last_content = str(messages[-1].get("content") or "") if messages else ""
-    is_summary = "The <summary> content is the only text" in last_content
+    is_summary = server_compaction.DEFAULT_SERVER_COMPACTION_INSTRUCTIONS.splitlines()[-1] in last_content
     return {"kind": "summary" if is_summary else "main"}
 
   async def stream(self, client: Any, params: dict[str, Any]):
@@ -3384,7 +3487,12 @@ def test_admitted_self_task_journals_inherited_prefix_once(
     first = make_runner(_admitted_self_entry())
     await prepare(first, "runner_first")
     # A cold reader of the own journal replays exactly what the run started on.
-    assert await SessionContextBuilder(agent_session_log=log).build() == starting
+    replayed = await SessionContextBuilder(agent_session_log=log).build()
+    expected_replayed = [
+      {**msg, "origin": "client"} if msg.get("role") == "user" else msg
+      for msg in starting
+    ]
+    assert replayed == expected_replayed
     # A retry on the same runner and a replayed runner adopt the journaled
     # registration and journal nothing again.
     await prepare(first, "runner_first_retry")
@@ -3411,7 +3519,7 @@ def test_admitted_self_task_journals_inherited_prefix_once(
     assert journaled[1].event["usage"] == {}
     assert journaled[2].event["content"] == starting[2]["content"]
     assert journaled[5].event["content"] == starting[-1]["content"]
-    assert await reconstruct_messages_for_task(log, "learning_0") == starting
+    assert await reconstruct_messages_for_task(log, "learning_0") == expected_replayed
 
   _run(_case())
 

@@ -625,6 +625,26 @@ def test_cli_enrolls_a_setup_token_from_stdin_into_one_users_pool(
   ).tokens == (token,)
 
 
+@pytest.mark.parametrize("user", ["alice", "seat@example.com", "0", "01"])
+def test_cli_enroll_with_a_user_that_names_no_risk_user_id_is_refused_and_writes_no_store(
+  tmp_path: Path, monkeypatch: pytest.MonkeyPatch, user: str,
+) -> None:
+  monkeypatch.setenv("USER_DATA_DIR", str(tmp_path))
+  monkeypatch.delenv("ANTHROPIC_AUTH_STORE_PATH", raising=False)
+  token = "sk-ant-oat01-misrouted-personal-subscription-token"
+  monkeypatch.setattr(agent_cli.sys, "stdin", io.StringIO(f"{token}\n"))
+  stderr = io.StringIO()
+
+  assert agent_cli.main(
+    ["auth", "enroll", "anthropic", "--setup-token", "--user", user],
+    stdout=io.StringIO(), stderr=stderr,
+  ) == 2
+
+  assert stderr.getvalue().startswith("agent: --user: auth_user_scope must be a positive risk_user_id")
+  assert token not in stderr.getvalue()
+  assert not (tmp_path / "anthropic").exists() and not (tmp_path / "users").exists()
+
+
 @pytest.mark.parametrize("legacy", [True, False])
 def test_legacy_migration_persists_one_generation_across_reload(
   tmp_path: Path, legacy: bool,

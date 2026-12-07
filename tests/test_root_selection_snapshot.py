@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 from dataclasses import dataclass, field, replace
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Literal
@@ -38,7 +38,7 @@ from agent_gateway.autonomous_runner import AutonomousRegistry
 from agent_gateway.approval_store import SQLiteApprovalStore
 from agent_gateway.model_preferences import ModelPreferenceStore
 from agent_gateway.single_user_policy import SingleUserApprovalPolicy
-from agent_gateway.control_plane import batches, runs, schedules
+from agent_gateway.control_plane import batches, runs, runs_helpers, schedules
 from agent_gateway.control_plane.runs_models import AutonomousDispatchRequest
 from agent_gateway.server import ChatRequest, ChatTurnInputs, GatewayServerConfig, create_gateway_app
 from agent_gateway.session import GatewaySession
@@ -82,7 +82,7 @@ def _observe_snapshots(monkeypatch: pytest.MonkeyPatch) -> _Observation:
     return select_bind(self, capability_id, **kwargs)
 
   monkeypatch.setattr(selection, "capture_selection_snapshot", recording_capture)
-  monkeypatch.setattr(runs, "capture_selection_snapshot", recording_capture)
+  monkeypatch.setattr(runs_helpers, "capture_selection_snapshot", recording_capture)
   monkeypatch.setattr(schedules, "capture_selection_snapshot", recording_capture)
   monkeypatch.setattr(CapabilityExecutionResolver, "select_bind", recording_select)
   return observation
@@ -124,7 +124,6 @@ def _admit_child(
         operation_routes=frozenset(),
       ),
       capability_execution_resolver=resolver,
-      session=session,
       route_registered=lambda tool_id: tool_id == "file_read",
       resolve_tool_authority=lambda tool_ids: resolve_operation_authority(
         replace(declaration, tool_ceiling=tool_ids), catalog=catalog,
@@ -258,9 +257,67 @@ def test_batch_stage_factory_captures_once_and_forwards_to_child(
   async def open_context(**_kwargs: Any) -> None:
     raise AssertionError("this stage admission test does not execute a worker")
 
+  class Registry:
+    def list_batches(self, user_id: str, limit: int = 20) -> list[dict[str, Any]]:
+      raise AssertionError("unused")
+
+    def get_batch_digest(self, batch_id: int) -> dict[str, Any]:
+      raise AssertionError("unused")
+
+    def list_active_batches(self, user_id: str) -> list[dict[str, Any]]:
+      raise AssertionError("unused")
+
+    def lookup_batch_dispatch(
+      self, *, user_id: str, dispatch_key: str, request_spec: dict[str, Any],
+    ) -> Any:
+      raise AssertionError("unused")
+
+    def record_batch_dispatch_rejection(
+      self, *, user_id: str, dispatch_key: str, request_spec: dict[str, Any],
+      status_code: int, detail: Any,
+    ) -> Any:
+      raise AssertionError("unused")
+
+    def launch_approval_settings(self, batch_id: int) -> dict[str, Any]:
+      return {"approval_policy": "approve_all"}
+
+    def transition_status_if_current(
+      self, batch_id: int, status: str, *, expected_statuses: Collection[str],
+      error: str | None = None,
+    ) -> bool:
+      raise AssertionError("unused")
+
+    def list_child_outcomes(self, batch_id: int) -> list[batches.BatchChildOutcome]:
+      raise AssertionError("unused")
+
+    def cancel_batch_children(self, batch_id: int) -> list[batches.BatchChildCancelOutcome]:
+      raise AssertionError("unused")
+
+    def child_cancel_outcomes(self, batch_id: int) -> list[batches.BatchChildCancelOutcome]:
+      raise AssertionError("unused")
+
+
+    def get_batch_verdict_matrix(self, batch_id: int) -> list[dict[str, Any]]:
+      raise AssertionError("unused")
+
+    def get_batch_candidates(self, batch_id: int, top_n: int) -> list[dict[str, Any]]:
+      raise AssertionError("unused")
+
+    def get_batch_proposals(self, batch_id: int) -> list[dict[str, Any]]:
+      raise AssertionError("unused")
+
+    def get_batch_failures(self, batch_id: int) -> list[dict[str, Any]]:
+      raise AssertionError("unused")
+
+    def close(self) -> None:
+      return None
+
+  def unused_registry_for_user(user_id: str) -> batches.BatchRegistryProtocol:
+    raise AssertionError("unused")
+
   controller = Controller()
   backend = batches.BatchBackend(
-    registry_for_user=lambda _user_id: None,
+    registry_for_user=unused_registry_for_user,
     controller=controller,
     open_captured_run_context=open_context,
     stage_admitter=stage_admitter,
@@ -283,12 +340,7 @@ def test_batch_stage_factory_captures_once_and_forwards_to_child(
 
   async def start_and_admit() -> None:
     batch_id = batches._acquire_and_start_batch(
-      {}, app_state=app_state, registry=SimpleNamespace(
-        launch_approval_settings=lambda _batch_id: {
-          "approval_policy": "approve_all",
-          "approve_live_orders": False,
-        },
-      ), task_registry=task_registry,
+      {}, app_state=app_state, registry=Registry(), task_registry=task_registry,
       dispatch_key="snapshot-test", dispatch_request_spec={},
       user_id=session.user_id, user_email=None, role="owner", channel="cli",
       authenticated_session=session, capability_execution_resolver=resolver,
@@ -370,6 +422,7 @@ def test_product_unadmitted_runtime_preserves_signed_provenance_for_children(
   from api.agent.autonomous import runner as runner_mod
   from agent.profiles import load_profile_composition
   from tests.autonomous_exact_test_support import build_exact_autonomous_test_runtime
+  from tests.test_autonomous_runtime import _unattended_answer
 
   monkeypatch.delenv("ANALYST_DEV_MODE", raising=False)
   monkeypatch.setenv("USER_DATA_DIR", str(tmp_path / "user-data"))
@@ -433,6 +486,7 @@ def test_product_unadmitted_runtime_preserves_signed_provenance_for_children(
     config = runner_mod.RuntimeConfig(
       excluded_tools=frozenset(), session_driver_execution=runtime.session_driver_execution,
       execution_policy=composition.config.execution_policy,
+      tool_answer=_unattended_answer(local_tools={"memory_read"}),
     )
     assert config.admitted is None
     context = asyncio.run(runner_mod.setup_runtime_context(
@@ -514,13 +568,16 @@ def test_control_root_captures_declared_policy_and_forwards_to_child(
   schedule_runner = schedules.AgentRunScheduleRunner(
     store_for=lambda _owner: store, users_root=tmp_path / "users",
     autonomous_registry=registry, poll_interval_seconds=0,
+    approval_store=SQLiteApprovalStore(tmp_path / "schedule-approvals.sqlite3"),
   )
   # Auth is a supplied dependency; the real endpoint still checks control kind,
   # role and owner, and mints its own ParentContext.
   auth: Any = SimpleNamespace(verify_token=lambda _token: session)
   request = Request({
     "type": "http", "headers": [(b"authorization", b"Bearer test")],
-    "app": SimpleNamespace(state=SimpleNamespace(user_event_bus=None)),
+    "app": SimpleNamespace(state=SimpleNamespace(
+      user_event_bus=None, gateway_approval_store=registry._approval_store,
+    )),
   })
 
   async def enter_root() -> None:
@@ -630,7 +687,6 @@ def _admit_explore(
         role=operation_role, effort=operation_effort,
       ),
       capability_execution_resolver=resolver,
-      session=session,
       route_registered=lambda tool_id: tool_id == "file_read",
       resolve_tool_authority=lambda tool_ids: resolve_operation_authority(
         replace(declaration, tool_ceiling=tool_ids), catalog=catalog,
@@ -723,7 +779,9 @@ def test_control_dispatch_model_preset_reaches_skill_start_only(
   auth: Any = SimpleNamespace(verify_token=lambda _token: session)
   request = Request({
     "type": "http", "headers": [(b"authorization", b"Bearer test")],
-    "app": SimpleNamespace(state=SimpleNamespace(user_event_bus=None)),
+    "app": SimpleNamespace(state=SimpleNamespace(
+      user_event_bus=None, gateway_approval_store=registry._approval_store,
+    )),
   })
   router = runs.build_runs_router(auth=auth, autonomous_registry=registry)
   endpoint: Any = next(
@@ -977,6 +1035,110 @@ def test_spawn_root_remint_keeps_the_turns_root_provenance(
   child = _admit_explore(spawning, resolver, session)
   assert child.wire.selection_provenance is not None
   assert child.wire.selection_provenance.preset == provenance.preset
+
+
+@pytest.mark.parametrize(
+  ("job_id", "continuation", "expected"),
+  [
+    ("job_" + "0123456789abcdef" * 2, None, "job_" + "0123456789abcdef" * 2),
+    # An approval-continuation successor runs as the job that parked its call.
+    (
+      None,
+      {
+        "job_id": "bg_3", "tool_call_id": "call-original",
+        "decision": "denied", "claim_token_sha256": None,
+      },
+      "bg_3",
+    ),
+  ],
+)
+def test_a_run_that_spawns_once_then_parks_binds_the_job_its_launch_signed(
+  tmp_path: Path,
+  job_id: str | None,
+  continuation: dict[str, Any] | None,
+  expected: str,
+) -> None:
+  """A task-mode run launched for a job (or continuing a parked call) spawns once and then
+  parks: the parent admits the park's capture, never ``call_identity_mismatch``."""
+  import time
+
+  from agent_gateway.autonomous_approval_channel import (
+    AutonomousApprovalChannelAuthority,
+    create_autonomous_approval_channel,
+  )
+  from agent_gateway.autonomous_claim_broker import AutonomousClaimBroker
+  from agent_gateway.autonomous_launch_envelope import (
+    sign_autonomous_launch_envelope,
+    verify_autonomous_launch_envelope,
+  )
+  from agent_gateway.control_plane.autonomous_approval_delivery import (
+    admit_delegated_executable_capture,
+  )
+  from agent_workflow_contracts.ids import parse_job_id
+  from control_plane.manifest_helpers import write_v6_manifest
+  from gateway_test_support.autonomous_launch_test_support import (
+    _bind,
+    _ordinary_session_authority,
+    _workload,
+  )
+
+  secret = "spawn-root-job-identity-signing-key-at-least-32-bytes"
+  bind = _bind()
+  authority = _ordinary_session_authority(bind=bind)
+  authority = replace(authority, ordinary_authority=replace(
+    authority.ordinary_authority,
+    created_at=int(time.time()) - 1, expires_at=int(time.time()) + 600,
+  ))
+  write_v6_manifest(
+    tmp_path, "bg_7", control_run_id="run-7", user_id="42", owner_user_id="42",
+    mode="task", task="summarize", skill=None, channel="cli",
+  )
+  registry = AutonomousRegistry(api_dir=tmp_path / "api", log_dir=tmp_path)
+  record = registry._tasks["bg_7"]
+  raw = sign_autonomous_launch_envelope(
+    secret, task_id=record.task_id, control_run_id=record.control_run_id,
+    owner_user_id="42", channel_id=record.channel_id, bind=bind,
+    workload=replace(
+      _workload(mode="task", task="summarize"), approval_continuation=continuation,
+    ),
+    session_authority=authority, control_authority=record.control_authority,
+    job_id=parse_job_id(job_id) if job_id is not None else None,
+  )
+  envelope = verify_autonomous_launch_envelope(secret, raw)
+  broker = AutonomousClaimBroker(GatewayClaimSigningAuthority(secret), raw)
+  pair = create_autonomous_approval_channel(authority=AutonomousApprovalChannelAuthority(
+    launch_nonce=envelope.nonce, task_id=record.task_id,
+    control_run_id=record.control_run_id, session_id=record.session_id,
+    channel_id=record.channel_id,
+  ))
+  try:
+    record.claim_broker = broker
+    record.approval_channel = pair.parent
+    setattr(record, "event_channel", SimpleNamespace(channel_id=record.channel_id))
+
+    # The child's runtime root, as `setup_runtime_context` captures it from the signed launch.
+    child = envelope.session_authority.to_gateway_session()
+    root_context(
+      child, withheld_tools=frozenset(), research_file_id=None,
+      selection_provenance=None, job_id=envelope.run_job_id,
+    )
+    spawning = _spawn_root_context(child, withheld_tools=frozenset(), research_file_id=None)
+    assert spawning.job_id == expected
+
+    # The park after the spawn captures the session's current job context.
+    parking = current_parent_context(child)
+    assert parking.tenant is not None
+    capture = admit_delegated_executable_capture(record, {
+      "approval_id": "approval-1", "tool_call_id": "call-original", "nonce": "nonce-1",
+      "tool_name": "memory_write", "job_id": parking.job_id,
+      "tenant_storage_id": parking.tenant.storage_id,
+      "prepared_input": {"file": "daily/note.md"}, "exact_backend": "local/memory_write",
+      "dispatch_context": {"call_index": 1},
+    })
+    assert capture.job_id == expected
+  finally:
+    pair.close()
+    broker.close()
 
 
 

@@ -12,7 +12,9 @@ from hank_model_transport.auth import ProviderCredentialFailure
 from hank_model_transport.message_prefix import message_prefix_boundary
 from hank_model_transport.providers.anthropic import referenced_tool_names
 from hank_model_transport.providers.anthropic_oauth import AnthropicSourceError
+from hank_model_transport.providers.base import normalize_stop_reason
 from hank_model_transport.providers.codex import CodexCredentialExpired
+from hank_model_transport.providers.tool_input import ToolInputError
 from hank_model_transport.capability_execution import CapabilityExecutionResolver, FallbackSkip, ModelFallbackHop
 from hank_model_transport.user_provider_keys import UserKeysExhausted, user_key_marker
 from model_authority.spend_ledger import spend_context
@@ -32,14 +34,17 @@ from .runner_limits import (
   token_breakdown_snapshot as _token_breakdown_snapshot,
   token_estimate_snapshot,
 )
-from .runner_prompt_rules import (
-  messages_require_tool_only_turns as _messages_require_tool_only_turns,
-  system_prompt_requires_tool_only_turns as _system_prompt_requires_tool_only_turns,
+from .runner_session_events import (
+  build_runtime_guard_event,
+  build_stream_retry_event,
+  error_with_provider_projection,
+  provider_error_status,
+  provider_failure_error,
 )
-from .runner_session_events import build_stream_retry_event, error_with_provider_projection
 from .runner_cleanup import attach_cleanup_failure
 from .runner_session_lifecycle import _runner_attr
 from .commercial_work_start import commercial_budget_stop_fields
+from .context_capture import build_request_messages_event, request_hashes
 from .skill_context import current_skill
 from hank_model_transport.spend_metering import ProviderCallMeter, SpendBudgetBlocked
 from .transport_runtime import GATEWAY_SEND_PROMPT_RUNTIME
@@ -99,6 +104,10 @@ def _format_error_with_rejection_detail(
   formatted_error: str,
   exc: Exception,
 ) -> str:
+  if isinstance(exc, ToolInputError):
+    preview = exc.arguments[:240]
+    suffix = "..." if len(exc.arguments) > 240 else ""
+    return f"{formatted_error} | raw_arguments={preview + suffix!r}"
   rejection_detail = _format_anthropic_rejection_detail(exc)
   if rejection_detail is None:
     return formatted_error
@@ -265,7 +274,9 @@ class RunnerStreamTurnMixin:
         pending_fallback is not None
         and pending_fallback["from"]["model_key"] == self._capability_execution.bind.model_key
       ):
-        pending_fallback["primary_failure"]["detail"] = error
+        # The terminal text can carry its provider projection as a `str`
+        # subclass; the event holds the plain text, as the error event does.
+        pending_fallback["primary_failure"]["detail"] = str(error)
         self._append(pending_fallback)
       await self._emit_error_event(error)
     except asyncio.CancelledError as exc:
@@ -537,7 +548,9 @@ class RunnerStreamTurnMixin:
       })
       return True
 
-    def _make_params() -> tuple[Dict[str, Any], frozenset[str]]:
+    def _make_params() -> tuple[
+      Dict[str, Any], frozenset[str], List[Dict[str, Any]], Dict[str, Any] | None,
+    ]:
       # The request's reminders go after the history is normalized: the
       # provider reads them as the request's tail, and the cache and fork
       # prefix is the history before them.
@@ -709,18 +722,52 @@ class RunnerStreamTurnMixin:
         # Markerless protocols: the same boundary, read from the history.
         self._last_request_message_marker_position = prefix_boundary
       self._last_request_max_tokens = max_tokens
-      return params, advertised_tool_names
-
-    # A turn whose text is held back and emitted once at the end: a tool-only
-    # system prompt or message shape, or a repair turn whose text the caller
-    # transforms before the client sees it (the citation hold repair splices
-    # the returned clauses into the draft).
-    suppress_tool_turn_text = bool(text_transform) or (
-      _runner_attr(self, "_system_prompt_requires_tool_only_turns", _system_prompt_requires_tool_only_turns)(
-        system_prompt
+      # The history message the reminders were appended to; None when the
+      # request carries none or they are a message of their own.
+      tail_base = (
+        normalized_history[-1]
+        if normalized_messages is not normalized_history
+        and len(normalized_messages) == len(normalized_history)
+        else None
       )
-      or _runner_attr(self, "_messages_require_tool_only_turns", _messages_require_tool_only_turns)(request_messages)
-    )
+      return params, advertised_tool_names, normalized_messages, tail_base
+
+    async def _record_request_messages(
+      params: Dict[str, Any],
+      sent: List[Dict[str, Any]],
+      tail_base: Dict[str, Any] | None,
+      attempt: int,
+    ) -> None:
+      # Observability (``build_request_messages_event``): hashes only, and a
+      # failure to build or write the record never touches the request.
+      try:
+        await self._append_durable_event(build_request_messages_event(
+          hashes=request_hashes(
+            params,
+            system=system_prompt,
+            tools=base_kwargs.get("tools") or [],
+            messages=sent,
+          ),
+          session_id=str(getattr(self, "_full_session_id", None) or ""),
+          request_id=getattr(self, "_request_id", None),
+          turn=turn_count,
+          attempt=attempt,
+          built_messages=sent,
+          carries_tail_reminders=any(request_reminders),
+          tail_base=tail_base,
+        ))
+      except Exception as exc:
+        logger.warning(
+          "[%s] request messages record suppressed | exception_type=%s",
+          self._sid,
+          type(exc).__name__,
+        )
+
+    # A repair turn whose text the caller transforms before the client sees it
+    # (the citation hold repair splices the returned clauses into the draft):
+    # its text is held back and emitted once at the end.
+    tool_turn_text_rule: str | None = "text_transform" if text_transform else None
+    suppress_tool_turn_text = tool_turn_text_rule is not None
 
     def _attempt_meter() -> ProviderCallMeter:
       """The ledger meter for the provider call this attempt is about to make.
@@ -902,6 +949,19 @@ class RunnerStreamTurnMixin:
           result.tool_uses.append((event.tool_id, event.tool_name or "tool", dict(event.tool_input or {})))
           continue
 
+        if event_type == "tool_use_truncated":
+          # Incomplete tool call cut off by max_tokens: omit from tool_uses and
+          # content_blocks so the runner's max_tokens recovery path nudges the
+          # model to re-issue the complete call cleanly.
+          logger.info(
+            "[%s] Tool use block truncated at max_tokens: %s (id=%s, %d raw chars)",
+            self._sid,
+            event.tool_name or "tool",
+            event.tool_id,
+            len(str(event.tool_input_json or "")),
+          )
+          continue
+
         if event_type == "compaction":
           if isinstance(event.raw_block, dict):
             result.content_blocks.append(event.raw_block)
@@ -925,8 +985,23 @@ class RunnerStreamTurnMixin:
           continue
 
         if event_type == "message_end":
-          result.stop_reason = event.stop_reason or None
-          result.stop_details = event.stop_details
+          raw_stop = str(event.stop_reason or "").strip()
+          if raw_stop:
+            normalized_stop, unmapped_raw = normalize_stop_reason(
+              raw_stop,
+              saw_tool_use=bool(result.tool_uses),
+            )
+            result.stop_reason = normalized_stop
+            if unmapped_raw is not None:
+              result.stop_details = {
+                **(event.stop_details or {}),
+                "raw_stop_reason": unmapped_raw,
+              }
+            else:
+              result.stop_details = event.stop_details
+          else:
+            result.stop_reason = None
+            result.stop_details = event.stop_details
           result.request_input_tokens = event.request_input_tokens
           apply_provider_diagnostics(usage_totals, event)
 
@@ -988,6 +1063,9 @@ class RunnerStreamTurnMixin:
           next_progress_log_at = now + STREAM_PROGRESS_LOG_INTERVAL
 
     stream_error: Exception | None = None
+    # The provider's classification of ``stream_error``, kept with the error it
+    # names so the terminal after the loop reads the same decision.
+    classified_failure: tuple[Exception, ProviderCredentialFailure | None] | None = None
     tried_credential_refs = {self._capability_execution.bind.credential_ref}
     transient_retries = 0
     next_retry_delay: float = 0.0
@@ -1005,6 +1083,16 @@ class RunnerStreamTurnMixin:
       if stream_error is not None:
         raise stream_error
       raise asyncio_module.CancelledError()
+
+    def _raise_if_stopped() -> None:
+      # The model-request boundary, the first attempt included: a run that was
+      # stopped (`request_stop`) or whose task holds a cancel request (one that
+      # a hook awaited by the loop took and returned from) sends no request.
+      current_task = asyncio.current_task()
+      if self._disconnected or (
+        current_task is not None and current_task.cancelling() > 0
+      ):
+        raise cancelled_error_type("caller_aborted")
 
     async def _emit_stream_retry(
       attempt: int, attempt_start_mono: float, error: str, *, new_credential: bool = False,
@@ -1040,7 +1128,10 @@ class RunnerStreamTurnMixin:
       await self._append_durable_event(event)
       self._append(event)
 
-    def _finalize_stream_result(result: StreamTurnResult, *, complete: bool = True) -> None:
+    def _finalize_stream_result(result: StreamTurnResult, *, complete: bool = True) -> str:
+      """Settle the turn's visible text; returns the text removed from a
+      tool-use turn, ``""`` when none was."""
+      removed_text = ""
       if suppress_tool_turn_text:
         if result.tool_uses:
           if result.full_text:
@@ -1050,6 +1141,7 @@ class RunnerStreamTurnMixin:
               len(result.full_text),
               turn_count,
             )
+          removed_text = result.full_text
           result.full_text = ""
           result.content_blocks = [
             block
@@ -1062,7 +1154,7 @@ class RunnerStreamTurnMixin:
             # (a stream failure, a max_tokens stop) stays raw and unemitted;
             # the run loop settles it or continues it (audit 1b7646d5b287).
             if not complete or result.stop_reason != "end_turn":
-              return
+              return removed_text
             result.full_text = text_transform(result.full_text)
             result.content_blocks = [
               block
@@ -1070,6 +1162,26 @@ class RunnerStreamTurnMixin:
               if not (isinstance(block, dict) and block.get("type") == "text")
             ] + [{"type": "text", "text": result.full_text}]
           self._append({"type": "text_delta", "text": result.full_text})
+      return removed_text
+
+    async def _record_removed_tool_turn_text(removed_text: str) -> None:
+      if not removed_text:
+        return
+      try:
+        await self._append_durable_event({
+          **build_runtime_guard_event(
+            guard="tool_turn_text_removed",
+            message=removed_text,
+          ),
+          "rule": tool_turn_text_rule,
+          "turn": turn_count,
+        })
+      except Exception as exc:
+        logger.warning(
+          "[%s] removed tool-turn text record suppressed | exception_type=%s",
+          self._sid,
+          type(exc).__name__,
+        )
 
     async def _preserve_partial(error: str) -> Tuple[Any, StreamTurnResult]:
       # This is settlement, not continuation: replaying the original request
@@ -1090,7 +1202,9 @@ class RunnerStreamTurnMixin:
           "text": result.full_text[completed_text_chars:],
         })
       streamed_text_chars = len(result.full_text)
-      _finalize_stream_result(result, complete=False)
+      await _record_removed_tool_turn_text(
+        _finalize_stream_result(result, complete=False)
+      )
       retained_text = sum(
         len(str(block.get("text") or ""))
         for block in result.content_blocks
@@ -1146,6 +1260,42 @@ class RunnerStreamTurnMixin:
           classify_exc,
         )
         return None
+
+    def _provider_failure_terminal(
+      exc: Exception,
+      credential_failure: ProviderCredentialFailure | None,
+      *,
+      retryable: bool,
+    ) -> str | None:
+      """The terminal a person reads when a provider failure ends the turn.
+
+      None for an error that is not the provider's, which keeps its own text,
+      and for a usage limit or a denied credential, which end through the
+      ``model_fallback`` notice in that notice's words. The provider's text
+      stays in the log line beside this.
+      """
+      if credential_failure is not None and credential_failure.kind != "transport":
+        return None
+      declared = getattr(exc, "transient", None)
+      if not (
+        retryable
+        or credential_failure is not None
+        or isinstance(declared, bool)
+        or provider_error_status(exc) is not None
+      ):
+        return None
+      return provider_failure_error(
+        exc,
+        model_label=str(_model_ref(self._capability_execution)["label"]),
+        transient=retryable or declared is True or credential_failure is not None,
+        attempts=attempt + 1,
+        # The session's context builder replays its durable log into the next
+        # request; without one a later message starts from what its caller sends.
+        work_retained=(
+          getattr(self, "_role", None) == "writer"
+          and getattr(self, "_context_builder", None) is not None
+        ),
+      )
 
     async def _rotate_credential(
       credential_failure: ProviderCredentialFailure,
@@ -1267,7 +1417,10 @@ class RunnerStreamTurnMixin:
         # sees it. The turn ends with the breached ceiling named.
         logger.error("[%s] Turn %d refused before the provider call: %s", self._sid, turn_count, blocked)
         return await self._finish_failed_stream_turn(client, str(blocked))
-      params, advertised_tool_names = _make_params()
+      _raise_if_stopped()
+      params, advertised_tool_names, sent_messages, tail_base = _make_params()
+      await _record_request_messages(params, sent_messages, tail_base, attempt)
+      _raise_if_stopped()
       result = _runner_attr(self, "StreamTurnResult", StreamTurnResult)()
       result.advertised_tool_names = advertised_tool_names
       for diagnostic_key in PROVIDER_DIAGNOSTIC_KEYS:
@@ -1394,7 +1547,11 @@ class RunnerStreamTurnMixin:
           return await self._finish_failed_stream_turn(client, guard_error)
 
         credential_failure = _credential_failure_for(exc)
-        if credential_failure is not None:
+        classified_failure = (exc, credential_failure)
+        if credential_failure is not None and (
+          credential_failure.kind != "transport"
+          or (not self._disconnected and transient_retries < stream_retry_max)
+        ):
           if not self._disconnected and result.full_text:
             formatted_exc = _runner_attr(self, "_format_exc", _format_exc)(exc)
             return await _preserve_partial(error_with_provider_projection(formatted_exc, exc))
@@ -1424,7 +1581,6 @@ class RunnerStreamTurnMixin:
             "rate_limit": "usage_limit",
             "auth": "credential_denied",
             "billing": "credential_denied",
-            "transport": "provider_outage",
           }
           hop_reason = _exhausted_pool_reason.get(credential_failure.kind)
           if hop_reason is not None:
@@ -1472,7 +1628,7 @@ class RunnerStreamTurnMixin:
             formatted_error=formatted_exc,
             is_context_length=True,
           )
-        if not self._provider.is_retryable_error(exc):
+        if not (self._provider.is_retryable_error(exc) or isinstance(exc, ToolInputError)):
           ref = _model_ref(self._capability_execution)
           expired_error = credential_expired_terminal_error(
             exc,
@@ -1482,6 +1638,10 @@ class RunnerStreamTurnMixin:
           if expired_error is not None:
             logged_exc = expired_error
             event_error = expired_error
+          else:
+            event_error = _provider_failure_terminal(
+              exc, credential_failure, retryable=False,
+            ) or event_error
           logger.error(
             "[%s] Stream error on turn %d after %.1fs (non-retryable): %s",
             self._sid,
@@ -1519,7 +1679,11 @@ class RunnerStreamTurnMixin:
           await _emit_stream_retry(attempt, attempt_start_mono, event_error)
           transient_retries += 1
           continue
-        if credential_failure is None and not self._disconnected:
+        if (
+          not self._disconnected
+          and not isinstance(exc, ToolInputError)
+          and (credential_failure is None or credential_failure.kind == "transport")
+        ):
           # The provider is still failing after this request's retry budget:
           # the next chain entry gets the remaining attempt. A disconnected
           # client takes today's path below, which bills the partial usage.
@@ -1610,7 +1774,7 @@ class RunnerStreamTurnMixin:
             )
           return await self._finish_failed_stream_turn(client, guard_error)
         usage_totals["capability_bind"] = self._capability_execution.bind.to_json()
-        _finalize_stream_result(result)
+        await _record_removed_tool_turn_text(_finalize_stream_result(result))
         return client, result
 
     if stream_error is not None:
@@ -1637,5 +1801,17 @@ class RunnerStreamTurnMixin:
         stream_retry_max,
         logged_exc,
       )
-      return await self._finish_failed_stream_turn(client, event_error)
+      return await self._finish_failed_stream_turn(
+        client,
+        _provider_failure_terminal(
+          stream_error,
+          classified_failure[1]
+          if classified_failure is not None and classified_failure[0] is stream_error
+          else None,
+          retryable=(
+            self._provider.is_retryable_error(stream_error)
+            or isinstance(stream_error, ToolInputError)
+          ),
+        ) or event_error,
+      )
     return None

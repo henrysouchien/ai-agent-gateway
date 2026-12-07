@@ -879,7 +879,7 @@ class TaskEntry:
 
   @property
   def completed(self) -> bool:
-    return self.state in _TERMINAL_STATES
+    return self.state in TERMINAL_TASK_STATES
 
 
 @dataclass
@@ -1060,11 +1060,19 @@ class TaskLifecycleListener(Protocol):
     ...
 
 
-_TERMINAL_STATES = {TaskState.COMPLETED, TaskState.FAILED, TaskState.KILLED, TaskState.INTERRUPTED}
+# A task in one of these states has ended; every other state is live work.
+TERMINAL_TASK_STATES = frozenset({
+  TaskState.COMPLETED, TaskState.FAILED, TaskState.KILLED, TaskState.INTERRUPTED,
+})
 _ADMISSION_SLOT_STATES = frozenset({TaskState.PENDING, TaskState.RUNNING})
+_DURABLE_COMPLETION_STATES = frozenset({
+  *TERMINAL_TASK_STATES,
+  TaskState.AWAITING_APPROVAL,
+  TaskState.PARKED,
+})
 _ROSTER_NAME_STATES = frozenset({TaskState.RUNNING, TaskState.IDLE, TaskState.PARKED})
 # A park is not terminal, but the owner must learn of it to continue the job.
-_NOTIFYING_STATES = frozenset({*_TERMINAL_STATES, TaskState.PARKED})
+_NOTIFYING_STATES = frozenset({*TERMINAL_TASK_STATES, TaskState.PARKED})
 _IN_FLIGHT_SPAWN_STATES = frozenset({TaskState.PENDING, TaskState.RUNNING})
 
 
@@ -1519,7 +1527,7 @@ class TaskRegistry:
     *,
     exclude_task_id: str | None = None,
   ) -> dict[str, Any]:
-    """Copy observed child facts; replay never establishes complete coverage."""
+    """Copy observed child facts; only a complete replay restores coverage."""
 
     entries = [
       entry for entry in self._tasks.values()
@@ -1608,7 +1616,7 @@ class TaskRegistry:
     while pending:
       registry = pending.pop()
       if any(
-        entry.state not in _TERMINAL_STATES
+        entry.state not in TERMINAL_TASK_STATES
         or entry.completion_finalizer_detached
         or (
           retain_notifications
@@ -1906,7 +1914,7 @@ class TaskRegistry:
     entry = self._tasks.get(task_id)
     if entry is None:
       raise KeyError(f"Unknown task: {task_id}")
-    if entry.state in _TERMINAL_STATES:
+    if entry.state in TERMINAL_TASK_STATES:
       self._prune_completed_owner()
       return entry
     old_state = entry.state
@@ -1915,13 +1923,13 @@ class TaskRegistry:
       entry.result = dict(result)
     if error is not None:
       entry.error = dict(error)
-    if new_state in _TERMINAL_STATES:
+    if new_state in TERMINAL_TASK_STATES:
       entry.completed_at = time.time()
     if new_state in _NOTIFYING_STATES:
       entry.notification_generation += 1
     for listener in self._listeners:
       listener.on_transition(entry, old_state, new_state)
-    if new_state in _TERMINAL_STATES:
+    if new_state in TERMINAL_TASK_STATES:
       self._prune_completed_owner()
     return entry
 
@@ -2254,6 +2262,7 @@ class TaskRegistry:
     # yet. Queue cancellation behind its first step so that it can durably
     # settle even when the parent interrupts immediately after spawning.
     entry.asyncio_task.get_loop().call_soon(entry.asyncio_task.cancel, reason)
+    self._cancel_child_subtree(task_id, termination_intent="cancelled")
     return True
 
   def kill(
@@ -2263,7 +2272,7 @@ class TaskRegistry:
     termination_intent: TerminationIntent = "killed",
   ) -> bool:
     entry = self._tasks.get(task_id)
-    if entry is None or entry.state in _TERMINAL_STATES:
+    if entry is None or entry.state in TERMINAL_TASK_STATES:
       return False
     if termination_intent not in {"cancelled", "killed"}:
       raise ValueError(f"Unsupported termination intent: {termination_intent}")
@@ -2272,9 +2281,87 @@ class TaskRegistry:
     if prior_intent == "cancelled" or prior_intent == termination_intent:
       return False
     entry.termination_intent = termination_intent
+    # Leave initialization_task uncancelled so pre-worker registration settles durably via termination_intent.
     if entry.asyncio_task is not None:
       entry.asyncio_task.cancel()
+    self._cancel_child_subtree(task_id, termination_intent="cancelled")
     return True
+
+  def _cancel_child_subtree(
+    self,
+    task_id: str,
+    *,
+    termination_intent: TerminationIntent = "cancelled",
+  ) -> int:
+    child_registry = self._child_registries.get(task_id)
+    if child_registry is None:
+      return 0
+    return child_registry.cancel_subtree(termination_intent=termination_intent)
+
+  def cancel_subtree(
+    self,
+    *,
+    termination_intent: TerminationIntent = "cancelled",
+  ) -> int:
+    """Cancel every live task in this registry and all of its descendant registries."""
+    cancelled = 0
+    for entry in list(self._tasks.values()):
+      if self.kill(entry.task_id, termination_intent=termination_intent):
+        cancelled += 1
+    for child_registry in list(self._child_registries.values()):
+      cancelled += child_registry.cancel_subtree(termination_intent=termination_intent)
+    return cancelled
+
+  def cancel_ephemeral_child_subtrees(
+    self,
+    *,
+    termination_intent: TerminationIntent = "cancelled",
+  ) -> int:
+    """Cancel child registries owned by foreground (non-background) children of this registry."""
+    cancelled = 0
+    for job_id, child_registry in list(self._child_registries.items()):
+      if job_id not in self._tasks:
+        cancelled += child_registry.cancel_subtree(termination_intent=termination_intent)
+    return cancelled
+
+  def interrupt_by_id_or_name(
+    self,
+    target: str,
+    *,
+    reason: InterruptionReason = "user_interrupted",
+  ) -> tuple[str, bool]:
+    """Interrupt a live background child anywhere in this session's tree by task_id or agent_name."""
+    if not isinstance(target, str) or not target.strip():
+      return target, False
+    direct = self._tasks.get(target)
+    if direct is not None:
+      return direct.task_id, self.interrupt(direct.task_id, reason=reason)
+    roster = self.roster()
+    for job in roster:
+      if job.entry is not None and job.job_id == target:
+        return job.job_id, job.registry.interrupt(job.job_id, reason=reason)
+    superseded = {
+      job.job_id
+      for job in roster
+      if job.job_id in job.registry._superseded_task_ids
+    }
+    running_named = [
+      job
+      for job in roster
+      if job.entry is not None
+      and job.entry.agent_name == target
+      and job.entry.state == TaskState.RUNNING
+      and job.job_id not in superseded
+    ]
+    if len(running_named) > 1:
+      raise RosterAmbiguous(running_named)
+    if len(running_named) == 1:
+      matched = running_named[0]
+      return matched.job_id, matched.registry.interrupt(matched.job_id, reason=reason)
+    found = self.find_on_roster(target)
+    if found is not None and found.entry is not None:
+      return found.job_id, False
+    return target, False
 
   def evict_completed(self, max_age_seconds: float = 300) -> int:
     now = time.time()
@@ -2283,7 +2370,7 @@ class TaskRegistry:
       entry
       for entry in self.list_tasks()
       if (
-        entry.state in _TERMINAL_STATES
+        entry.state in TERMINAL_TASK_STATES
         and entry.notification_delivery_state
         not in _NOTIFICATION_RETRIEVAL_REQUIRED_STATES
         and entry.completed_at is not None
@@ -2316,7 +2403,12 @@ class TaskRegistry:
       reason,
     )
 
-  def load_from_events(self, events: list[dict[str, Any]]) -> None:
+  def load_from_events(
+    self,
+    events: list[dict[str, Any]],
+    *,
+    complete: bool,
+  ) -> None:
     """Rebuild registry from durable task events without firing listeners.
 
     A registration with no durable completion rebuilds ``parked``: it is paid
@@ -2330,6 +2422,15 @@ class TaskRegistry:
     schemas are drained, not migrated; their numeric task-ID suffixes still
     advance the sequence so new registrations never collide with drained
     durable identities.
+
+    ``complete`` is the caller's statement that ``events`` hold every durable
+    task event of the log from its first sequence: no retention cap, erasure
+    cutoff, filter or skipped line cut any. Only such a replay establishes
+    completion coverage ``current`` for this registry's epoch, and only once
+    every event is rebuilt: a registration with no durable completion is then
+    a non-terminal row, so a child the prior epoch left running or parked is
+    observed, not hidden. Any other replay, and one that raises, leaves
+    coverage ``unknown`` and ``count`` null.
     """
     self._completion_coverage = "unknown"
     grouped: dict[str, dict[str, Any]] = {}
@@ -2495,7 +2596,7 @@ class TaskRegistry:
             "code": "invalid_task_result",
             "message": "Agent task completion requires canonical TaskResult",
           }
-        if state in _ADMISSION_SLOT_STATES:
+        if state not in _DURABLE_COMPLETION_STATES:
           state = TaskState.FAILED
           error = {
             "code": "task_result_settlement_mismatch",
@@ -2760,6 +2861,8 @@ class TaskRegistry:
     if max_suffix is not None:
       self._seq = max(self._seq, max_suffix + 1)
     self._auto_evict_completed()
+    if complete:
+      self._completion_coverage = "current"
 
   @property
   def inflight_count(self) -> int:
@@ -2864,7 +2967,7 @@ class TaskRegistry:
       entry
       for entry in self.list_tasks()
       if (
-        entry.state in _TERMINAL_STATES
+        entry.state in TERMINAL_TASK_STATES
         and entry.notification_delivery_state
         not in _NOTIFICATION_RETRIEVAL_REQUIRED_STATES
       )
@@ -2872,6 +2975,22 @@ class TaskRegistry:
     while len(self._tasks) > limit and completed:
       oldest = completed.pop(0)
       self._remove_task(oldest.task_id)
+
+  def mark_task_idle(self, task_id: str) -> bool:
+    """Park a RUNNING team member task in TaskState.IDLE (TEAM-INV-4)."""
+    entry = self._tasks.get(task_id)
+    if entry is None or entry.state != TaskState.RUNNING:
+      return False
+    entry.state = TaskState.IDLE
+    return True
+
+  def wake_task_from_idle(self, task_id: str) -> bool:
+    """Resume a parked IDLE team member task back to TaskState.RUNNING (TEAM-INV-4)."""
+    entry = self._tasks.get(task_id)
+    if entry is None or entry.state != TaskState.IDLE:
+      return False
+    entry.state = TaskState.RUNNING
+    return True
 
   @staticmethod
   def _numeric_suffix(task_id: str) -> int | None:

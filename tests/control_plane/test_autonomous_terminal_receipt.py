@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from agent_gateway.autonomous_launch_envelope import AutonomousControlAuthority
-from agent_gateway.autonomous_runner import AutonomousTask
+from agent_gateway.autonomous_runner import AutonomousRegistry, AutonomousTask
 from model_authority.bind import CapabilityBind
 from agent_gateway.skill_limits import SkillExecutionLimits
 from agent_gateway.control_plane.runs_helpers import (
@@ -119,6 +119,7 @@ def test_terminal_receipt_is_exact_and_carries_stable_result_references(
     "disposition": "completed",
     "exit_code": 0,
     "error": None,
+    "failure_cause": None,
     "terminal_reason": None,
     "completed_at": "2026-07-25T12:00:00Z",
     "log_ref": "/control/runs/bg%2Freceipt%201/logs",
@@ -201,8 +202,7 @@ def test_terminal_receipt_carries_typed_writer_lease_reason(
 def test_run_projection_exposes_exact_failed_receipt_and_nonterminal_none(
   tmp_path: Path,
 ) -> None:
-  failed = _autonomous_run_from_task(
-    _run_record(
+  failed_record = _run_record(
       tmp_path,
       state="failed",
       completed_at=1784980800,
@@ -216,8 +216,10 @@ def test_run_projection_exposes_exact_failed_receipt_and_nonterminal_none(
           "output_memory_file": None,
         }
       ],
-    )
   )
+  registry = AutonomousRegistry(api_dir=tmp_path / "api", log_dir=tmp_path / "autonomous")
+  registry._tasks[failed_record.task_id] = failed_record
+  failed = _autonomous_run_from_task(failed_record, registry=registry, pending_approval_refs=[])
 
   assert failed.exit_code == 75
   assert failed.error == "provider unavailable"
@@ -227,6 +229,7 @@ def test_run_projection_exposes_exact_failed_receipt_and_nonterminal_none(
     "disposition": "failed",
     "exit_code": 75,
     "error": "provider unavailable",
+    "failure_cause": None,
     "terminal_reason": None,
     "completed_at": "2026-07-25T12:00:00Z",
     "log_ref": "/control/runs/bg_1/logs",
@@ -244,18 +247,181 @@ def test_run_projection_exposes_exact_failed_receipt_and_nonterminal_none(
     ],
   }
 
-  running = _autonomous_run_from_task(
-    _run_record(
+  running_record = _run_record(
       tmp_path,
       state="running",
       completed_at=None,
       exit_code=None,
       error=None,
-    )
   )
+  registry._tasks[running_record.task_id] = running_record
+  running = _autonomous_run_from_task(running_record, registry=registry, pending_approval_refs=[])
   assert running.terminal_receipt is None
   assert running.exit_code is None
   assert running.error is None
+
+
+def test_failed_terminal_receipt_retains_typed_fms_failure_cause(
+  tmp_path: Path,
+) -> None:
+  record = _run_record(
+    tmp_path,
+    state="failed",
+    completed_at=1784980800,
+    exit_code=1,
+    error="artifact_id: needs the id of the comparative-analysis artifact",
+    events=[
+      {
+        "type": "skill_result_captured",
+        "skill_run_id": "39ff5cd3aadd3afb57cf2cebe2c7f4d8",
+        "fms_results": [
+          {
+            "tool_name": "fms_comps_note",
+            "status": "error",
+            "error_type": "prerequisite_missing",
+            "invariant": "comparative_analysis_artifact_required",
+            "message": "artifact_id: needs the id of the comparative-analysis artifact",
+            "next_call": {
+              "tool": "list_skill_artifacts",
+              "args": {"ticker": "CRM"},
+            },
+          }
+        ],
+      }
+    ],
+  )
+  receipt = _autonomous_terminal_receipt(record, state="failed", events=record.event_lines or [])
+  assert receipt is not None
+  assert receipt.failure_cause is not None
+  assert receipt.failure_cause.model_dump() == {
+    "tool_name": "fms_comps_note",
+    "code": "prerequisite_missing",
+    "invariant": "comparative_analysis_artifact_required",
+    "message": "artifact_id: needs the id of the comparative-analysis artifact",
+    "next_call": {
+      "tool": "list_skill_artifacts",
+      "args": {"ticker": "CRM"},
+    },
+  }
+
+
+def test_task_mode_incompatible_context_refusal_names_context_field() -> None:
+  import pytest
+  from agent_gateway.autonomous_launch_envelope import AutonomousLaunchWorkload
+
+  with pytest.raises(ValueError) as exc_info:
+    AutonomousLaunchWorkload(
+      profile="analyst",
+      mode="task",
+      task="Run analysis",
+      skill=None,
+      pack=None,
+      context='{"mode":"dev"}',
+      ticker=None,
+      research_file_id=None,
+      dev_mode=False,
+      deliver=False,
+    )
+  message = str(exc_info.value)
+  assert "autonomous launch workload fields are incompatible with its mode" in message
+  assert "mode='task'" in message
+  assert "context" in message
+
+
+def test_emit_approval_decided_never_precedes_vote_commit_timestamp() -> None:
+  from datetime import UTC, datetime
+  from agent_gateway.tool_dispatcher_audit import emit_approval_decided
+
+  class _EventLog:
+    def __init__(self) -> None:
+      self.events: list[dict[str, object]] = []
+
+    def append(self, event: dict[str, object]) -> None:
+      self.events.append(event)
+
+  log = _EventLog()
+  vote_time = datetime(2026, 11, 4, 16, 58, 20, tzinfo=UTC)
+  # Skewed local clock 5s earlier than vote_decided_at -> clamped to vote_time.
+  emitted_skewed = emit_approval_decided(
+    log,
+    "call-1",
+    "code_execute",
+    outcome="approved",
+    decision_source="durable_approved_binding",
+    allow_tool_type_applied=False,
+    approval_id="appr-1",
+    vote_decided_at=vote_time,
+    time_fn=lambda: vote_time.timestamp() - 5.0,
+  )
+  assert emitted_skewed is not None
+  assert emitted_skewed["ts"] == vote_time.timestamp()
+
+  # Normal continuation 15s after vote_decided_at -> preserves later delivery time (>= vote_time).
+  emitted_later = emit_approval_decided(
+    log,
+    "call-2",
+    "code_execute",
+    outcome="approved",
+    decision_source="durable_approved_binding",
+    allow_tool_type_applied=False,
+    approval_id="appr-2",
+    vote_decided_at=vote_time,
+    time_fn=lambda: vote_time.timestamp() + 15.0,
+  )
+  assert emitted_later is not None
+  assert emitted_later["ts"] == vote_time.timestamp() + 15.0
+  assert emitted_later["ts"] >= vote_time.timestamp()
+
+
+def test_tool_dispatcher_emit_approval_decided_wires_request_vote_decided_at(
+  monkeypatch,
+) -> None:
+  from dataclasses import replace
+  from datetime import UTC, datetime
+  from agent_gateway import tool_dispatcher as td_mod
+  from agent_gateway.approval_policy import RunContext, build_approval_request
+  from agent_gateway.event_log import EventLog
+  from agent_gateway.mcp_client import McpClientManager
+  from agent_gateway.registry_scope import NoRegistryScope
+  from agent_gateway.tool_dispatcher import ToolDispatcher
+  from gateway_test_support.autonomous_launch_test_support import _bind
+
+  vote_time = datetime(2026, 11, 4, 17, 0, 10, tzinfo=UTC)
+  run_ctx = RunContext(
+    user_id="42", request_id="run-1", session_id="bg_1", registry_scope=NoRegistryScope(),
+  )
+  req = replace(
+    build_approval_request(
+      tool_call_id="call-disp",
+      tool_name="code_execute",
+      tool_class="irreversible",
+      tool_args_redacted={},
+      args_hash="h",
+      state="approved",
+      run_context=run_ctx,
+    ),
+    decided_at=vote_time,
+  )
+  events = EventLog()
+  dispatcher = ToolDispatcher(
+    capability_bind=_bind(),
+    mcp_client=McpClientManager(config_path=None),
+    event_log=events,
+    role="owner",
+    run_context=run_ctx,
+  )
+  monkeypatch.setattr(td_mod.time, "time", lambda: vote_time.timestamp() - 3.0)
+  emitted = dispatcher._emit_approval_decided(
+    "call-disp",
+    "code_execute",
+    outcome="approved",
+    decision_source="durable_approved_binding",
+    allow_tool_type_applied=False,
+    request=req,
+  )
+  assert emitted is not None
+  assert emitted["ts"] == vote_time.timestamp()
+
 
 
 def test_result_references_ignore_uncaptured_and_malformed_values() -> None:

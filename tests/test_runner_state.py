@@ -1,5 +1,4 @@
 import asyncio
-import hashlib
 from types import SimpleNamespace
 
 import pytest
@@ -133,6 +132,7 @@ def test_user_turn_message_shapes_text_content() -> None:
   assert user_turn_message("continue") == {
     "role": "user",
     "content": "continue",
+    "origin": "runner",
   }
 
 
@@ -144,6 +144,7 @@ def test_user_turn_message_shapes_list_content_without_copying() -> None:
   assert message == {
     "role": "user",
     "content": content,
+    "origin": "runner",
   }
   assert message["content"] is content
 
@@ -152,26 +153,29 @@ def test_background_tasks_completed_user_message_shapes_reminder() -> None:
   assert background_tasks_completed_user_message() == {
     "role": "user",
     "content": (
-      "[System: New background-task notifications are included above. Use those "
+      "[System: New background-task notifications are included below. Use those "
       "outcomes directly. Each notification includes its complete payload or "
       "explicitly marks an omission. Do not call get_background_result for tasks "
       "from this run unless a notification explicitly says its payload was omitted.]"
     ),
+    "origin": "runner",
   }
 
 
-def test_turn_reminder_state_keeps_background_and_notification_reminders_apart() -> None:
+def test_turn_reminder_state_keeps_the_policy_apart_from_what_changes_per_request() -> None:
   state = turn_reminder_state(
     "background",
-    "notification",
+    trust_policy="policy",
+    notifications="notification",
     pending_notification_count=4,
     max_notifications_per_turn=2,
   )
 
-  # The background line rides the request tail; the notification block is the
-  # system prompt's.
+  # The policy is the system prompt's; the background line and the queued
+  # notifications ride the request tail.
+  assert state.trust_policy == "policy"
   assert state.text == "background"
-  assert state.notification_reminder == "notification"
+  assert state.notifications == "notification"
   assert state.peeked_notification_count == 2
   assert state.delivered == ()
 
@@ -184,7 +188,8 @@ def test_turn_reminder_state_carries_the_delivered_notification_objects() -> Non
 
   state = turn_reminder_state(
     "background",
-    "notification",
+    trust_policy="policy",
+    notifications="notification",
     pending_notification_count=4,
     max_notifications_per_turn=2,
     delivered=[first, second],
@@ -198,66 +203,26 @@ def test_turn_reminder_state_carries_the_delivered_notification_objects() -> Non
   assert len(state.delivered) == state.peeked_notification_count
 
 
-def test_turn_reminder_state_preserves_single_reminders_and_empty_state() -> None:
-  assert turn_reminder_state(
-    "background",
-    "",
-    pending_notification_count=4,
-    max_notifications_per_turn=2,
-  ).text == "background"
-  assert turn_reminder_state(
-    "background",
-    "",
-    pending_notification_count=4,
-    max_notifications_per_turn=2,
-  ).peeked_notification_count == 0
-  assert turn_reminder_state(
-    "",
-    "notification",
-    pending_notification_count=1,
-    max_notifications_per_turn=5,
-  ).notification_reminder == "notification"
-  assert turn_reminder_state(
-    "",
-    "notification",
-    pending_notification_count=1,
-    max_notifications_per_turn=5,
-  ).text == ""
-  assert turn_reminder_state(
-    "",
-    "",
-    pending_notification_count=1,
-    max_notifications_per_turn=5,
-  ).text == ""
-  assert turn_reminder_state(
-    "background",
-    "",
-    pending_notification_count=4,
-    max_notifications_per_turn=2,
-  ).delivered == ()
-
-
-def test_turn_reminder_state_carries_the_record_reminder_apart_from_text() -> None:
-  from agent_gateway.runner_state import record_reminder_hash
-
+def test_turn_reminder_state_counts_no_notification_when_none_is_rendered() -> None:
+  # The resident policy alone renders no notification, whatever is queued.
   state = turn_reminder_state(
     "background",
-    "",
-    pending_notification_count=0,
+    trust_policy="policy",
+    notifications="",
+    pending_notification_count=4,
     max_notifications_per_turn=2,
-    record_reminder="[Run record — calls: 1 ok]",
   )
-  # The record is the request tail's last reminder, after `text`'s parts, so
-  # it travels separately from `text`.
+
   assert state.text == "background"
-  assert state.record_reminder == "[Run record — calls: 1 ok]"
-  assert record_reminder_hash(state.record_reminder) == (
-    "sha256:" + hashlib.sha256(b"[Run record \xe2\x80\x94 calls: 1 ok]").hexdigest()
-  )
-  assert record_reminder_hash("") is None
+  assert state.peeked_notification_count == 0
+  assert state.delivered == ()
   assert turn_reminder_state(
-    "", "", pending_notification_count=0, max_notifications_per_turn=2,
-  ).record_reminder == ""
+    "",
+    trust_policy="",
+    notifications="notification",
+    pending_notification_count=1,
+    max_notifications_per_turn=5,
+  ).peeked_notification_count == 1
 
 
 def test_completed_assistant_content_blocks_filters_tool_use_blocks() -> None:
@@ -344,7 +309,7 @@ def test_no_tool_use_turn_outcome_max_tokens_continues_with_guard_and_nudge() ->
       "model": "model-1",
       "stop_reason": "max_tokens",
     },
-    {"role": "user", "content": "continue please"},
+    {"role": "user", "content": "continue please", "origin": "runner"},
   ]
 
 
@@ -372,15 +337,7 @@ def test_no_tool_use_turn_outcome_continues_for_pending_notifications() -> None:
       "model": "model-1",
       "stop_reason": "end_turn",
     },
-    {
-      "role": "user",
-      "content": (
-        "[System: New background-task notifications are included above. Use those "
-        "outcomes directly. Each notification includes its complete payload or "
-        "explicitly marks an omission. Do not call get_background_result for tasks "
-        "from this run unless a notification explicitly says its payload was omitted.]"
-      ),
-    },
+    background_tasks_completed_user_message(),
   ]
 
 

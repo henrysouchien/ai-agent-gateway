@@ -17,8 +17,10 @@ identity intact.
 from __future__ import annotations
 
 import datetime
+import hashlib
+from pathlib import Path
 import uuid
-from typing import Any
+from typing import Any, Callable
 
 from .admission import MessageOwners, MessageRequest, ParentContext, Refusal, admit
 from .job_caller import CallerContext, JobScope, JobScopedHandler
@@ -31,10 +33,12 @@ from .task_registry import (
   is_canonical_handle_ref,
   job_output_handles,
 )
+from .tool_result_spill import SpillSink, write_spill_set
 
 
-PARENT_MESSAGE_MAX_CHARS = 12_000
-PARENT_MESSAGE_MAX_BYTES = 32 * 1024
+PARENT_MESSAGE_SPILL_THRESHOLD_CHARS = 12_000
+PARENT_MESSAGE_MAX_CHARS = 64_000
+PARENT_MESSAGE_MAX_BYTES = 256 * 1024
 PARENT_MESSAGE_ID_MAX_CHARS = 512
 PARENT_MESSAGE_ID_MAX_BYTES = 512
 
@@ -43,12 +47,16 @@ def _message_result(
   message: ParentMessage,
   *,
   task_id: str,
+  spill_metadata: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-  return {
+  payload: dict[str, Any] = {
     "status": "accepted" if message.sent_seq is not None else "queued",
     "task_id": task_id,
     "message_id": message.message_id,
   }
+  if spill_metadata:
+    payload.update(spill_metadata)
+  return payload
 
 
 def _invalid_message(message: Any) -> dict[str, Any] | None:
@@ -57,13 +65,119 @@ def _invalid_message(message: Any) -> dict[str, Any] | None:
       "code": "invalid_input",
       "message": "message must be canonical non-empty text",
     }
-  if (
-    len(message) > PARENT_MESSAGE_MAX_CHARS
-    or len(message.encode("utf-8")) > PARENT_MESSAGE_MAX_BYTES
-  ):
-    return {"code": "invalid_input", "message": "message is too long"}
   return None
 
+
+def _compact_head_tail(
+  message: str,
+  *,
+  max_chars: int,
+  notice: str,
+) -> str:
+  """Build a deterministic head+tail preview fitting within ``max_chars``."""
+  available = max(64, max_chars - len(notice) - 4)
+  head_len = available // 2
+  tail_len = available - head_len
+  head = message[:head_len].rstrip()
+  tail = message[-tail_len:].lstrip() if tail_len > 0 else ""
+  compacted = f"{head}\n{notice}\n{tail}".strip()
+  return compacted
+
+
+def _prepare_message_body(
+  message: str,
+  *,
+  runner: Any = None,
+  spill_sink: SpillSink | None = None,
+  spill_dir: str | Path | None = None,
+  spill_callback: Callable[[str, str], str] | None = None,
+) -> tuple[str, dict[str, Any] | None]:
+  """Spill or head+tail compact oversized steering messages instead of failing."""
+  encoded_len = len(message.encode("utf-8"))
+  if (
+    len(message) <= PARENT_MESSAGE_SPILL_THRESHOLD_CHARS
+    and encoded_len <= PARENT_MESSAGE_MAX_BYTES
+  ):
+    return message, None
+
+  digest = hashlib.sha256(message.encode("utf-8")).hexdigest()[:16]
+  resolved_sink = spill_sink
+  if resolved_sink is None and runner is not None:
+    candidate_sink = getattr(runner, "_spill_dir_provider", None)
+    if isinstance(candidate_sink, SpillSink):
+      resolved_sink = candidate_sink
+
+  spill_path: str | None = None
+  spill_ref: str | None = None
+  if spill_callback is not None:
+    try:
+      spill_path = str(spill_callback(message, digest))
+    except Exception:
+      spill_path = None
+  elif spill_dir is not None:
+    try:
+      target_dir = Path(spill_dir)
+      target_dir.mkdir(parents=True, exist_ok=True)
+      target_file = target_dir / f"parent_message_{digest}.txt"
+      if not target_file.exists():
+        target_file.write_text(message, encoding="utf-8")
+      spill_path = str(target_file)
+    except OSError:
+      spill_path = None
+  elif resolved_sink is not None:
+    try:
+      publication = write_spill_set(
+        sink=resolved_sink,
+        tool_name="parent_message",
+        tool_use_id=digest,
+        content=message,
+        model_max_chars=PARENT_MESSAGE_SPILL_THRESHOLD_CHARS,
+      )
+      spill_path = publication.abspath
+      spill_ref = publication.spill_ref
+    except Exception:
+      spill_path = None
+      spill_ref = None
+
+  if spill_path is not None or spill_ref is not None:
+    ref_label = spill_ref or spill_path
+    notice = (
+      f"[parent message spilled: full {len(message)} chars ({encoded_len} bytes) "
+      f"saved at {ref_label}]"
+    )
+    preview = _compact_head_tail(
+      message,
+      max_chars=PARENT_MESSAGE_SPILL_THRESHOLD_CHARS,
+      notice=notice,
+    )
+    meta: dict[str, Any] = {
+      "spilled": True,
+      "original_chars": len(message),
+    }
+    if spill_path is not None:
+      meta["spill_path"] = spill_path
+    if spill_ref is not None:
+      meta["spill_ref"] = spill_ref
+    return preview, meta
+
+  # No spill target configured: allow inline up to PARENT_MESSAGE_MAX_CHARS (64k chars).
+  if len(message) <= PARENT_MESSAGE_MAX_CHARS and encoded_len <= PARENT_MESSAGE_MAX_BYTES:
+    return message, None
+
+  # Above inline ceiling without a spill target: deterministic head+tail compaction.
+  max_chars = PARENT_MESSAGE_MAX_CHARS
+  notice = (
+    f"[parent message compacted: omitted middle of {len(message)} chars "
+    f"({encoded_len} bytes); inline limit {PARENT_MESSAGE_MAX_CHARS} chars]"
+  )
+  compacted = _compact_head_tail(message, max_chars=max_chars, notice=notice)
+  while len(compacted.encode("utf-8")) > PARENT_MESSAGE_MAX_BYTES and max_chars > 256:
+    max_chars = max(256, max_chars // 2)
+    compacted = _compact_head_tail(message, max_chars=max_chars, notice=notice)
+  return compacted, {
+    "compacted": True,
+    "original_chars": len(message),
+  }
 
 def _canonical_message_id(message_id: Any) -> bool:
   return (
@@ -166,6 +280,7 @@ async def _accept_on_entry(
   *,
   entry: Any,
   candidate: ParentMessage,
+  spill_metadata: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
   """Accept one message for a registered job under its completion lock.
 
@@ -197,7 +312,7 @@ async def _accept_on_entry(
       if not entry.completed and message_id not in entry.delivered_messages:
         await entry.message_inbox.put(existing)
         entry.delivered_messages.add(message_id)
-      return _message_result(existing, task_id=entry.task_id), None
+      return _message_result(existing, task_id=entry.task_id, spill_metadata=spill_metadata), None
     if message_id in entry.delivered_messages:
       return None, {
         "code": "message_integrity_error",
@@ -236,7 +351,7 @@ async def _accept_on_entry(
         entry.accepted_parent_messages.pop(message_id, None)
       raise
     entry.delivered_messages.add(message_id)
-    return _message_result(accepted, task_id=entry.task_id), None
+    return _message_result(accepted, task_id=entry.task_id, spill_metadata=spill_metadata), None
 
 
 def _durable_message_fields(runner: Any, candidate: ParentMessage) -> dict[str, Any]:
@@ -278,6 +393,7 @@ async def _accept_on_root(
   registry: TaskRegistry,
   root_job_id: str,
   candidate: ParentMessage,
+  spill_metadata: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
   """Accept one message for the tree root, which has no task entry."""
 
@@ -315,7 +431,7 @@ async def _accept_on_root(
     accepted = _with_seq(candidate, task_id=root_job_id, sent_seq=sent_seq)
     registry.accepted_owner_messages[message_id] = accepted
     inbox.put_nowait(accepted)
-    return _message_result(accepted, task_id=root_job_id), None
+    return _message_result(accepted, task_id=root_job_id, spill_metadata=spill_metadata), None
 
 
 async def enqueue_parent_message(
@@ -324,6 +440,9 @@ async def enqueue_parent_message(
   task_id: str,
   message: str,
   message_id: str | None = None,
+  spill_sink: SpillSink | None = None,
+  spill_dir: str | Path | None = None,
+  spill_callback: Callable[[str, str], str] | None = None,
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
   """Accept one parent steer for a task in ``runner``'s own registry.
 
@@ -345,14 +464,22 @@ async def enqueue_parent_message(
       "code": "invalid_input",
       "message": "message_id must be bounded canonical non-empty text",
     }
+  prepared_message, spill_metadata = _prepare_message_body(
+    message,
+    runner=runner,
+    spill_sink=spill_sink,
+    spill_dir=spill_dir,
+    spill_callback=spill_callback,
+  )
   return await _accept_on_entry(
     runner,
     entry=entry,
     candidate=ParentMessage(
       message_id=message_id or str(uuid.uuid4()),
-      text=message,
+      text=prepared_message,
       sent_at=datetime.datetime.now(datetime.UTC).timestamp(),
     ),
+    spill_metadata=spill_metadata,
   )
 
 
@@ -364,6 +491,9 @@ async def send_job_message(
   message: str,
   handle_refs: tuple[str, ...] = (),
   message_id: str | None = None,
+  spill_sink: SpillSink | None = None,
+  spill_dir: str | Path | None = None,
+  spill_callback: Callable[[str, str], str] | None = None,
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
   """Admit and deliver one job-to-job message (design §3.1 MessageRequest)."""
 
@@ -405,11 +535,18 @@ async def send_job_message(
     if durable_log is not None
     else frozenset()
   )
+  prepared_message, spill_metadata = _prepare_message_body(
+    message,
+    runner=runner,
+    spill_sink=spill_sink,
+    spill_dir=spill_dir,
+    spill_callback=spill_callback,
+  )
   admitted = admit(
     MessageRequest(
       from_job_id=sender.job_id,
       to_job_id=recipient.job_id,
-      body=message,
+      body=prepared_message,
       handle_refs=handle_refs,
     ),
     sender,
@@ -424,7 +561,7 @@ async def send_job_message(
 
   candidate = ParentMessage(
     message_id=message_id or str(uuid.uuid4()),
-    text=message,
+    text=prepared_message,
     sent_at=datetime.datetime.now(datetime.UTC).timestamp(),
     sender_job_id=sender.job_id,
     handle_refs=handle_refs,
@@ -438,9 +575,14 @@ async def send_job_message(
       registry=recipient.registry,
       root_job_id=recipient.job_id,
       candidate=candidate,
+      spill_metadata=spill_metadata,
     )
-  return await _accept_on_entry(runner, entry=recipient.entry, candidate=candidate)
-
+  return await _accept_on_entry(
+    runner,
+    entry=recipient.entry,
+    candidate=candidate,
+    spill_metadata=spill_metadata,
+  )
 
 def _parse_handle_refs(raw: Any) -> tuple[str, ...] | None:
   if raw is None:
@@ -463,12 +605,16 @@ def make_send_message_handler(
   """
 
   return JobScopedHandler(
-    lambda scope: _send_message_handler(runner_ref, scope.caller),
+    lambda scope: _send_message_handler(runner_ref, scope.caller, scope.spill_sink),
     JobScope(caller=caller, spill_sink=lambda: None),
   )
 
 
-def _send_message_handler(runner_ref: list[Any], caller: CallerContext):
+def _send_message_handler(
+  runner_ref: list[Any],
+  caller: CallerContext,
+  spill_sink_provider: Callable[[], Any] | None = None,
+):
   async def _handle_send_message(tool_input: dict[str, Any], **kwargs: Any):
     runner = runner_ref[0]
     if runner is None:
@@ -506,6 +652,7 @@ def _send_message_handler(runner_ref: list[Any], caller: CallerContext):
         "code": "message_control_identity_invalid",
         "message": "send_message requires bounded trusted tool-call identity",
       }
+    scoped_sink = spill_sink_provider() if spill_sink_provider is not None else None
     return await send_job_message(
       runner,
       sender=sender,
@@ -517,16 +664,17 @@ def _send_message_handler(runner_ref: list[Any], caller: CallerContext):
         if trusted_message_id is not None
         else tool_input.get("message_id")
       ),
+      spill_sink=scoped_sink if isinstance(scoped_sink, SpillSink) else None,
     )
-
   return _handle_send_message
 
 
 __all__ = [
-  "PARENT_MESSAGE_MAX_BYTES",
-  "PARENT_MESSAGE_MAX_CHARS",
   "PARENT_MESSAGE_ID_MAX_BYTES",
   "PARENT_MESSAGE_ID_MAX_CHARS",
+  "PARENT_MESSAGE_MAX_BYTES",
+  "PARENT_MESSAGE_MAX_CHARS",
+  "PARENT_MESSAGE_SPILL_THRESHOLD_CHARS",
   "enqueue_parent_message",
   "make_send_message_handler",
   "send_job_message",

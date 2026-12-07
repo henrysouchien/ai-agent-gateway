@@ -130,6 +130,12 @@ class Store:
   async def get(self, approval_id: str) -> Any:
     return self.request if approval_id == "approval-1" else None
 
+  async def get_for_run(self, approval_id: str, *, owner_user_id: str, request_id: str) -> Any:
+    request = await self.get(approval_id)
+    if request is None or (request.user_id, request.request_id) != (owner_user_id, request_id):
+      return None
+    return request
+
   async def acknowledge_autonomous_approval_delivery(
     self,
     approval_id: str,

@@ -26,7 +26,10 @@ from agent_workflow_contracts import (
   TaskResultProvenance,
   sha256_digest,
 )
-from agent_gateway.skill_result_events import build_skill_result_captured_event
+from agent_gateway.skill_result_events import (
+  build_skill_result_captured_event,
+  extract_last_failed_door_answer,
+)
 from agent_gateway.sub_agent_result_contract import (
   FinalNarrativeArtifactReference,
   build_task_result,
@@ -312,6 +315,105 @@ def test_skill_result_event_authoritative_path_accepted_door_supersedes_refusal(
   assert event["error"] is None
 
 
+_REFUSED_TERMINAL_DOOR = {
+  "type": "tool_call_complete",
+  "tool_name": "fms_persist_scenario_set",
+  "result": {
+    "status": "error",
+    "subcommand": "persist_scenario_set",
+    "mutation_mode": "model_writer",
+    "error": {
+      "type": "INVALID_JUDGMENT",
+      "message": "judgment must be an object",
+      "recoverable": True,
+    },
+  },
+}
+_STAGED_TERMINAL_DOOR = {
+  "type": "tool_call_complete",
+  "tool_name": "fms_persist_scenario_set",
+  "result": {
+    "status": "staged",
+    "subcommand": "persist_scenario_set",
+    "mutation_mode": "model_writer",
+    "proposal_id": "proposal-1",
+  },
+}
+
+
+def _cell(*door_completions: dict[str, Any]) -> dict[str, Any]:
+  """A ``code_execute`` completion whose ledger kept these door completions."""
+
+  return {
+    "type": "tool_call_complete",
+    "tool_name": "code_execute",
+    "result": {
+      "return_code": 0,
+      "nested_calls": [
+        {"operation": completion["tool_name"], "completion": completion}
+        for completion in door_completions
+      ],
+    },
+  }
+
+
+def test_skill_result_event_door_accepted_in_a_cell_supersedes_a_direct_refusal() -> None:
+  # MSCI work-up, 2026-11-19: the stage's door refused a direct call and then
+  # accepted the call a code cell made. The capture read only the refusal, so
+  # a staged proposal was recorded blocked and the stages behind it pruned.
+  event = _event_for_entries([_REFUSED_TERMINAL_DOOR, _cell(_STAGED_TERMINAL_DOOR)])
+
+  assert event["exit_code"] == 0
+  assert event["outcome"] == "success"
+  assert event["status"] == "not_assessed"
+  assert event["error"] is None
+  assert [item["status"] for item in event["fms_results"]] == ["error", "staged"]
+  assert event["fms_results"][-1] == {
+    **_STAGED_TERMINAL_DOOR["result"],
+    "tool_name": "fms_persist_scenario_set",
+  }
+  assert event["proposal_ids"] == ["proposal-1"]
+  assert event["last_failed_door_answer"] is None
+
+
+def test_skill_result_event_direct_refusal_after_a_door_accepted_in_a_cell_decides() -> None:
+  event = _event_for_entries([_cell(_STAGED_TERMINAL_DOOR), _REFUSED_TERMINAL_DOOR])
+
+  assert event["exit_code"] == 1
+  assert event["status"] == "blocked"
+  assert event["error"] == "judgment must be an object"
+  assert [item["status"] for item in event["fms_results"]] == ["staged", "error"]
+  assert event["last_failed_door_answer"]["tool_name"] == "fms_persist_scenario_set"
+
+
+def test_skill_result_event_reads_a_cell_s_doors_in_ledger_order_before_the_cell() -> None:
+  event = _event_for_entries([
+    _cell(_STAGED_TERMINAL_DOOR, _REFUSED_TERMINAL_DOOR),
+    _REFUSED_CONTEXT_DOOR,
+    _cell(_REFUSED_TERMINAL_DOOR, _STAGED_TERMINAL_DOOR),
+  ])
+
+  assert [item["status"] for item in event["fms_results"]] == [
+    "staged", "error", "error", "staged",
+  ]
+  assert event["exit_code"] == 0
+  assert event["last_failed_door_answer"]["tool_name"] == "get_scenario_set_context"
+
+
+def test_skill_result_event_ignores_a_door_answer_inside_an_ordinary_tool_s_result() -> None:
+  # A tool's result is its own data. Only the code cell's ledger is written by
+  # the host, so a lookalike `nested_calls` from any other tool settles nothing.
+  lookalike = {**_cell(_STAGED_TERMINAL_DOOR), "tool_name": "web_fetch"}
+
+  event = _event_for_entries([_REFUSED_TERMINAL_DOOR, lookalike])
+
+  assert event["exit_code"] == 1
+  assert event["status"] == "blocked"
+  assert [item["status"] for item in event["fms_results"]] == ["error"]
+  assert event["proposal_ids"] == []
+  assert event["last_failed_door_answer"]["tool_name"] == "fms_persist_scenario_set"
+
+
 def test_skill_result_event_counts_compactions_from_single_pass_entries() -> None:
   event = build_skill_result_captured_event(
     skill_run_id="skill-run-1",
@@ -456,3 +558,38 @@ def test_awaiting_approval_has_no_terminal_skill_result_event() -> None:
   )
 
   assert event is None
+
+
+def _tool_complete(tool_name: str, result: dict[str, Any]) -> SimpleNamespace:
+  return SimpleNamespace(event={"type": "tool_call_complete", "tool_name": tool_name, "result": result})
+
+
+_REFUSED_ANSWER = {"status": "error", "error_type": "invalid_request", "next_call": None}
+
+
+def test_last_failed_door_answer_is_cleared_by_later_success_of_same_tool() -> None:
+  entries = [_tool_complete("get_filings", _REFUSED_ANSWER), _tool_complete("get_filings", {"status": "ok"})]
+  assert extract_last_failed_door_answer(entries) is None
+
+
+def test_last_failed_door_answer_survives_success_of_another_tool() -> None:
+  entries = [_tool_complete("tool_a", _REFUSED_ANSWER), _tool_complete("tool_b", {"status": "ok"})]
+  assert extract_last_failed_door_answer(entries) == {
+    "tool_name": "tool_a", "code": "invalid_request", "next_call": None,
+  }
+
+
+def test_last_failed_door_answer_names_a_call_that_failed_with_no_result() -> None:
+  failed = SimpleNamespace(event={
+    "type": "tool_call_complete",
+    "tool_name": "fms_propose_fundamental_research",
+    "result": None,
+    "error": {"code": "internal_error", "message": "boom"},
+  })
+  assert extract_last_failed_door_answer([failed]) == {
+    "tool_name": "fms_propose_fundamental_research",
+    "code": "internal_error",
+    "next_call": None,
+  }
+  recovered = [failed, _tool_complete("fms_propose_fundamental_research", {"status": "ok"})]
+  assert extract_last_failed_door_answer(recovered) is None

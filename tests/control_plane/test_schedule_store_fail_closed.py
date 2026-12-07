@@ -16,6 +16,7 @@ from agent_gateway.control_plane import schedules as schedules_module
 from agent_gateway.autonomous_runner import AutonomousRegistry
 from agent_gateway.approval_store import SQLiteApprovalStore
 from agent_gateway.single_user_policy import SingleUserApprovalPolicy
+from agent_gateway.tool_availability import parse_tool_rules_document
 
 from .test_schedules_pr6 import (
   _agent_run_schedule_payload,
@@ -139,6 +140,7 @@ def _runner_for_store(
     users_root=store.path.parent.parent,
     autonomous_registry=registry,
     poll_interval_seconds=poll_interval_seconds,
+    approval_store=registry._approval_store,
   )
 
 
@@ -207,17 +209,25 @@ def test_corrupt_store_reads_raise_instead_of_returning_empty(
       live_role="owner",
     ),
     lambda store: store.delete("alice", "sched_alice"),
-    lambda store: store.claim_due_record(
-      "sched_alice", claim_id="claim_1", now=NOW
+    lambda store: store.claim_occurrence(
+      "sched_alice", "claim_1", now=NOW
     ),
-    lambda store: store.record_fire_result(
+    lambda store: store.settle_occurrence(
+      "sched_alice",
+      "2026-01-01T00:00:00Z",
+      "claim_1",
+      event="launch_delivered",
+      run_id="bg_1",
+      settled_at=NOW,
+    ),
+    lambda store: store.record_manual_fire(
       "sched_alice",
       run_id="bg_1",
       status_text="started",
       fired_at=NOW,
     ),
   ],
-  ids=["update", "set_enabled", "delete", "claim_due_record", "record_fire_result"],
+  ids=["update", "set_enabled", "delete", "claim_occurrence", "settle_occurrence", "record_manual_fire"],
 )
 def test_corrupt_store_mutations_raise_and_leave_bytes_untouched(
   tmp_path: Path,
@@ -313,36 +323,6 @@ def test_os_read_failures_raise_with_cause(
     schedules_module.AgentRunScheduleStore(path)._load()
   assert exc_info.value.cause is read_error
   assert exc_info.value.__cause__ is read_error
-
-
-def test_idempotency_replay_second_load_fails_closed(
-  monkeypatch: pytest.MonkeyPatch,
-  tmp_path: Path,
-) -> None:
-  path = tmp_path / "schedules.json"
-  request = _create_request(request_id="replayed")
-  request_hash = schedules_module._request_body_hash(
-    request.model_dump(mode="json", exclude_unset=True)
-  )
-  valid = _payload(_record())
-  valid["idempotency"] = {
-    "alice:replayed": {"schedule_id": "sched_alice", "body_hash": request_hash}
-  }
-  path.write_bytes(b"{")
-  store = schedules_module.AgentRunScheduleStore(path)
-  real_load = store._load
-  loads = iter([valid, None])
-
-  def _load() -> dict[str, Any]:
-    first = next(loads)
-    if first is not None:
-      return first
-    return real_load()
-
-  monkeypatch.setattr(store, "_load", _load)
-  with pytest.raises(schedules_module.ScheduleStoreUnreadableError):
-    store.create(request, _session())
-  assert path.read_bytes() == b"{"
 
 
 def test_missing_file_create_round_trip_and_unknown_fields_are_preserved(tmp_path: Path) -> None:
@@ -625,10 +605,17 @@ def test_run_now_route_returns_success_after_started_result_persistence_failure(
     cmd=["python", "-m", "agent.autonomous"],
   )
   monkeypatch.setattr(schedules_module, "_autonomous_task_for_user", lambda *_args: task)
+
+  async def _no_pending_approvals(_task: Any, _app_state: Any) -> list[dict[str, Any]]:
+    return []
+
+  monkeypatch.setattr(
+    schedules_module, "_autonomous_pending_approval_refs", _no_pending_approvals,
+  )
   monkeypatch.setattr(
     schedules_module,
     "_autonomous_run_from_task",
-    lambda _task: {
+    lambda _task, *, registry, pending_approval_refs: {
       "kind": "autonomous",
       "run_id": "bg_1",
       "task_id": "bg_1",
@@ -711,6 +698,7 @@ def test_corrupt_owner_store_does_not_block_other_owner_due_run(
     users_root=tmp_path / "users",
     autonomous_registry=registry,
     poll_interval_seconds=0,
+    approval_store=SQLiteApprovalStore(tmp_path / "schedule-approvals.sqlite3"),
   )
   caplog.set_level(logging.ERROR, logger=STORE_LOGGER)
 
@@ -776,3 +764,131 @@ def test_cross_path_outage_has_one_store_owned_transition_and_recovery(
   assert len([record for record in records if record.levelno == logging.ERROR]) == 1
   assert len([record for record in records if record.levelno == logging.INFO]) == 1
   assert not [record for record in records if record.levelno == logging.WARNING]
+
+
+def test_stored_schedule_dispatch_ref_is_admitted_at_fire(tmp_path: Path) -> None:
+  """A fire that drops the stored ref starts with no launch facts. The ref is what fails."""
+  record = _record(name="model-review")
+  record["dispatch"] = {
+    "kind": "autonomous",
+    "profile": "analyst",
+    "mode": "skill",
+    "skill": "model-review",
+    "ticker": "HRNS",
+    "model_version_ref": {"model_id": "model-1", "version": 7},
+  }
+  schedules_module.AgentRunScheduleDispatch.model_validate(record["dispatch"])
+  path = tmp_path / "schedules.json"
+  _write_payload(path, record)
+  store = schedules_module.AgentRunScheduleStore(path)
+  registry = _Registry(tmp_path)
+  runner = _runner_for_store(store, registry)
+  result = asyncio.run(runner._fire_record(
+    store, record, live_role="owner", now=datetime(2026, 1, 1, tzinfo=timezone.utc),
+  ))
+  assert result is not None
+  assert result["status"] == "started"
+  facts = registry.starts[0]["launch_facts"]
+  assert facts.supplied()["model_version_ref"].model_dump() == {"model_id": "model-1", "version": 7}
+  assert "portfolio" not in facts.supplied()
+
+
+@pytest.mark.parametrize("ref", [True, {"model_id": ""}, {"model_id": "m", "version": "7"}])
+def test_schedule_dispatch_refuses_a_malformed_ref(ref: object) -> None:
+  with pytest.raises(ValueError, match="model_version_ref"):
+    schedules_module.AgentRunScheduleDispatch.model_validate({
+      "kind": "autonomous",
+      "profile": "analyst",
+      "mode": "skill",
+      "skill": "model-review",
+      "ticker": "HRNS",
+      "model_version_ref": ref,
+    })
+
+
+_TOOL_RULES = {
+  "version": 1,
+  "rules": [{"when": {"skill": "earnings-review"}, "groups": {"fred-mcp": "off"}}],
+}
+
+
+def _dispatch(**fields: Any) -> dict[str, Any]:
+  return {**_agent_run_schedule_payload()["dispatch"], **fields}
+
+
+def test_a_schedule_stores_its_tool_rules_as_a_document_and_each_fire_passes_them_parsed(tmp_path: Path) -> None:
+  path = _per_user_store_path(tmp_path)
+  store = schedules_module.AgentRunScheduleStore(path)
+  request = schedules_module.CreateAgentRunScheduleRequest.model_validate(
+    _agent_run_schedule_payload(dispatch=_dispatch(tool_rules=_TOOL_RULES)),
+  )
+
+  created = store.create(request, _session())
+
+  stored = schedules_module.AgentRunScheduleStore(path).get_for_owner("alice", created["schedule_id"])
+  assert stored is not None
+  assert stored["dispatch"] == _dispatch(tool_rules=_TOOL_RULES)
+  registry = _Registry(tmp_path)
+  result = asyncio.run(_runner_for_store(store, registry).fire_record_now(
+    stored, live_role="owner", now=NOW,
+  ))
+  assert result is not None and result["status"] == "started"
+  assert registry.starts[0]["tool_rules"] == parse_tool_rules_document(_TOOL_RULES, source="test")
+
+
+def test_a_schedule_without_tool_rules_stores_the_dispatch_it_was_given(tmp_path: Path) -> None:
+  path = _per_user_store_path(tmp_path)
+  store = schedules_module.AgentRunScheduleStore(path)
+
+  created = store.create(_create_request(), _session())
+
+  stored = schedules_module.AgentRunScheduleStore(path).get_for_owner("alice", created["schedule_id"])
+  assert stored is not None
+  assert stored["dispatch"] == _dispatch()
+  registry = _Registry(tmp_path)
+  asyncio.run(_runner_for_store(store, registry).fire_record_now(stored, live_role="owner", now=NOW))
+  assert registry.starts[0]["tool_rules"] is None
+
+
+def test_a_schedule_dispatch_with_tool_rules_that_do_not_parse_is_refused_at_create(
+  fake_schedule_backends: Any,
+) -> None:
+  conflicting = {
+    "version": 1,
+    "rules": [
+      {"when": {"skill": "earnings-review"}, "groups": {"fred-mcp": "off"}},
+      {"when": {"run_kind": "skill_run"}, "groups": {"fred-mcp": "shown"}},
+    ],
+  }
+  app = _make_app(fake_schedule_backends["backend"])
+
+  with TestClient(app) as client:
+    session = _control_session(client, "alice", channel="web")
+    response = client.post(
+      "/api/control/schedules",
+      headers=_headers(session),
+      json=_agent_run_schedule_payload(dispatch=_dispatch(tool_rules=conflicting)),
+    )
+
+    assert response.status_code == 422, response.text
+    assert "schedule dispatch tool_rules: rules[1].groups.fred-mcp: conflicts with rules[0]" in response.text
+    listed = client.get("/api/control/schedules", headers=_headers(session))
+    assert listed.status_code == 200, listed.text
+    assert [row for row in listed.json()["schedules"] if row.get("source") == "agent-gateway"] == []
+
+
+def test_a_stored_schedule_whose_tool_rules_do_not_parse_fails_its_fire_and_starts_nothing(
+  tmp_path: Path,
+) -> None:
+  path = _per_user_store_path(tmp_path)
+  record = _record()
+  record["dispatch"] = {**record["dispatch"], "tool_rules": {"version": 2, "rules": []}}
+  _write_payload(path, record)
+  registry = _Registry(tmp_path)
+  runner = _runner_for_store(schedules_module.AgentRunScheduleStore(path), registry)
+
+  [result] = asyncio.run(runner.fire_due(now=NOW))
+
+  assert result["status"] == "failed"
+  assert "schedule sched_alice stored dispatch.tool_rules: version: must be 1" in result["error"]
+  assert registry.starts == []

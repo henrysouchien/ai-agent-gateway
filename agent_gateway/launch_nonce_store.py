@@ -675,6 +675,14 @@ def _database_stat(path: Path) -> os.stat_result:
 
 
 def _verify_sidecars(path: Path) -> None:
+  """Refuse a sidecar at the store's path that is not this user's own private regular file.
+
+  A sidecar that is absent is none. So is one whose ``lstat`` reports no links:
+  a peer's commit unlinks ``-journal``, and a path stat that races that unlink
+  returns the inode with ``st_nlink == 0``. Such a file has no name left, so it
+  is not a file at this path; SQLite opening the path would not reach it. More
+  than one link is a hard link and is refused.
+  """
   for suffix in ("-journal", "-wal", "-shm"):
     sidecar = Path(str(path) + suffix)
     try:
@@ -685,6 +693,8 @@ def _verify_sidecars(path: Path) -> None:
       raise LaunchNonceStoreIdentityError(
         "launch nonce store sidecar cannot be inspected"
       ) from exc
+    if sidecar_stat.st_nlink == 0:
+      continue
     if (
       not stat.S_ISREG(sidecar_stat.st_mode)
       or sidecar_stat.st_nlink != 1

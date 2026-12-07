@@ -5,6 +5,7 @@ from pathlib import Path
 import time
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -44,6 +45,9 @@ class FakeDeliveryStore:
     self.quarantine_errors = quarantine_errors
     self.recovery_errors = recovery_errors
     self.recovery_error_event = asyncio.Event()
+
+  async def locate_request(self, *, approval_id: str, tenant_storage_id: str) -> Any:
+    return None
 
   async def autonomous_approval_delivery_recovery_window(
     self,
@@ -586,7 +590,10 @@ def _running_task(**overrides: Any) -> AutonomousTask:
 
 class _TaskRegistry:
   def __init__(self, record: AutonomousTask) -> None:
-    self._tasks = {record.task_id: record}
+    self._record = record
+
+  def run_for_task(self, task_id: str) -> AutonomousTask | None:
+    return self._record if task_id == self._record.task_id else None
 
 
 class _RequestStore:
@@ -596,6 +603,9 @@ class _RequestStore:
   async def get(self, approval_id: str) -> Any:
     assert approval_id == self.request.approval_id
     return self.request
+
+  async def locate_request(self, *, approval_id: str, tenant_storage_id: str) -> Any:
+    return None
 
 
 def _delivery_row(**overrides: Any) -> dict[str, Any]:
@@ -646,6 +656,46 @@ def test_drainer_hands_a_matching_row_to_delivery(
 
   assert [call["approval_id"] for call in delivered] == ["approval-1"]
 
+
+
+def test_drainer_records_missing_locate_request_without_delivering(
+  monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  async def scenario() -> None:
+    class MissingLocatorStore(FakeDeliveryStore):
+      async def get(self, approval_id: str) -> Any:
+        assert approval_id == "approval-1"
+        return _durable_request()
+
+    monkeypatch.delattr(FakeDeliveryStore, "locate_request")
+    store = MissingLocatorStore(1)
+    store.rows[0].update(_delivery_row())
+    failure = AsyncMock(wraps=store.record_autonomous_approval_delivery_failure)
+    monkeypatch.setattr(store, "record_autonomous_approval_delivery_failure", failure)
+    deliver = AsyncMock()
+    monkeypatch.setattr(drainer_module, "deliver_autonomous_approval_outbox", deliver)
+    coordinator = _coordinator(
+      store,
+      registry=_TaskRegistry(_running_task()),
+    )
+
+    with pytest.raises(RuntimeError, match="remains pending") as raised:
+      await coordinator.drain_once()
+
+    assert type(raised.value.__cause__) is AttributeError
+    assert "locate_request" in str(raised.value.__cause__)
+    failure.assert_awaited_once_with(
+      "approval-1",
+      tool_call_id="tool-1",
+      nonce="nonce-1",
+      error=f"AttributeError: {raised.value.__cause__}",
+    )
+    assert store.failure_calls == [1]
+    assert store.rows[0]["attempt_count"] == 1
+    assert store.rows[0]["state"] == "pending"
+    deliver.assert_not_awaited()
+
+  asyncio.run(scenario())
 
 def test_drainer_redelivers_uncaptured_row_from_unrestricted_launch(
   monkeypatch: pytest.MonkeyPatch,
@@ -718,6 +768,9 @@ def test_drainer_stops_delivery_when_user_removed_from_roster(
       self._tasks = {t.task_id: t for t in tasks}
       self._roster = roster
 
+    def run_for_task(self, task_id: str) -> AutonomousTask | None:
+      return self._tasks.get(task_id)
+
     def live_user_role(self, user_id: str, email: str | None = None) -> str | None:
       del email
       entry = self._roster.get(user_id)
@@ -762,6 +815,9 @@ def test_drainer_stops_delivery_when_user_removed_from_roster(
         return req_alice
       if approval_id == "app-bob":
         return req_bob
+      return None
+
+    async def locate_request(self, *, approval_id: str, tenant_storage_id: str) -> Any:
       return None
 
   coordinator = _coordinator(MultiRequestStore(), registry=registry)

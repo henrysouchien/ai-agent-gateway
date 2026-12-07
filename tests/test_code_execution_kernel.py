@@ -11,14 +11,19 @@ import pytest
 
 from agent_gateway import SessionStore
 from agent_gateway.code_execution import CodeExecutionConfig, build_code_execution, cleanup_code_execution
-from agent_gateway.code_execution._frame_reader import FrameReader
+from agent_gateway.code_execution._frame_reader import FrameReader, _call_host_wait_bound_ms
+from agent_gateway.code_execution._tool_defs import make_code_execute_tool_def
 from agent_gateway.code_execution._backends._kernel import KernelBackend, KernelState
 from agent_gateway.code_execution._frame_codec import MAX_FRAME_BYTES, decode_frame
-from agent_gateway.code_execution._kernel_runner import _implicit_mime_bundle
+from agent_gateway.code_execution._bridge_client import HankBridge
+from agent_gateway.code_execution._kernel_runner import _implicit_mime_bundle, _mime_bundle, _summarize_user_ns
 from agent_gateway.event_log import EventLog
 from agent_gateway.session import SessionStream
+from agent_gateway.session import SlotReservedOutcome
+from agent_gateway.task_registry import TaskRegistry, TaskState
+from agent_gateway.tool_dispatch_classification import ToolResultSettlement
 from agent_gateway.tool_dispatcher_helpers import ToolResult
-from agent_gateway.tool_policy_registry import PreparedToolCall
+from agent_gateway.tool_policy_registry import PreparedToolCall, ToolInputPreparationError
 from test_code_execution_bridge import (
   FRED_SERIES,
   GET_FILINGS,
@@ -28,7 +33,10 @@ from test_code_execution_bridge import (
   _bind,
   _filings_extractor,
   _job_runner,
+  _numeric_setup,
   _policy,
+  _run_cell,
+  numeric_series,
 )
 
 
@@ -384,13 +392,315 @@ def test_host_wait_longer_than_timeout_does_not_interrupt_the_cell(tmp_path: Pat
   asyncio.run(run())
 
 
+class _AbortCaptureMcp(_CaptureMcp):
+  def __init__(self, **kwargs: Any) -> None:
+    super().__init__(**kwargs)
+    self.abort_events: list[asyncio.Event | None] = []
+
+  async def call_tool(
+    self,
+    name: str,
+    tool_input: dict[str, Any] | PreparedToolCall,
+    meta: object | None = None,
+    abort_event: asyncio.Event | None = None,
+    gateway_session: object | None = None,
+    allow_uncertain_replay: bool = True,
+    trusted_dispatch_scope: object | None = None,
+  ) -> ToolResult:
+    self.abort_events.append(abort_event)
+    return await super().call_tool(
+      name, tool_input, meta, abort_event, gateway_session,
+      allow_uncertain_replay, trusted_dispatch_scope,
+    )
+
+
+def test_hung_host_wait_expires_to_typed_result_and_cell_keeps_compute_budget(tmp_path: Path, _policy: Any) -> None:
+  async def run() -> None:
+    session = SessionStore(ttl=3600).create_session(api_key_hash="hash", user_id="alice")
+    config = CodeExecutionConfig(work_dir_root=str(tmp_path))
+    bundle = build_code_execution(session, config=config)
+    mcp = _AbortCaptureMcp(delay_s=5.0, frame_reader=bundle.frame_reader)
+    dispatcher = _bind(bundle, mcp)
+    try:
+      # A warm interpreter keeps cold boot out of the 1000 ms compute window.
+      # host_wait_ms (1200 ms) is longer than timeout_ms (1000 ms): charging
+      # the expired 1200 ms wait to the compute clock would time the cell out.
+      warm, error = await dispatcher.dispatch("cell-warm", "code_execute", {"code": "pass"})
+      assert error is None and warm is not None and warm["return_code"] == 0, error
+      begun = asyncio.get_running_loop().time()
+      result, error = await asyncio.wait_for(dispatcher.dispatch("cell-hung", "code_execute", {
+        "timeout_ms": 1000, "host_wait_ms": 1200,
+        "code": (
+          "import json\n"
+          f"expired = hank.call({GET_FILINGS!r}, cik='0000320193')\n"
+          "total = sum(i * i for i in range(200_000))\n"
+          "print(json.dumps({'expired': expired, 'total': total}))"
+        ),
+      }), timeout=30)
+      elapsed = asyncio.get_running_loop().time() - begun
+      assert error is None and result is not None, error
+      assert result["return_code"] == 0 and result["timed_out"] is False, result["stderr"]
+      assert result["compute_ms"] < 1000
+      assert elapsed < 4.5
+      assert mcp.cancelled is True
+      assert mcp.abort_events and mcp.abort_events[-1] is not None and mcp.abort_events[-1].is_set()
+      payload = json.loads(result["stdout"])
+      expired = payload["expired"]
+      assert payload["total"] == sum(i * i for i in range(200_000))
+      assert expired["status"] == "host_wait_expired" and expired["type"] == "HostWaitExpired"
+      assert expired["operation"] == GET_FILINGS
+      assert expired["bound_ms"] == 1200 and expired["waited_ms"] >= 1200
+      assert expired["outcome_certainty"] == "unknown"
+      assert isinstance(expired["message"], str) and bool(expired["message"])
+      assert result["host_wait_expired"][0]["type"] == "HostWaitExpired"
+      assert result["host_wait_expired"][0]["nested_call_id"] == expired["nested_call_id"]
+      assert result["nested_calls"][0]["error_code"] == "host_wait_expired"
+      assert result["nested_calls"][0]["ok"] is False
+    finally:
+      await cleanup_code_execution(session)
+
+  asyncio.run(run())
+
+
+class _BoundDispatcher:
+  def __init__(self, dispatch: Any, *, approval: bool = False) -> None:
+    self._dispatch = dispatch
+    self.approval = approval
+    self.dispatched = 0
+
+  async def prepare_tool_call_async(self, operation: str, tool_input: dict[str, Any]) -> PreparedToolCall:
+    return PreparedToolCall(dict(tool_input))
+
+  def requires_approval_prepared(self, tool_name: str, prepared_call: PreparedToolCall) -> bool:
+    return self.approval
+
+  async def dispatch_prepared(self, *args: Any, **kwargs: Any) -> tuple[Any, Any]:
+    self.dispatched += 1
+    return await self._dispatch(*args, **kwargs)
+
+  def route_origin_for_tool(self, operation: str) -> None:
+    return None
+
+  def settle_tool_result(self, *args: Any, **kwargs: Any) -> ToolResultSettlement:
+    return ToolResultSettlement(outcome="ok")
+
+
+def _bound_reader(dispatcher: _BoundDispatcher) -> tuple[FrameReader, Any]:
+  reader = FrameReader(session_id="host-wait-unit")
+  reader.bind_dispatcher(
+    dispatcher,
+    tool_definitions=lambda: [{"name": "run_agent", "description": "delegate", "input_schema": {}}],
+    code_callable=lambda _name: True,
+  )
+  cell = reader.open_cell("outer", abort_event=None, active=True, host_wait_ms=80)
+  return reader, cell
+
+
+def test_call_host_wait_bound_refuses_a_present_malformed_operand() -> None:
+  assert _call_host_wait_bound_ms({"timeout_ms": 40}, 1000) == 40
+  assert _call_host_wait_bound_ms({"timeout_ms": 1500.0}, 1000) == 1500
+  assert _call_host_wait_bound_ms({"timeout": 2}, 1000) == 2000
+  assert _call_host_wait_bound_ms({"timeout": 0}, 80) == 80
+  assert _call_host_wait_bound_ms({"timeout": -1}, 80) == 80
+  assert _call_host_wait_bound_ms({}, 80) == 80
+  assert _call_host_wait_bound_ms({}, None) is None
+  # A present malformed primary does not fall through to the cell bound.
+  assert _call_host_wait_bound_ms({"timeout": 2, "note": 1}, 80) == 2000
+  for payload, fragment in (
+    ({"timeout_ms": "30000"}, "timeout_ms must be a positive integer"),
+    ({"timeout_ms": 0}, "timeout_ms must be a positive integer"),
+    ({"timeout_ms": -5}, "timeout_ms must be a positive integer"),
+    ({"timeout_ms": True}, "timeout_ms must be a positive integer"),
+    ({"timeout_ms": 0.4}, "timeout_ms must be a positive integer"),
+    ({"timeout": True}, "timeout must be a finite number"),
+    ({"timeout": float("inf")}, "timeout must be a finite number"),
+    ({"timeout": float("nan")}, "timeout must be a finite number"),
+    ({"timeout": "1"}, "timeout must be a finite number"),
+  ):
+    with pytest.raises(ToolInputPreparationError) as refused:
+      _call_host_wait_bound_ms({**payload, "timeout": 9} if "timeout_ms" in payload else payload, 80)
+    detail = refused.value.materialize_error()
+    assert detail["code"] == "invalid_input"
+    assert fragment in str(detail["message"])
+def test_present_malformed_bound_is_invalid_input_not_the_default(tmp_path: Path, _policy: Any) -> None:
+  async def run() -> None:
+    session = SessionStore(ttl=3600).create_session(api_key_hash="hash", user_id="alice")
+    bundle = build_code_execution(session, config=CodeExecutionConfig(work_dir_root=str(tmp_path)))
+    dispatcher = _bind(bundle, _CaptureMcp(frame_reader=bundle.frame_reader))
+    reader = FrameReader(session_id="malformed-bound")
+
+    async def _must_not_dispatch(*_args: Any, **_kwargs: Any) -> tuple[None, None]:
+      raise AssertionError("malformed bound dispatched")
+
+    fake = _BoundDispatcher(_must_not_dispatch)
+    reader.bind_dispatcher(fake, tool_definitions=lambda: [], code_callable=lambda _name: True)
+    cell = reader.open_cell("outer-bad", abort_event=None, active=True, host_wait_ms=80)
+    try:
+      for bad in (0, -1):
+        result, error = await asyncio.wait_for(dispatcher.dispatch("cell-bad", "code_execute", {
+          "code": "print(1)", "host_wait_ms": bad,
+        }), timeout=5)
+        assert result is None and error is not None
+        assert error["code"] == "invalid_input" and "host_wait_ms" in error["message"]
+      for tool_input in (
+        {"timeout_ms": "30000", "timeout": 9},
+        {"timeout_ms": 0, "timeout": 9},
+        {"timeout": "1"},
+        {"timeout": float("inf")},
+      ):
+        entry = cell._new_entry("write_probe")
+        reply = await asyncio.wait_for(cell._dispatch_granted(
+          "tool_result", "c1", entry, fake, "write_probe", tool_input,
+        ), timeout=2)
+        assert reply["ok"] is False
+        assert reply["error"]["code"] == "invalid_input"
+      assert fake.dispatched == 0
+    finally:
+      await reader.aclose()
+      await cleanup_code_execution(session)
+
+  asyncio.run(run())
+
+
+def test_approval_gated_call_bounds_post_approval_execution_without_cancelling_approval_wait() -> None:
+  async def run() -> None:
+    finished = False
+
+    async def dispatch_slow_approval(*args: Any, **kwargs: Any) -> tuple[dict[str, bool], None]:
+      nonlocal finished
+      await asyncio.sleep(0.35)
+      on_exec = kwargs.get("on_executed_prepared_call")
+      if callable(on_exec):
+        on_exec(args[2])
+      await asyncio.sleep(0.01)
+      finished = True
+      return {"approved": True}, None
+
+    fake = _BoundDispatcher(dispatch_slow_approval, approval=True)
+    reader, cell = _bound_reader(fake)
+    try:
+      begun = asyncio.get_running_loop().time()
+      entry = cell._new_entry("execute_trade")
+      reply = await asyncio.wait_for(cell._dispatch_granted(
+        "tool_result", "c1", entry, fake, "execute_trade", {"timeout_ms": 80},
+      ), timeout=2)
+      elapsed = asyncio.get_running_loop().time() - begun
+      assert finished is True and elapsed >= 0.3
+      assert reply["ok"] is True and reply["result"] == {"approved": True}
+      assert reply["result"].get("status") != "host_wait_expired"
+    finally:
+      await reader.aclose()
+
+    async def dispatch_hung_after_approval(*args: Any, **kwargs: Any) -> tuple[dict[str, bool], None]:
+      on_exec = kwargs.get("on_executed_prepared_call")
+      if callable(on_exec):
+        on_exec(args[2])
+      await asyncio.sleep(30)
+      return {"approved": True}, None
+
+    fake_hung = _BoundDispatcher(dispatch_hung_after_approval, approval=True)
+    reader_hung, cell_hung = _bound_reader(fake_hung)
+    try:
+      entry_hung = cell_hung._new_entry("execute_trade")
+      reply_hung = await asyncio.wait_for(cell_hung._dispatch_granted(
+        "tool_result", "c2", entry_hung, fake_hung, "execute_trade", {"timeout_ms": 50},
+      ), timeout=2)
+      assert reply_hung["ok"] is True
+      assert reply_hung["result"]["status"] == "host_wait_expired"
+      assert reply_hung["result"]["bound_ms"] == 50
+      assert entry_hung["error_code"] == "host_wait_expired"
+    finally:
+      await reader_hung.aclose()
+
+  asyncio.run(run())
+
+
+def test_dispatch_result_won_during_cancellation_is_not_reported_expired() -> None:
+  async def run() -> None:
+    async def dispatch(*_args: Any, **_kwargs: Any) -> tuple[dict[str, bool], None]:
+      try:
+        await asyncio.sleep(30)
+      except asyncio.CancelledError:
+        return {"mutated": True}, None
+      return {"mutated": False}, None
+
+    fake = _BoundDispatcher(dispatch)
+    reader, cell = _bound_reader(fake)
+    try:
+      entry = cell._new_entry("write_probe")
+      reply = await asyncio.wait_for(cell._dispatch_granted(
+        "tool_result", "c1", entry, fake, "write_probe", {"timeout_ms": 40},
+      ), timeout=2)
+      assert reply["ok"] is True and reply["result"] == {"mutated": True}
+      assert reply["result"].get("status") != "host_wait_expired"
+      assert entry.get("error_code") != "host_wait_expired"
+    finally:
+      await reader.aclose()
+
+  asyncio.run(run())
+
+
+def test_workpool_expired_child_is_incomplete_not_a_phantom_running_job() -> None:
+  async def run() -> None:
+    async def dispatch(*_args: Any, **_kwargs: Any) -> tuple[dict[str, str], None]:
+      await asyncio.sleep(30)
+      return {"task_id": "should-not-launch"}, None
+
+    fake = _BoundDispatcher(dispatch)
+    reader = FrameReader(session_id="workpool-expired")
+    reader.bind_dispatcher(
+      fake,
+      tool_definitions=lambda: [{"name": "run_agent", "description": "delegate", "input_schema": {}}],
+      code_callable=lambda _name: True,
+    )
+    registry = TaskRegistry()
+    reader.bind_job_runner(lambda: type("Runner", (), {"task_registry": registry})())
+    cell = reader.open_cell("outer-pool", abort_event=None, active=True, host_wait_ms=50)
+    try:
+      reply = await asyncio.wait_for(cell._workpool({
+        "type": "workpool", "call_id": "wp",
+        "items": [{"key": "k1", "objective": "hang"}],
+      }), timeout=2)
+      assert reply["ok"] is True
+      job = reply["result"]["jobs"]["k1"]
+      assert job["status"] == "host_wait_expired"
+      assert job.get("task_id") is None
+      assert job.get("status") != "running"
+      controller = registry.get(reply["result"]["task_id"])
+      assert controller is not None and controller.asyncio_task is not None
+      await controller.asyncio_task
+      settled = controller.result
+      assert isinstance(settled, dict)
+      assert settled["status"] == "incomplete"
+      assert settled["status"] != "completed"
+      assert controller.state is TaskState.INTERRUPTED
+      assert settled["items"]["k1"]["status"] == "host_wait_expired"
+    finally:
+      await reader.aclose()
+
+  asyncio.run(run())
+
+
+def test_host_wait_description_never_states_a_zero_default() -> None:
+  from agent_gateway.code_execution._frame_reader import _call_host_wait_bound_ms
+
+  assert _call_host_wait_bound_ms({}, None) is None
+  zero = make_code_execute_tool_def(CodeExecutionConfig(default_host_wait_ms=0))
+  text = zero["input_schema"]["properties"]["host_wait_ms"]["description"]
+  assert "Default: unbounded." in text and "Default: 0" not in text
+  stated = make_code_execute_tool_def(CodeExecutionConfig(default_host_wait_ms=2500))
+  assert "Default: 2500." in stated["input_schema"]["properties"]["host_wait_ms"]["description"]
+
+
 def test_kernel_cell_bridge_operation_is_answered(tmp_path: Path, _policy: Any) -> None:
   # A registered bridge op (here `wait`) reaches the bridge from a kernel cell
   # and its reply comes back; the reader must not drop it as a stale frame.
   async def run() -> None:
     session = SessionStore(ttl=3600).create_session(api_key_hash="hash", user_id="alice")
     runner = _job_runner()
-    session.active_turn = SessionStream(event_log=EventLog(), runner_task=None, runtime_owner=runner)
+    res = session.reserve_turn("chat")
+    assert isinstance(res, SlotReservedOutcome)
+    session.attach_turn(res.claim, SessionStream(event_log=EventLog(), runner_task=None, runtime_owner=runner))
     config = CodeExecutionConfig(work_dir_root=str(tmp_path))
     bundle = build_code_execution(session, config=config, job_runner=lambda: runner)
     dispatcher = _bind(bundle, _CaptureMcp(frame_reader=bundle.frame_reader))
@@ -752,7 +1062,9 @@ def test_acall_gather_runs_concurrent_nested_calls_and_plain_hank_ops_stay_sync(
   async def run() -> None:
     session = SessionStore(ttl=3600).create_session(api_key_hash="hash", user_id="alice")
     runner = _job_runner()
-    session.active_turn = SessionStream(event_log=EventLog(), runner_task=None, runtime_owner=runner)
+    res = session.reserve_turn("chat")
+    assert isinstance(res, SlotReservedOutcome)
+    session.attach_turn(res.claim, SessionStream(event_log=EventLog(), runner_task=None, runtime_owner=runner))
     config = CodeExecutionConfig(work_dir_root=str(tmp_path))
     bundle = build_code_execution(session, config=config, job_runner=lambda: runner)
     mcp = _CaptureMcp(frame_reader=bundle.frame_reader)
@@ -983,7 +1295,9 @@ def test_percent_load_executes_helper_into_cell_namespace_and_keeps_line_numbers
 async def _dispatch_bridged_cells(tmp_path: Path, cells: list[str]) -> list[dict[str, Any]]:
   session = SessionStore(ttl=3600).create_session(api_key_hash="hash", user_id="alice")
   runner = _job_runner()
-  session.active_turn = SessionStream(event_log=EventLog(), runner_task=None, runtime_owner=runner)
+  res = session.reserve_turn("chat")
+  assert isinstance(res, SlotReservedOutcome)
+  session.attach_turn(res.claim, SessionStream(event_log=EventLog(), runner_task=None, runtime_owner=runner))
   config = CodeExecutionConfig(work_dir_root=str(tmp_path))
   bundle = build_code_execution(session, config=config, job_runner=lambda: runner)
   dispatcher = _bind(bundle, _CaptureMcp(frame_reader=bundle.frame_reader))
@@ -1152,5 +1466,102 @@ def test_kernel_abnormal_end_revokes_active_token(tmp_path: Path, ending: str) -
         assert lookup_active_cell(cell.token) is None
       finally:
         await reader.aclose()
+
+  asyncio.run(run())
+
+
+# A kernel ends with its holder. The holder's pipe is the kernel's tie to it: once
+# the holder's process is gone, the kernel and whatever its cell started are gone.
+
+_HOLDER_SOURCE = """
+import asyncio, sys
+from agent_gateway.code_execution import CodeExecutionConfig
+from agent_gateway.code_execution._backends._kernel import KernelBackend
+
+async def main(work_dir, code):
+  await KernelBackend(config=CodeExecutionConfig()).execute(code, work_dir)
+
+asyncio.run(main(sys.argv[1], sys.argv[2]))
+"""
+
+
+def _process_is_live(pid: int) -> bool:
+  import psutil
+
+  try:
+    return psutil.Process(pid).status() != psutil.STATUS_ZOMBIE
+  except psutil.NoSuchProcess:
+    return False
+
+
+def test_kernel_and_what_its_cell_started_end_when_the_holder_is_killed(tmp_path: Path) -> None:
+  import signal
+  import subprocess
+  import sys
+  import time
+
+  kernel_pid, started_pid = tmp_path / "kernel.pid", tmp_path / "started.pid"
+  code = (
+    "import os, subprocess, time\n"
+    "started = subprocess.Popen(['sleep', '300'])\n"
+    f"open({str(started_pid)!r}, 'w').write(str(started.pid))\n"
+    f"open({str(kernel_pid)!r}, 'w').write(str(os.getpid()))\n"
+    "while True:\n"
+    "  time.sleep(1)\n"
+  )
+  holder = subprocess.Popen(
+    [sys.executable, "-c", _HOLDER_SOURCE, str(tmp_path), code],
+    env={**os.environ, "PYTHONPATH": os.pathsep.join(entry for entry in sys.path if entry)},
+  )
+  pids: list[int] = []
+  try:
+    deadline = time.monotonic() + 60.0
+    while not all(path.exists() and path.read_text().strip() for path in (kernel_pid, started_pid)):
+      assert holder.poll() is None and time.monotonic() < deadline, "the cell never started"
+      time.sleep(0.05)
+    pids = [int(kernel_pid.read_text()), int(started_pid.read_text())]
+    # The holder gets no chance to close its kernel: nothing in it runs after this.
+    holder.send_signal(signal.SIGKILL)
+    holder.wait()
+    deadline = time.monotonic() + 30.0
+    while any(_process_is_live(pid) for pid in pids) and time.monotonic() < deadline:
+      time.sleep(0.05)
+    assert [pid for pid in pids if _process_is_live(pid)] == []
+  finally:
+    if holder.poll() is None:
+      holder.kill()
+      holder.wait()
+    for pid in pids:
+      if _process_is_live(pid):
+        os.kill(pid, signal.SIGKILL)
+
+
+def test_the_state_map_and_result_bundles_name_a_remembering_number_by_its_built_in_type() -> None:
+  row = HankBridge.carry({"revenue": 3134459000, "margin": 0.5467}, "toolu_outer_1.1", ("src_income",))
+  revenue, margin = row["revenue"], row["margin"]
+  ratio = revenue / 7
+  assert _summarize_user_ns({"revenue": revenue, "margin": margin, "ratio": ratio, "rows": [ratio]}) == {
+    "revenue": "int", "margin": "float", "ratio": "float", "rows": "list[1]",
+  }
+  for value, plain in ((revenue, 3134459000), (ratio, 3134459000 / 7), ([margin, ratio], [0.5467, 3134459000 / 7])):
+    assert _implicit_mime_bundle(value) == _implicit_mime_bundle(plain)
+    assert _mime_bundle(value) == _mime_bundle(plain)
+
+
+def test_a_cell_binding_a_computed_number_reports_it_as_float(numeric_series: None) -> None:
+  async def run() -> None:
+    session, _bundle, _mcp, dispatcher = _numeric_setup()
+    try:
+      result, error = await _run_cell(dispatcher, f'''
+        cpi = hank.call({FRED_SERIES!r}, series_id="CPIAUCSL")
+        ratio = cpi["observations"][1]["value"] / cpi["observations"][0]["value"]
+      ''')
+      assert error is None, error
+      assert result["return_code"] == 0, result["stderr"]
+      assert result["stdout"].startswith("[bound in kernel: cpi = dict[")
+      assert result["stdout"].endswith("; ratio = float]\n")
+      assert "figures" not in result
+    finally:
+      await cleanup_code_execution(session)
 
   asyncio.run(run())

@@ -1,0 +1,138 @@
+{
+  "contract": "hank-passkey-digests-v1",
+  "about": "What a passkey touch signs. The challenge is the raw SHA-256 of canonical_utf8: JSON with keys sorted, separators ',' and ':', no whitespace, every character outside ASCII written as its \\u escape. An order decision signs each leg's instruction_id, instruction_sha256 and, for a placement, disclosure_sha256, legs sorted by instruction_id; nothing else of the record is signed.",
+  "order_decision": [
+    {
+      "name": "one placement under an approval",
+      "input": {
+        "rp_id": "app.example.test",
+        "user": "7",
+        "handle": {
+          "kind": "approval",
+          "approval_id": "3f2b6c1e-8a4d-4f0b-9c2e-5d7a1b9e0c11"
+        },
+        "record": {
+          "act": "place_order",
+          "instructions": [
+            {
+              "instruction_id": "preview-0001",
+              "instruction_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+              "disclosure_version": "2026-11-01",
+              "disclosure_sha256": "2222222222222222222222222222222222222222222222222222222222222222"
+            }
+          ]
+        }
+      },
+      "canonical_utf8": "{\"act\":\"place_order\",\"handle\":{\"approval_id\":\"3f2b6c1e-8a4d-4f0b-9c2e-5d7a1b9e0c11\",\"kind\":\"approval\"},\"instructions\":[{\"disclosure_sha256\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"instruction_id\":\"preview-0001\",\"instruction_sha256\":\"1111111111111111111111111111111111111111111111111111111111111111\"}],\"rp_id\":\"app.example.test\",\"user\":\"7\",\"v\":\"hank-order-decision-1\"}",
+      "sha256_hex": "4770fa9ea9e3d077402cfd9e234c29b972a46798dd87e24f36d100de0b6d1f82",
+      "challenge_base64url": "R3D6nqnj0HdALP2eI0wpuXKkZ5jdh-JPNtEA3gttH4I"
+    },
+    {
+      "name": "a basket of two under a web confirmation, legs given out of order",
+      "input": {
+        "rp_id": "app.example.test",
+        "user": "1042",
+        "handle": {
+          "kind": "confirmation",
+          "confirmation_id": "0123456789abcdef0123456789abcdef"
+        },
+        "record": {
+          "act": "place_order",
+          "instructions": [
+            {
+              "instruction_id": "preview-b",
+              "instruction_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+              "disclosure_version": "2026-11-01",
+              "disclosure_sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+            },
+            {
+              "instruction_id": "preview-a",
+              "instruction_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              "disclosure_version": "2026-11-01",
+              "disclosure_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+            }
+          ]
+        }
+      },
+      "canonical_utf8": "{\"act\":\"place_order\",\"handle\":{\"confirmation_id\":\"0123456789abcdef0123456789abcdef\",\"kind\":\"confirmation\"},\"instructions\":[{\"disclosure_sha256\":\"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"instruction_id\":\"preview-a\",\"instruction_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},{\"disclosure_sha256\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"instruction_id\":\"preview-b\",\"instruction_sha256\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}],\"rp_id\":\"app.example.test\",\"user\":\"1042\",\"v\":\"hank-order-decision-1\"}",
+      "sha256_hex": "f84b59bd6362d5bf0b64eee55e0b7847242718d59ae0b62664abebf74f20bfc9",
+      "challenge_base64url": "-EtZvWNi1b8LZO7lXgt4RyQnGNWa4LYmZKvr908gv8k"
+    },
+    {
+      "name": "a cancel under a web confirmation: no disclosure, and its expiry is not signed",
+      "input": {
+        "rp_id": "app.example.test",
+        "user": "1042",
+        "handle": {
+          "kind": "confirmation",
+          "confirmation_id": "fedcba9876543210fedcba9876543210"
+        },
+        "record": {
+          "act": "cancel_order",
+          "instructions": [
+            {
+              "instruction_id": "cancel-77",
+              "instruction_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+              "expires_at": "2026-11-15T04:00:00Z"
+            }
+          ]
+        }
+      },
+      "canonical_utf8": "{\"act\":\"cancel_order\",\"handle\":{\"confirmation_id\":\"fedcba9876543210fedcba9876543210\",\"kind\":\"confirmation\"},\"instructions\":[{\"instruction_id\":\"cancel-77\",\"instruction_sha256\":\"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\"}],\"rp_id\":\"app.example.test\",\"user\":\"1042\",\"v\":\"hank-order-decision-1\"}",
+      "sha256_hex": "609904d2a4e60a5e1717d58adb22f485d97366fccc1393424d54de95b2c06911",
+      "challenge_base64url": "YJkE0qTmCl4XF9WK2yL0hdlzZvzME5NCTVTelbLAaRE"
+    },
+    {
+      "name": "a character outside ASCII is written as its escape",
+      "input": {
+        "rp_id": "app.example.test",
+        "user": "7",
+        "handle": {
+          "kind": "approval",
+          "approval_id": "3f2b6c1e-8a4d-4f0b-9c2e-5d7a1b9e0c11"
+        },
+        "record": {
+          "act": "place_order",
+          "instructions": [
+            {
+              "instruction_id": "pr\u00e9view-1",
+              "instruction_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+              "disclosure_version": "2026-11-01",
+              "disclosure_sha256": "2222222222222222222222222222222222222222222222222222222222222222"
+            }
+          ]
+        }
+      },
+      "canonical_utf8": "{\"act\":\"place_order\",\"handle\":{\"approval_id\":\"3f2b6c1e-8a4d-4f0b-9c2e-5d7a1b9e0c11\",\"kind\":\"approval\"},\"instructions\":[{\"disclosure_sha256\":\"2222222222222222222222222222222222222222222222222222222222222222\",\"instruction_id\":\"pr\\u00e9view-1\",\"instruction_sha256\":\"1111111111111111111111111111111111111111111111111111111111111111\"}],\"rp_id\":\"app.example.test\",\"user\":\"7\",\"v\":\"hank-order-decision-1\"}",
+      "sha256_hex": "89d5f1a9ad423b008a85e94ca8abff9b5efca20a7e6e57bd85417405bfb57903",
+      "challenge_base64url": "idXxqa1COwCKhelMqKv_m178ogp-ble9hUF0Bb-1eQM"
+    }
+  ],
+  "passkey_add": [
+    {
+      "name": "an existing key vouches for a new one",
+      "input": {
+        "rp_id": "app.example.test",
+        "user": "7",
+        "ceremony_id": "00112233445566778899aabbccddeeff"
+      },
+      "canonical_utf8": "{\"ceremony_id\":\"00112233445566778899aabbccddeeff\",\"rp_id\":\"app.example.test\",\"user\":\"7\",\"v\":\"hank-passkey-add-1\"}",
+      "sha256_hex": "818f753156df9961729d992cf111e83691b85cfbc187c66fc933ab77fea5cd7f",
+      "challenge_base64url": "gY91MVbfmWFynZks8RHoNpG4XPvBh8ZvyTOrd_6lzX8"
+    }
+  ],
+  "passkey_revoke": [
+    {
+      "name": "a usable key revokes the named key",
+      "input": {
+        "rp_id": "app.example.test",
+        "user": "7",
+        "ceremony_id": "ffeeddccbbaa99887766554433221100",
+        "revoke_credential_id": "AQIDBAUGBwgJCgsMDQ4PEA"
+      },
+      "canonical_utf8": "{\"ceremony_id\":\"ffeeddccbbaa99887766554433221100\",\"revoke_credential_id\":\"AQIDBAUGBwgJCgsMDQ4PEA\",\"rp_id\":\"app.example.test\",\"user\":\"7\",\"v\":\"hank-passkey-revoke-1\"}",
+      "sha256_hex": "faa899f9d0290544c390c65b110c32a8576b96bcf91000be16cca1dd53f8abf5",
+      "challenge_base64url": "-qiZ-dApBUTDkMZbEQwyqFdrlrz5EAC-Fsyh3VP4q_U"
+    }
+  ]
+}

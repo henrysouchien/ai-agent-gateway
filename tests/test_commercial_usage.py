@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from decimal import Decimal
 from dataclasses import replace
 import importlib
 from uuid import uuid4
@@ -566,18 +567,55 @@ async def test_observation_costs_round_half_up_to_eight_places_before_durability
 
 
 @pytest.mark.asyncio
-async def test_commercial_cost_precision_is_not_changed_by_observation_normalization() -> None:
+@pytest.mark.parametrize("identity", ("claim", "work_start", "observation"))
+async def test_every_event_kind_carries_costs_at_the_contract_quantum(identity) -> None:
+  # Risk's Usage V3 contract admits at most eight decimal places on each cost.
+  quantum = Decimal("0.00000001")
+  context = {
+    "claim": {"claim": _claim(), "lineage": _lineage()},
+    "work_start": {"claim": None, "lineage": None, "work_start": _work_start()},
+    "observation": {"claim": None, "lineage": None, "observation": _observation()},
+  }[identity]
+  producer = CommercialUsageProducer(enabled=True, sink=lambda _: "outbox", **context)
+  payload = await producer.emit(_event(
+    cost_usd=0.011769312,
+    provider_reported_cost_usd="0.004634125",
+    separately_billed_tool_cost_usd="0.002500005",
+  ))
+
+  assert payload is not None
+  costs = {
+    field: Decimal(payload[field])
+    for field in (
+      "producer_estimated_cost_usd",
+      "provider_reported_cost_usd",
+      "separately_billed_tool_cost_usd",
+    )
+  }
+  assert costs == {
+    "producer_estimated_cost_usd": Decimal("0.01176931"),
+    "provider_reported_cost_usd": Decimal("0.00463413"),
+    "separately_billed_tool_cost_usd": Decimal("0.00250001"),
+  }
+  for field, cost in costs.items():
+    assert cost == cost.quantize(quantum), field
+    assert "." not in payload[field] or len(payload[field].split(".")[1]) <= 8, field
+  assert payload["source_payload_sha256"] == canonical_usage_payload_sha256(payload)
+
+
+@pytest.mark.asyncio
+async def test_commercial_cost_the_contract_admits_keeps_its_text() -> None:
   producer = CommercialUsageProducer(
     enabled=True, claim=_claim(), lineage=_lineage(), sink=lambda _: "outbox",
   )
   payload = await producer.emit(
-    _event(cost_usd=0.004634124, provider_reported_cost_usd="0.004634125")
+    _event(cost_usd=0.0125, provider_reported_cost_usd="0.0046341")
   )
 
   assert payload is not None
-  assert payload["producer_estimated_cost_usd"] == "0.004634124"
-  assert payload["provider_reported_cost_usd"] == "0.004634125"
-  assert payload["source_payload_sha256"] == canonical_usage_payload_sha256(payload)
+  assert payload["producer_estimated_cost_usd"] == "0.0125"
+  assert payload["provider_reported_cost_usd"] == "0.0046341"
+  assert payload["separately_billed_tool_cost_usd"] == "0"
 
 
 @pytest.mark.asyncio

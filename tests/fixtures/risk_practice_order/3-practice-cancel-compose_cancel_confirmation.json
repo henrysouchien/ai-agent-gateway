@@ -1,0 +1,21 @@
+{
+  "instruction_id": "3030a0c0-1615-4c49-86e0-e8412cc4ff30",
+  "instruction_sha256": "00ec096cb4ecbd6fb303f54cf1d636478aac50f8a091637ee25f555351f686e2",
+  "expires_at": "2026-11-18T02:33:11.341607+00:00",
+  "account_id": "...6572",
+  "logical_account_id": null,
+  "account_name": null,
+  "account_name_source": null,
+  "provider": "practice",
+  "brokerage_order_id": "PRACTICE-7326325f-85ac-40c9-9a7f-99f6dcec4bcc",
+  "order": {
+    "instrument": "AAPL",
+    "side": "BUY",
+    "quantity": 2.0,
+    "status": "ACCEPTED"
+  },
+  "order_statement": null,
+  "practice_order": {
+    "sentence": "This is a practice order on this test installation. Cancelling it sends nothing to a broker and does not change your holdings."
+  }
+}

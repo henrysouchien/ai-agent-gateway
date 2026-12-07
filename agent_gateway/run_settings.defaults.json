@@ -1,9 +1,9 @@
 {
-  "approval_policy": "approve_all",
-  "approve_live_orders": false,
   "writer_soft_turn_budget": null,
-  "child_soft_turn_budget": 100,
-  "fork_soft_turn_budget": 10,
+  "autonomous_soft_turn_budget": 200,
+  "child_soft_turn_budget": 200,
+  "fork_soft_turn_budget": 40,
+  "advisor_soft_call_budget": null,
   "soft_budget_final_factor": 1.5,
   "soft_budget_grace_turns": 2,
   "child_silence_timeout_seconds": 600,
@@ -12,10 +12,16 @@
   "repeat_tool_error_limit": null,
   "model_context_limit": 200000,
   "context_warning_pct": 80,
-  "context_pressure_reminder_pct": 60,
+  "context_pressure_reminder_pct": 70,
   "context_pressure_reminder_step_pct": 10,
-  "compaction_trigger_pct": 25,
+  "compaction_trigger_pct": 85,
   "tool_result_aging_after_replies": null,
   "tool_result_aging_min_chars": 8000,
-  "tool_result_aging_step_replies": 8
+  "tool_result_aging_step_replies": 8,
+  "team_max_active_members": 8,
+  "team_max_total_spawns": null,
+  "team_member_soft_turn_budget": 80,
+  "team_soft_turn_budget": null,
+  "team_max_handoff_rounds": 10,
+  "team_stall_timeout_seconds": 600
 }

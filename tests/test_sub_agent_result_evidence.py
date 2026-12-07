@@ -768,3 +768,49 @@ def test_tools_used_still_comes_from_tool_call_start_so_failed_calls_count() -> 
 
   assert evidence.tools_used == ("filings_search",)
   assert evidence.observed_sources == ()
+
+
+def test_settled_dispatch_preserves_envelope_excerpt_handle_without_admitting_envelope_only_grains() -> None:
+  folded = fold_observed_sources(
+    [
+      _dispatch_event(
+        "filings_read",
+        [{"document_id": "edgar:0001591698-26-000099", "source_kind": "filing"}],
+        outcome="ok",
+        blocks=[
+          {
+            "type": "source_envelope",
+            "tool_name": "filings_read",
+            "sources_for_call": [
+              {
+                "index": 4,
+                "document_id": "edgar:0001591698-26-000099",
+                "source_kind": "filing",
+                "produced_by_tool": "filings_read",
+              },
+              {
+                "index": 5,
+                "document_id": "edgar:0001591698-26-000999",
+                "source_kind": "filing",
+                "produced_by_tool": "filings_read",
+              },
+            ],
+            "excerpt_handles_for_call": [
+              {"document_id": "edgar:0001591698-26-000099", "handle_id": "h_0123456789ab"},
+              {"document_id": "edgar:0001591698-26-000999", "handle_id": "h_ffffffffffff"},
+            ],
+          }
+        ],
+      )
+    ]
+  )
+
+  assert folded == (
+    {
+      "kind": "observed_source",
+      "source_kind": "filing",
+      "document_id": "edgar:0001591698-26-000099",
+      "produced_by_tool": "filings_read",
+      "excerpt_handle_id": "h_0123456789ab",
+    },
+  )

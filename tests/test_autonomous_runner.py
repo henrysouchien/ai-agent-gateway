@@ -22,12 +22,20 @@ from typing import TYPE_CHECKING, TypedDict
 
 import pytest
 
-from .control_plane.manifest_helpers import write_v6_manifest
-from gateway_test_support.control_plane_identity import fake_identity_resolver, fake_mcp_user_key_lookup
+from .control_plane.manifest_helpers import (
+  read_run_manifest, run_manifest_exists, run_store, store_run_manifest, write_v6_manifest,
+)
+from gateway_test_support.control_plane_identity import (
+  fake_identity_resolver, fake_mcp_user_key_lookup, fake_user_identity,
+)
+
+_CHECKOUT = Path(__file__).resolve().parents[3]
 
 if TYPE_CHECKING:
   from model_authority.binding import RunMode
+  from agent_gateway.approval_policy import ApprovalPolicyMode
   from agent_gateway.autonomous_runner import AutonomousRegistry
+  from agent_gateway.completion_reads import HandedEpochFacts
   from agent_gateway.skill_limits import AutonomousSkillAdmissionPolicyResolver
 
 # Resolve by path because importlib collection binds `tests` to this package.
@@ -225,6 +233,7 @@ class _FakeEventChannelParent:
     self._record = None
     self._stream = None
     self._delivered_record = False
+    self._terminal_event: dict[str, object] | None = None
 
   def attach_process(self, process: _FakeProcessIdentity) -> None:
     self._process = process
@@ -254,7 +263,9 @@ class _FakeEventChannelParent:
         raise RuntimeError("fake autonomous event channel closed")
     if not self._delivered_record:
       assert self._process is not None
-      if self._process.returncode == 0:
+      if self._terminal_event is not None:
+        event = dict(self._terminal_event)
+      elif self._process.returncode == 0:
         event = {
           "type": "stream_complete",
           "terminal_disposition": "completed",
@@ -392,11 +403,14 @@ class RecordingEventBus:
       )
     )
 
-  async def cleanup_run(
+  def finalize(
     self,
     user_id: str,
     control_run_id: str,
+    *,
+    incarnation: int | None = None,
   ) -> None:
+    _ = incarnation
     self.calls.append((
       "cleanup",
       {
@@ -409,16 +423,14 @@ class RecordingEventBus:
 class ManifestObservingEventBus(RecordingEventBus):
   def __init__(self, manifest_path: Path) -> None:
     super().__init__()
-    self.manifest_path = manifest_path
+    self.log_dir = manifest_path
     self.terminal_manifest_states: list[str | None] = []
     self.cleanup_manifest_states: list[str | None] = []
 
   def _visible_manifest_state(self) -> str | None:
     try:
-      payload = json.loads(
-        self.manifest_path.read_text(encoding="utf-8")
-      )
-    except FileNotFoundError:
+      payload = read_run_manifest(self.log_dir)
+    except KeyError:
       return None
     return (
       payload.get("state")
@@ -442,11 +454,14 @@ class ManifestObservingEventBus(RecordingEventBus):
       )
     await super().publish(user_id, control_run_id, event)
 
-  async def cleanup_run(
+  def finalize(
     self,
     user_id: str,
     control_run_id: str,
+    *,
+    incarnation: int | None = None,
   ) -> None:
+    _ = incarnation
     self.cleanup_manifest_states.append(
       self._visible_manifest_state()
     )
@@ -469,6 +484,8 @@ def _registry(
   identity_resolver=fake_identity_resolver,
   mcp_user_key_lookup=fake_mcp_user_key_lookup,
   ttl_resolver: Callable[[str, str], int | None] | None = None,
+  handed_epoch: HandedEpochFacts | None = None,
+  approval_policy: ApprovalPolicyMode = "approve_all",
 ) -> AutonomousRegistry:
   from agent_gateway.autonomous_runner import AutonomousRegistry
   from agent_gateway.claim_signing_authority import (
@@ -488,22 +505,361 @@ def _registry(
   else:
     admission_policy = autonomous_skill_admission_policy_resolver
 
-  return AutonomousRegistry(
-    api_dir=API_DIR,
+  return _launching_under(
+    AutonomousRegistry(
+      api_dir=API_DIR,
+      tenant_id=TENANT_ID,
+      python_executable="python3",
+      log_dir=tmp_path,
+      max_running=1,
+      service_provider_handles={
+        "anthropic": _test_service_credential_handle(),
+      },
+      autonomous_capability_binding_resolver=_test_autonomous_capability_binding,
+      autonomous_skill_admission_policy_resolver=admission_policy,
+      identity_resolver=identity_resolver,
+      mcp_user_key_lookup=mcp_user_key_lookup,
+      ttl_resolver=ttl_resolver,
+      claim_signing_authority=GatewayClaimSigningAuthority(HMAC_KEY),
+      handed_epoch=handed_epoch,
+    ),
+    approval_policy,
+  )
+
+
+def _launching_under(
+  registry: AutonomousRegistry, approval_policy: ApprovalPolicyMode = "approve_all",
+) -> AutonomousRegistry:
+  """Make `registry.start` run under the entry a launch always has in the product.
+
+  The control door binds the owner's row before `start`; these tests call `start`
+  directly, so each launch runs under the policy the test names.
+  """
+  from gateway_test_support.approval_policy_test_support import launching_under
+
+  entry_start = registry.start
+
+  async def start(**kwargs):
+    with launching_under(approval_policy):
+      return await entry_start(**kwargs)
+
+  registry.start = start
+  return registry
+
+
+@pytest.mark.parametrize("configured", [False, True], ids=["defaults", "overrides"])
+def test_product_launch_holds_parent_only_stores_before_they_exist(
+  tmp_path: Path, monkeypatch: pytest.MonkeyPatch, configured: bool,
+) -> None:
+  from api.app.factory import create_app
+  from agent_gateway import autonomous_runner, autonomous_runner_start
+  from agent_gateway.autonomous_event_channel import create_autonomous_event_channel, AUTONOMOUS_EVENT_CHANNEL_FD_ENV
+  from agent_gateway.autonomous_claim_broker import AUTONOMOUS_CLAIM_BROKER_FD_ENV
+  from agent_gateway.autonomous_approval_channel import AUTONOMOUS_APPROVAL_CHANNEL_FD_ENV
+  from agent_gateway.agent_session_log_layout import SESSION_LOG_ROOT_FD_ENV, SESSION_LOG_ACTIVE_FD_ENV, SESSION_LOG_META_FD_ENV
+  from agent_gateway.autonomous_launch_envelope import AUTONOMOUS_CAPABILITY_ENVELOPE_FILE_ENV, verify_autonomous_launch_envelope
+  from agent_gateway.artifact_paths import autonomous_registry_dir, autonomous_run_store_path
+  from agent_gateway.claim_signing_authority import GatewayClaimSigningAuthority
+  from agent_gateway.containment_settings import ContainmentSettings
+  from agent_gateway.server import GatewayServerConfig
+  from model_authority.current import INITIAL_MODEL_REGISTRY, INITIAL_MODEL_SELECTION_POLICY
+  from api.agent.autonomous.child_authentication import authenticate_autonomous_child
+  from api.agent.autonomous import child_containment
+  from api.jobs.store import mounted_job_store_path
+
+  monkeypatch.setenv("USER_DATA_DIR", str(tmp_path / "data"))
+  monkeypatch.setenv("PRODUCT_ID", "hank")
+  (tmp_path / "data" / "gateway").mkdir(parents=True, mode=0o700)
+  monkeypatch.setenv("AGENT_SESSION_LOG_LAYOUT", "v2")
+  monkeypatch.setenv("AGENT_SESSION_LOG_BASE_DIR", str(tmp_path / "session-logs"))
+  (tmp_path / "session-logs").mkdir(mode=0o700)
+  monkeypatch.setenv("HOME", str(tmp_path / "home"))
+  monkeypatch.setenv("GATEWAY_AUDIT_HMAC_SECRET", HMAC_KEY)
+  monkeypatch.setenv("AGENT_API_USER_CLAIM_HMAC_KEY", HMAC_KEY)
+  for key in ("HANK_USER_STORAGE_ID", "HANK_JOBS_DB_PATH", "AGENT_GATEWAY_AUTONOMOUS_LOG_DIR"):
+    monkeypatch.delenv(key, raising=False)
+  if configured:
+    monkeypatch.setenv("HANK_JOBS_DB_PATH", str(tmp_path / "custom-jobs" / "jobs.sqlite3"))
+    monkeypatch.setenv("AGENT_GATEWAY_AUTONOMOUS_LOG_DIR", str(tmp_path / "custom-runs"))
+  jobs_db = mounted_job_store_path().resolve()
+  run_db = autonomous_run_store_path(autonomous_registry_dir()).resolve()
+  # Exercise real persistence in a separate backing file so the authority's
+  # advertised paths remain absent throughout admission and grant validation.
+  store_type = autonomous_runner.AutonomousRunStore
+  monkeypatch.setattr(autonomous_runner, "AutonomousRunStore", lambda _path: store_type(tmp_path / "backing.sqlite3"))
+  monkeypatch.setattr(autonomous_runner_start, "create_autonomous_event_channel", create_autonomous_event_channel)
+  repository = tmp_path / "repository"
+  repository.mkdir()
+  monkeypatch.setattr(child_containment, "_runtime_repo_root", lambda: repository)
+
+  async def no_model(*args, **kwargs):
+    raise AssertionError("launch must not call a model")
+
+  class CapturedLaunch(Exception):
+    pass
+
+  captured = []
+
+  async def capture_spawn(*args, **kwargs):
+    env = dict(kwargs["env"])
+    envelope = verify_autonomous_launch_envelope(
+      HMAC_KEY, Path(env[AUTONOMOUS_CAPABILITY_ENVELOPE_FILE_ENV]).read_text(),
+    )
+    assert envelope.control_authority.parent_only_store_paths == (str(jobs_db), str(run_db))
+    def duplicate(key):
+      return os.dup(int(env[key])) if key in env else None
+    admission = authenticate_autonomous_child(
+      os.dup(int(env[AUTONOMOUS_EVENT_CHANNEL_FD_ENV])),
+      os.dup(int(env[AUTONOMOUS_CLAIM_BROKER_FD_ENV])),
+      duplicate(AUTONOMOUS_APPROVAL_CHANNEL_FD_ENV),
+      inherited_session_log_root_fd=duplicate(SESSION_LOG_ROOT_FD_ENV),
+      inherited_session_log_active_fd=duplicate(SESSION_LOG_ACTIVE_FD_ENV),
+      inherited_session_log_meta_fd=duplicate(SESSION_LOG_META_FD_ENV),
+      environ=env,
+    )
+    try:
+      assert not jobs_db.exists() and not run_db.exists()
+      policy = child_containment.build_autonomous_child_containment_policy(
+        admission, environ=env,
+        parent_only_store_paths=admission.envelope.control_authority.parent_only_store_paths,
+      )
+      assert set(policy.path_authorities) == {jobs_db, run_db}
+      for path in (jobs_db, run_db):
+        with pytest.raises(ValueError, match="path is unavailable"):
+          replace(policy, rules=(replace(policy.rules[0], path=path),))
+      for path in (jobs_db.parent, run_db.parent):
+        path.mkdir(parents=True, exist_ok=True)
+        with pytest.raises(ValueError, match="path-held"):
+          replace(policy, rules=(child_containment.AutonomousChildPathRule(
+            path, child_containment._LANDLOCK_ACCESS_FS_READ_DIR,
+          ),))
+      assert not jobs_db.exists() and not run_db.exists()
+      captured.append(envelope)
+    finally:
+      admission.event_channel.close()
+      if admission.approval_channel is not None:
+        admission.approval_channel.close()
+      admission.claim_signer.close()
+      admission.verified_session_log.close()
+    raise CapturedLaunch()
+
+  monkeypatch.setattr(autonomous_runner.asyncio, "create_subprocess_exec", capture_spawn)
+  config = GatewayServerConfig(
     tenant_id=TENANT_ID,
-    python_executable="python3",
-    log_dir=tmp_path,
-    max_running=1,
-    service_provider_handles={
-      "anthropic": _test_service_credential_handle(),
-    },
+    model_registry=INITIAL_MODEL_REGISTRY,
+    model_selection_policy=INITIAL_MODEL_SELECTION_POLICY,
+    build_chat_runtime=no_model,
+    autonomous_api_dir=API_DIR,
+    service_provider_handles={"anthropic": _test_service_credential_handle()},
     autonomous_capability_binding_resolver=_test_autonomous_capability_binding,
-    autonomous_skill_admission_policy_resolver=admission_policy,
-    identity_resolver=identity_resolver,
-    mcp_user_key_lookup=mcp_user_key_lookup,
-    ttl_resolver=ttl_resolver,
     claim_signing_authority=GatewayClaimSigningAuthority(HMAC_KEY),
   )
+  with fake_user_identity():
+    app = create_app(config, containment=ContainmentSettings(), log=logging.getLogger(__name__))
+
+    async def launch():
+      with pytest.raises(CapturedLaunch):
+        await _launching_under(app.state.subprocess_registry).start(
+          role="owner", profile="analyst", mode="task", task="summarize",
+          user_id=USER_ID, user_email=USER_EMAIL,
+        )
+
+    asyncio.run(launch())
+  assert len(captured) == 1
+
+
+@pytest.mark.parametrize("layout", ("unplaced", "placed-local"))
+def test_product_launch_holds_commercial_store_in_signed_envelope(
+  tmp_path: Path, monkeypatch: pytest.MonkeyPatch, layout: str,
+) -> None:
+  from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+  from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+  from api.app.factory import create_app
+  from api.agent.autonomous.child_authentication import authenticate_autonomous_child
+  from api.agent.autonomous import child_containment
+  from api.jobs.store import mounted_job_store_path
+  from commercial_runtime import build_commercial_gateway_runtime
+  from agent_gateway import autonomous_runner, autonomous_runner_start
+  from agent_gateway.autonomous_event_channel import create_autonomous_event_channel, AUTONOMOUS_EVENT_CHANNEL_FD_ENV
+  from agent_gateway.autonomous_claim_broker import AUTONOMOUS_CLAIM_BROKER_FD_ENV
+  from agent_gateway.autonomous_approval_channel import AUTONOMOUS_APPROVAL_CHANNEL_FD_ENV
+  from agent_gateway.agent_session_log_layout import SESSION_LOG_ROOT_FD_ENV, SESSION_LOG_ACTIVE_FD_ENV, SESSION_LOG_META_FD_ENV
+  from agent_gateway.autonomous_launch_envelope import AUTONOMOUS_CAPABILITY_ENVELOPE_FILE_ENV, verify_autonomous_launch_envelope
+  from agent_gateway.artifact_paths import autonomous_registry_dir, autonomous_run_store_path
+  from agent_gateway.claim_signing_authority import GatewayClaimSigningAuthority
+  from agent_gateway.containment_settings import ContainmentSettings
+  from agent_gateway.runtime_placement import LocalProcessRuntimeBackend, placed_desk_root
+  from agent_gateway.server import GatewayServerConfig
+  from model_authority.current import INITIAL_MODEL_REGISTRY, INITIAL_MODEL_SELECTION_POLICY
+
+  key = Ed25519PrivateKey.generate().public_key().public_bytes(
+    Encoding.PEM, PublicFormat.SubjectPublicKeyInfo,
+  ).decode()
+  trust_path = tmp_path / "commercial-trust.json"
+  trust_path.write_text(json.dumps({
+    "schema_version": 1,
+    "environment": "dev",
+    "claim_public_keys": {"claim-key-1": key},
+    "work_authorization_public_keys": {"work-key-1": key},
+    "work_authorization_retired_at": {"work-key-1": None},
+    "manifest_versions": ["manifest-v1"],
+    "payer_policy_versions": ["payer-v1"],
+    "budget_policy_versions": ["budget-v1"],
+    "shadow_rate_versions": ["rates-v1"],
+    "work_manifest_version": "manifest-v1",
+    "capability_required_scopes": {"portfolio.review": ["portfolio.read"]},
+    "capability_allowed_operations": {"portfolio.review": ["messages.create"]},
+    "primary_provider": "anthropic",
+    "primary_operation": "messages.create",
+    "primary_capability_id": "portfolio.review",
+    "primary_profile": "analyst",
+    "allowed_channels": ["cli"],
+    "commercial_mcp_servers": ["portfolio-trades-mcp"],
+  }), encoding="utf-8")
+  trust_path.chmod(0o600)
+  env = {
+    "COMMERCIAL_GATEWAY_ENABLED": "true",
+    "COMMERCIAL_ENVIRONMENT": "dev",
+    "COMMERCIAL_GATEWAY_TRUST_CONFIG_PATH": str(trust_path),
+    "COMMERCIAL_GATEWAY_SERVICE_HMAC_SECRET": "s" * 32,
+    "COMMERCIAL_GATEWAY_SERVICE_KEY_ID": "gateway-test-1",
+    "COMMERCIAL_RISK_BASE_URL": "https://risk.internal.example",
+    "COMMERCIAL_STATE_DIR": str(tmp_path / "commercial"),
+    "USER_DATA_DIR": str(tmp_path / "data"),
+  }
+  state_root = tmp_path / "commercial"
+  for name in ("HANK_USER_STORAGE_ID", "HANK_JOBS_DB_PATH", "AGENT_GATEWAY_AUTONOMOUS_LOG_DIR"):
+    monkeypatch.delenv(name, raising=False)
+  if layout == "placed-local":
+    placement_root = tmp_path / "placements"
+    backend = LocalProcessRuntimeBackend(
+      checkout=_CHECKOUT,
+      placement_root=placement_root, services_root=placement_root,
+      org_claim_key="org", app="main:app",
+      extra_env={
+        **env,
+        "HANK_APPROVALS_EGRESS_URL": "https://edge.example.test/egress/approvals",
+      },
+    )
+    env = backend._environment(placement_root / "17" / "user-data", "17")
+    state_root = placement_root / "commercial" / "17"
+    assert env["COMMERCIAL_STATE_DIR"] == str(state_root)
+    assert env["HANK_USER_STORAGE_ID"] == "17"
+    runtime_root = Path(env["USER_DATA_DIR"]).parent
+    desk_root = placed_desk_root(env)
+    assert desk_root is not None
+    assert not state_root.is_relative_to(runtime_root)
+    assert not state_root.is_relative_to(desk_root)
+  for name, value in env.items():
+    monkeypatch.setenv(name, value)
+  commercial_runtime = build_commercial_gateway_runtime(env)
+  assert commercial_runtime is not None and commercial_runtime.consumption_store is not None
+  commercial_store = (state_root / "commercial-work-authorizations.sqlite3").resolve(strict=False)
+  assert commercial_runtime.consumption_store.path.resolve(strict=False) == commercial_store
+  assert commercial_store.is_file()
+
+  (Path(env["USER_DATA_DIR"]) / "gateway").mkdir(parents=True, exist_ok=True, mode=0o700)
+  monkeypatch.setenv("PRODUCT_ID", "hank")
+  monkeypatch.setenv("AGENT_SESSION_LOG_LAYOUT", "v2")
+  monkeypatch.setenv("AGENT_SESSION_LOG_BASE_DIR", str(tmp_path / "session-logs"))
+  (tmp_path / "session-logs").mkdir(mode=0o700)
+  monkeypatch.setenv("HOME", str(tmp_path / "home"))
+  monkeypatch.setenv("GATEWAY_AUDIT_HMAC_SECRET", HMAC_KEY)
+  monkeypatch.setenv("AGENT_API_USER_CLAIM_HMAC_KEY", HMAC_KEY)
+  jobs_db = mounted_job_store_path().resolve()
+  run_db = autonomous_run_store_path(autonomous_registry_dir()).resolve()
+  store_type = autonomous_runner.AutonomousRunStore
+  monkeypatch.setattr(autonomous_runner, "AutonomousRunStore", lambda _path: store_type(tmp_path / "backing.sqlite3"))
+  monkeypatch.setattr(autonomous_runner_start, "create_autonomous_event_channel", create_autonomous_event_channel)
+  repository = tmp_path / "repository"
+  repository.mkdir()
+  monkeypatch.setattr(child_containment, "_runtime_repo_root", lambda: repository)
+
+  async def no_model(*args, **kwargs):
+    raise AssertionError("launch must not call a model")
+
+  class CapturedLaunch(Exception):
+    pass
+
+  captured = []
+
+  async def capture_spawn(*args, **kwargs):
+    spawned_env = dict(kwargs["env"])
+    envelope = verify_autonomous_launch_envelope(
+      HMAC_KEY, Path(spawned_env[AUTONOMOUS_CAPABILITY_ENVELOPE_FILE_ENV]).read_text(),
+    )
+    assert envelope.control_authority.parent_only_store_paths == (
+      str(jobs_db), str(run_db), str(commercial_store),
+    )
+    assert "COMMERCIAL_STATE_DIR" not in spawned_env
+    assert str(commercial_store) not in spawned_env.values()
+
+    def duplicate(key):
+      return os.dup(int(spawned_env[key])) if key in spawned_env else None
+
+    admission = authenticate_autonomous_child(
+      os.dup(int(spawned_env[AUTONOMOUS_EVENT_CHANNEL_FD_ENV])),
+      os.dup(int(spawned_env[AUTONOMOUS_CLAIM_BROKER_FD_ENV])),
+      duplicate(AUTONOMOUS_APPROVAL_CHANNEL_FD_ENV),
+      inherited_session_log_root_fd=duplicate(SESSION_LOG_ROOT_FD_ENV),
+      inherited_session_log_active_fd=duplicate(SESSION_LOG_ACTIVE_FD_ENV),
+      inherited_session_log_meta_fd=duplicate(SESSION_LOG_META_FD_ENV),
+      environ=spawned_env,
+    )
+    try:
+      assert commercial_store.is_file()
+      policy = child_containment.build_autonomous_child_containment_policy(
+        admission, environ=spawned_env,
+        parent_only_store_paths=envelope.control_authority.parent_only_store_paths,
+      )
+      assert commercial_store in policy.path_authorities
+      assert commercial_store.parent in policy.path_authorities
+      assert policy.placed is (layout == "placed-local")
+      with pytest.raises(ValueError, match="overlaps parent-only authority"):
+        replace(policy, rules=(child_containment.AutonomousChildPathRule(
+          commercial_store, child_containment._LANDLOCK_ACCESS_FS_READ_FILE,
+        ),))
+      with pytest.raises(ValueError, match="overlaps parent-only authority"):
+        replace(policy, rules=(child_containment.AutonomousChildPathRule(
+          commercial_store.parent, child_containment._LANDLOCK_ACCESS_FS_READ_DIR,
+        ),))
+      assert commercial_store.is_file()
+      captured.append(envelope)
+    finally:
+      admission.event_channel.close()
+      if admission.approval_channel is not None:
+        admission.approval_channel.close()
+      admission.claim_signer.close()
+      admission.verified_session_log.close()
+    raise CapturedLaunch()
+
+  monkeypatch.setattr(autonomous_runner.asyncio, "create_subprocess_exec", capture_spawn)
+  config = GatewayServerConfig(
+    tenant_id=TENANT_ID,
+    model_registry=INITIAL_MODEL_REGISTRY,
+    model_selection_policy=INITIAL_MODEL_SELECTION_POLICY,
+    build_chat_runtime=no_model,
+    autonomous_api_dir=API_DIR,
+    service_provider_handles={"anthropic": _test_service_credential_handle()},
+    autonomous_capability_binding_resolver=_test_autonomous_capability_binding,
+    claim_signing_authority=GatewayClaimSigningAuthority(HMAC_KEY),
+  )
+  with fake_user_identity():
+    app = create_app(
+      config, containment=ContainmentSettings(), log=logging.getLogger(__name__),
+      commercial_runtime=commercial_runtime,
+    )
+
+    async def launch():
+      with pytest.raises(CapturedLaunch):
+        await _launching_under(app.state.subprocess_registry).start(
+          role="owner", profile="analyst", mode="task", task="summarize",
+          user_id=USER_ID, user_email=USER_EMAIL,
+        )
+
+    asyncio.run(launch())
+  assert len(captured) == 1
+
 
 
 def test_owner_capacity_counts_only_live_processes_for_exact_owner(
@@ -1111,20 +1467,20 @@ def test_real_owned_sentinel_output_projection_failure_is_value_free(
     oversized=True,
   )
 
-  assert status == {
-    "error": "child_output_projection_failed",
-    "kind": "error",
-    "version": 1,
-  }
-  # Import-time diagnostics share the log; the oversized child line does not.
-  assert persisted.endswith(b"<secret-sanitization-failed>\n")
-  assert persisted.count(b"<secret-sanitization-failed>") == 1
+  # Overlong child stdout lines are truncated value-free without failing the run
+  # or leaking any secret bytes from the oversized line.
+  assert status == {"kind": "exited", "returncode": 0, "version": 1}
+  assert b"<child-output-line-truncated>\n" in persisted
   assert b"x" * 131073 not in persisted
   assert b"CUSTOM-ACTIVE-CREDENTIAL-autonomous-output-8f21d7" not in persisted
 
   class AsyncStatus:
     async def readline(self) -> bytes:
-      return json.dumps(status).encode("utf-8") + b"\n"
+      return json.dumps({
+        "error": "child_output_projection_failed",
+        "kind": "error",
+        "version": 1,
+      }).encode("utf-8") + b"\n"
 
   class StatusFakeProcess(SlowFakeProcess):
     def __init__(self) -> None:
@@ -1139,6 +1495,41 @@ def test_real_owned_sentinel_output_projection_failure_is_value_free(
   with pytest.raises(RuntimeError, match="child_output_projection_failed"):
     asyncio.run(registry._read_owned_process_sentinel_status(record))
   assert metrics_snapshot()["secret_boundary_sanitization_failed"] == before + 1
+
+
+def test_launch_prewarm_neither_delays_nor_fails_the_launch(tmp_path) -> None:
+  """The product's launch prewarm (the parent's SEC cache refresh) runs while
+  the launch proceeds: a slow one does not hold it and a failing one does not
+  fail it."""
+  from agent_gateway.autonomous_runner import AutonomousRegistry
+
+  release = threading.Event()
+  seen: list[str | None] = []
+
+  def slow_prewarm(ticker: str | None) -> None:
+    seen.append(ticker)
+    release.wait(10)
+
+  registry = AutonomousRegistry(
+    api_dir=tmp_path, log_dir=tmp_path, autonomous_launch_prewarm=slow_prewarm,
+  )
+  started = time.monotonic()
+  registry._start_launch_prewarm("MSFT")
+  assert time.monotonic() - started < 1
+  deadline = time.monotonic() + 5
+  while not seen and time.monotonic() < deadline:
+    time.sleep(0.01)
+  assert seen == ["MSFT"]
+  release.set()
+
+  def failing_prewarm(_ticker: str | None) -> None:
+    raise RuntimeError("SEC unreachable")
+
+  failing = AutonomousRegistry(
+    api_dir=tmp_path, log_dir=tmp_path, autonomous_launch_prewarm=failing_prewarm,
+  )
+  failing._start_launch_prewarm(None)
+
 
 
 def test_autonomous_runner_event_helper_preserves_parent_override_seams(tmp_path) -> None:
@@ -1226,7 +1617,7 @@ def test_autonomous_runner_status_tail_lines_counts_and_tails(tmp_path) -> None:
     status_tail_lines=2,
   )
   assert payload["record_paths"] == {
-    "task_manifest": str(record.log_path.with_name(f"{record.task_id}.task.json")),
+
     "log": str(record.log_path),
     "events": str(record.events_path),
     "tool_result_spill": str(record.tool_result_spill_dir),
@@ -1316,12 +1707,8 @@ def test_autonomous_runner_claim_helper_uses_parent_aliases(monkeypatch) -> None
   assert claim["PATCHED_SIGNATURE"]
 
 
-def _manifest_path(tmp_path: Path, task_id: str = "bg_0") -> Path:
-  return tmp_path / f"{task_id}.task.json"
-
-
 def _read_manifest(tmp_path: Path, task_id: str = "bg_0") -> dict:
-  return json.loads(_manifest_path(tmp_path, task_id).read_text(encoding="utf-8"))
+  return read_run_manifest(tmp_path, task_id)
 
 
 def _write_manifest(tmp_path: Path, task_id: str = "bg_0", **overrides) -> dict:
@@ -1333,7 +1720,6 @@ def _write_manifest(tmp_path: Path, task_id: str = "bg_0", **overrides) -> dict:
     "capability_bind": _test_capability_bind("autonomous").to_json(),
     "launch_approval_settings": {
       "approval_policy": "approve_all",
-      "approve_live_orders": False,
     },
   }
   manifest_overrides.update(overrides)
@@ -1344,10 +1730,9 @@ def _replace_manifest_payload(
   tmp_path: Path,
   manifest: dict,
   task_id: str = "bg_0",
-) -> bytes:
-  encoded = (json.dumps(manifest, sort_keys=True) + "\n").encode("utf-8")
-  _manifest_path(tmp_path, task_id).write_bytes(encoded)
-  return encoded
+) -> dict:
+  store_run_manifest(tmp_path, manifest)
+  return manifest.copy()
 
 
 def _write_run_files(tmp_path: Path, task_id: str) -> None:
@@ -1374,6 +1759,7 @@ async def _start_and_capture_env(
   identity_resolver=fake_identity_resolver,
   mcp_user_key_lookup=fake_mcp_user_key_lookup,
   ttl_resolver: Callable[[str, str], int | None] | None = None,
+  approval_policy: ApprovalPolicyMode = "approve_all",
 ) -> dict[str, str]:
   from agent_gateway import autonomous_runner
 
@@ -1395,6 +1781,7 @@ async def _start_and_capture_env(
     identity_resolver=identity_resolver,
     mcp_user_key_lookup=mcp_user_key_lookup,
     ttl_resolver=ttl_resolver,
+    approval_policy=approval_policy,
   )
   start_kwargs = {
     "role": "owner",
@@ -1558,7 +1945,7 @@ def test_autonomous_start_keeps_approval_store_parent_only_and_inherits_channel(
     GatewayClaimSigningAuthority,
   )
 
-  registry = AutonomousRegistry(
+  registry = _launching_under(AutonomousRegistry(
     api_dir=API_DIR,
     tenant_id=TENANT_ID,
     python_executable="python3",
@@ -1572,7 +1959,7 @@ def test_autonomous_start_keeps_approval_store_parent_only_and_inherits_channel(
     identity_resolver=fake_identity_resolver,
     mcp_user_key_lookup=fake_mcp_user_key_lookup,
     claim_signing_authority=GatewayClaimSigningAuthority(HMAC_KEY),
-  )
+  ))
 
   async def start_and_wait() -> None:
     payload = await registry.start(
@@ -1605,7 +1992,8 @@ def test_autonomous_start_keeps_approval_store_parent_only_and_inherits_channel(
 _APPROVED_CONTINUATION = {
   "approval_id": "approval-1", "job_id": "bg_7", "tool_call_id": "call-original",
   "nonce": "nonce-1", "tenant_storage_id": USER_ID, "tool_name": "native_write",
-  "decision": "approved", "claim_token": "claim-1", "decision_state_version": 1,
+  "decision": "approved", "decision_state_version": 1,
+  "claim_token_sha256": hashlib.sha256(b"claim-1").hexdigest(),
 }
 
 
@@ -1629,7 +2017,7 @@ def test_autonomous_start_failure_before_credentials_never_commits_the_claim(
     processes.append(SlowFakeProcess())
     return processes[0]
 
-  async def claim(*, store, continuation):
+  async def claim(*, store, continuation, claim_token):
     _ = store
     claims.append(dict(continuation))
     raise ApprovalExecutableBindingError("execution_outcome_unknown")
@@ -1639,7 +2027,10 @@ def test_autonomous_start_failure_before_credentials_never_commits_the_claim(
     autonomous_approval_delivery, "claim_continued_executable_attempt", claim,
   )
   monkeypatch.setenv("AGENT_API_USER_CLAIM_HMAC_KEY", HMAC_KEY)
-  _write_manifest(tmp_path, control_run_id="run-source", state="interrupted")
+  _write_manifest(
+    tmp_path, control_run_id="run-source", state="interrupted",
+    launch_tool_answer=_TOOL_ANSWER,
+  )
   registry = _registry(tmp_path)
 
   async def attempt() -> None:
@@ -1647,6 +2038,7 @@ def test_autonomous_start_failure_before_credentials_never_commits_the_claim(
       role="owner", profile="analyst", mode="task", task="resume",
       user_id=USER_ID, user_email=USER_EMAIL,
       resumed_from="run-source", approval_continuation=dict(_APPROVED_CONTINUATION),
+      approval_claim_token="claim-1",
     )
 
   expected = (
@@ -1673,15 +2065,18 @@ def test_autonomous_start_commits_the_claim_before_the_child_holds_credentials(
 
   processes: list[SlowFakeProcess] = []
   credentials_at_claim: list[bytes] = []
+  envs: list[dict[str, str]] = []
 
   async def fake_exec(*args, **kwargs):
-    _ = args, kwargs
+    _ = args
+    envs.append(dict(kwargs["env"]))
     processes.append(SlowFakeProcess())
     return processes[0]
 
-  async def claim(*, store, continuation):
+  async def claim(*, store, continuation, claim_token):
     _ = store
-    assert continuation["claim_token"] == "claim-1"
+    assert continuation["claim_token_sha256"] == hashlib.sha256(b"claim-1").hexdigest()
+    assert claim_token == "claim-1"
     credentials_at_claim.append(bytes(processes[0].stdin.buffer))
 
   monkeypatch.setattr(autonomous_runner.asyncio, "create_subprocess_exec", fake_exec)
@@ -1689,7 +2084,10 @@ def test_autonomous_start_commits_the_claim_before_the_child_holds_credentials(
     autonomous_approval_delivery, "claim_continued_executable_attempt", claim,
   )
   monkeypatch.setenv("AGENT_API_USER_CLAIM_HMAC_KEY", HMAC_KEY)
-  _write_manifest(tmp_path, control_run_id="run-source", state="interrupted")
+  _write_manifest(
+    tmp_path, control_run_id="run-source", state="interrupted",
+    launch_tool_answer=_TOOL_ANSWER,
+  )
   registry = _registry(tmp_path)
 
   async def launch() -> None:
@@ -1697,10 +2095,19 @@ def test_autonomous_start_commits_the_claim_before_the_child_holds_credentials(
       role="owner", profile="analyst", mode="task", task="resume",
       user_id=USER_ID, user_email=USER_EMAIL,
       resumed_from="run-source", approval_continuation=dict(_APPROVED_CONTINUATION),
+      approval_claim_token="claim-1",
     )
     try:
       assert credentials_at_claim == [b""]
-      assert bytes(processes[0].stdin.buffer) != b""
+      pipe = bytes(processes[0].stdin.buffer)
+      assert pipe != b""
+      # The claim reaches the child on its credential pipe, after it committed...
+      assert json.loads(pipe)["approval_claim_token"] == "claim-1"
+      # ...and nowhere in the signed launch file, which holds only its digest.
+      launch_file = Path(envs[0]["AGENT_AUTONOMOUS_CAPABILITY_ENVELOPE_FILE"])
+      workload = _launched_workload(envs[0])
+      assert "claim-1" not in launch_file.read_text(encoding="utf-8")
+      assert workload.approval_continuation == _APPROVED_CONTINUATION
     finally:
       await registry.cancel(payload["task_id"])
       await registry.shutdown(grace_sec=0.1)
@@ -1708,15 +2115,134 @@ def test_autonomous_start_commits_the_claim_before_the_child_holds_credentials(
   asyncio.run(launch())
 
 
+def test_a_continuation_on_a_replacement_root_names_its_source_journal_in_its_own_stream_root(
+  monkeypatch,
+  tmp_path,
+) -> None:
+  from agent_gateway import autonomous_runner
+  from agent_gateway.control_plane import autonomous_approval_delivery
+
+  processes: list[SlowFakeProcess] = []
+  envs: list[dict[str, str]] = []
+  bogus = Path(".session-log-v2") / "s-0123456789abcdef" / "agentsess_s-0123456789abcdef_owner.jsonl"
+  base_a = tmp_path / "root_a" / "agent-sessions"
+  base_b = tmp_path / "root_b" / "agent-sessions"
+
+  async def fake_exec(*args, **kwargs):
+    _ = args
+    envs.append(dict(kwargs["env"]))
+    processes.append(SlowFakeProcess())
+    return processes[0]
+
+  async def claim(*, store, continuation, claim_token):
+    _ = store, continuation, claim_token
+
+  monkeypatch.setattr(autonomous_runner.asyncio, "create_subprocess_exec", fake_exec)
+  monkeypatch.setattr(
+    autonomous_approval_delivery, "claim_continued_executable_attempt", claim,
+  )
+  monkeypatch.setenv("AGENT_API_USER_CLAIM_HMAC_KEY", HMAC_KEY)
+  monkeypatch.setenv("AGENT_SESSION_LOG_LAYOUT", "v2")
+  monkeypatch.setenv("AGENT_SESSION_LOG_BASE_DIR", str(base_b))
+  base_b.mkdir(parents=True, mode=0o700)
+  _write_manifest(
+    tmp_path, control_run_id="run-source", state="interrupted",
+    launch_tool_answer=_TOOL_ANSWER,
+  )
+  registry = _registry(tmp_path)
+
+  async def launch() -> None:
+    from agent_gateway.approval_store import ApprovalExecutableBindingError
+
+    # A journal outside the successor's own stream root is refused by name, not rebased.
+    with pytest.raises(ApprovalExecutableBindingError):
+      await registry.start(
+        role="owner", profile="analyst", mode="task", task="resume",
+        user_id=USER_ID, user_email=USER_EMAIL,
+        resumed_from="run-source",
+        approval_continuation={
+          **_APPROVED_CONTINUATION, "session_log_path": str(base_a / bogus),
+        },
+        approval_claim_token="claim-1",
+      )
+    assert processes == []
+    # The refused launch prepared the successor's stream; its journal is the one to name.
+    [own_root] = (base_b / ".session-log-v2").iterdir()
+    stream = Path(".session-log-v2") / own_root.name / next(own_root.glob("*.jsonl")).name
+    payload = await registry.start(
+      role="owner", profile="analyst", mode="task", task="resume",
+      user_id=USER_ID, user_email=USER_EMAIL,
+      resumed_from="run-source",
+      approval_continuation={
+        **_APPROVED_CONTINUATION, "session_log_path": str(base_a / stream),
+      },
+      approval_claim_token="claim-1",
+    )
+    try:
+      workload = _launched_workload(envs[0])
+      continuation = workload.approval_continuation
+      assert continuation is not None
+      assert Path(continuation["session_log_path"]) == base_b / stream
+      authority = workload.session_log_authority
+      assert authority is not None and authority.base_path == str(base_b)
+      assert {
+        key: value for key, value in continuation.items() if key != "session_log_path"
+      } == _APPROVED_CONTINUATION
+    finally:
+      await registry.cancel(payload["task_id"])
+      await registry.shutdown(grace_sec=0.1)
+
+  asyncio.run(launch())
+
+
+def test_a_parked_runs_journal_is_held_on_the_desk_replica_before_its_park_commits(
+  monkeypatch,
+  tmp_path,
+  caplog,
+) -> None:
+  from agent_gateway import autonomous_runner
+  from agent_gateway.desk_durability import DeskNotDurable
+
+  journal = tmp_path / "agentsess_s-1_owner.jsonl"
+  journal.write_bytes(b'{"type":"stream_complete"}\n')
+  segments = tmp_path / "agentsess_s-1_owner.segments"
+  segments.mkdir()
+  (segments / "segment-1.jsonl").write_bytes(b"old\n")
+  sidecar = tmp_path / "agentsess_s-1_owner.meta.json"
+  sidecar.write_bytes(b"{}\n")
+  asked: list[list[tuple[str, str | None]]] = []
+  refusal: list[DeskNotDurable] = []
+
+  def require(*, files):
+    asked.append([(os.fspath(entry.path), entry.sha256) for entry in files])
+    if refusal:
+      raise refusal[0]
+
+  monkeypatch.setattr(autonomous_runner, "require_desk_durable", require)
+  monkeypatch.setattr(autonomous_runner, "desk_replica_expected", lambda: True)
+  parked = {"session_log_path": str(journal)}
+  hold = autonomous_runner._hold_parked_journal_on_replica
+  asyncio.run(hold("run-parked", parked))
+  assert asked == [[
+    (str(journal), hashlib.sha256(journal.read_bytes()).hexdigest()),
+    (str(sidecar), hashlib.sha256(b"{}\n").hexdigest()),
+    (str(segments / "segment-1.jsonl"), hashlib.sha256(b"old\n").hexdigest()),
+  ]]
+  # A replica that does not confirm leaves the park standing and says so.
+  refusal.append(DeskNotDurable("no reply from the desk replica"))
+  with caplog.at_level(logging.ERROR, logger=autonomous_runner._LOGGER.name):
+    asyncio.run(hold("run-parked", parked))
+  assert "run-parked" in caplog.text
+  # No journal named, or no replica expected (an unplaced process): nothing is asked.
+  asked.clear()
+  asyncio.run(hold("run-open", None))
+  monkeypatch.setattr(autonomous_runner, "desk_replica_expected", lambda: False)
+  asyncio.run(hold("run-parked", parked))
+  assert asked == []
+
+
 _APPROVAL_FLIPS = [("ask_all", "approve_all"), ("approve_all", "ask_all")]
 
-
-def _operator_file(monkeypatch, tmp_path: Path, **values: object) -> None:
-  from agent_gateway.run_settings import set_operator_setting
-
-  monkeypatch.setenv("HANK_RUN_SETTINGS_PATH", str(tmp_path / "operator-run-settings.json"))
-  for key, value in values.items():
-    set_operator_setting(key, value)
 
 
 def _launched_workload(env: dict[str, str]):
@@ -1736,6 +2262,7 @@ def _resume_for_approval(
   tmp_path: Path,
   *,
   continuation: dict | None,
+  approval_policy: ApprovalPolicyMode = "approve_all",
 ):
   """Run the real start() as the successor of `run-source`; return what it spawned."""
   from agent_gateway import autonomous_runner
@@ -1748,7 +2275,7 @@ def _resume_for_approval(
     spawned.append(dict(kwargs["env"]))
     return FakeProcess()
 
-  async def claim(*, store, continuation):
+  async def claim(*, store, continuation, claim_token):
     _ = store, continuation
 
   monkeypatch.setattr(autonomous_runner.asyncio, "create_subprocess_exec", fake_exec)
@@ -1756,7 +2283,7 @@ def _resume_for_approval(
     autonomous_approval_delivery, "claim_continued_executable_attempt", claim,
   )
   monkeypatch.setenv("AGENT_API_USER_CLAIM_HMAC_KEY", HMAC_KEY)
-  registry = _registry(tmp_path)
+  registry = _registry(tmp_path, approval_policy=approval_policy)
 
   async def launch() -> None:
     payload = await registry.start(
@@ -1769,25 +2296,21 @@ def _resume_for_approval(
   return registry, spawned, launch
 
 
-@pytest.mark.parametrize(("launch_value", "flipped"), _APPROVAL_FLIPS)
-def test_first_launch_signs_and_persists_the_operator_snapshot_it_took(
+@pytest.mark.parametrize("launch_value", ["ask_all", "approve_all"])
+def test_first_launch_signs_and_persists_the_policy_it_launched_under(
   monkeypatch,
   tmp_path,
   launch_value: str,
-  flipped: str,
 ) -> None:
-  """The parent snapshots the operator file once; a later flip never reaches the run."""
-  from agent_gateway.single_user_policy import current_approval_settings
+  """The launch snapshots the policy bound at its entry and signs and persists that."""
+  env = asyncio.run(_start_and_capture_env(
+    monkeypatch, tmp_path, approval_policy=launch_value,  # type: ignore[arg-type]
+  ))
 
-  _operator_file(monkeypatch, tmp_path, approval_policy=launch_value)
-  env = asyncio.run(_start_and_capture_env(monkeypatch, tmp_path))
-  _operator_file(monkeypatch, tmp_path, approval_policy=flipped, approve_live_orders=True)
-
-  record = {"approval_policy": launch_value, "approve_live_orders": False}
+  record = {"approval_policy": launch_value}
   assert _launched_workload(env).approval_settings == record
-  manifest = json.loads(_manifest_path(tmp_path).read_text(encoding="utf-8"))
+  manifest = _read_manifest(tmp_path)
   assert manifest["launch_approval_settings"] == record
-  assert current_approval_settings().approval_policy == flipped
 
 
 @pytest.mark.parametrize(("pinned", "flipped"), _APPROVAL_FLIPS)
@@ -1795,17 +2318,19 @@ def test_approval_successor_runs_on_the_source_launch_snapshot(
   monkeypatch,
   tmp_path,
   pinned: str,
-  flipped: str,
+  flipped: ApprovalPolicyMode,
 ) -> None:
   """A policy change between park and approve leaves the successor on the launch snapshot."""
-  _operator_file(monkeypatch, tmp_path, approval_policy=flipped, approve_live_orders=True)
-  record = {"approval_policy": pinned, "approve_live_orders": False}
+  # The successor launches under `flipped`; the source's pin is what it runs on.
+  record = {"approval_policy": pinned}
   _write_manifest(
     tmp_path, control_run_id="run-source", state="interrupted",
     launch_approval_settings=record,
+    launch_tool_answer=_TOOL_ANSWER,
   )
   registry, spawned, launch = _resume_for_approval(
     monkeypatch, tmp_path, continuation=dict(_APPROVED_CONTINUATION),
+    approval_policy=flipped,
   )
   asyncio.run(launch())
 
@@ -1820,22 +2345,23 @@ def test_approval_successor_never_reads_a_mode_the_source_child_reported(
   tmp_path,
 ) -> None:
   """No widening: a continuation naming approve_all cannot move a source pinned to ask_all."""
-  _operator_file(monkeypatch, tmp_path, approval_policy="approve_all")
-  pinned = {"approval_policy": "ask_all", "approve_live_orders": False}
+  # The successor launches under approve_all; the source's pin stays ask_all.
+  pinned = {"approval_policy": "ask_all"}
   _write_manifest(
     tmp_path, control_run_id="run-source", state="interrupted",
     launch_approval_settings=pinned,
+    launch_tool_answer=_TOOL_ANSWER,
     approval_continuation={
       **_APPROVED_CONTINUATION,
-      "approval_settings": {"approval_policy": "approve_all", "approve_live_orders": True},
+      "approval_settings": {"approval_policy": "approve_all"},
     },
   )
   reported = {
     **_APPROVED_CONTINUATION,
-    "approval_settings": {"approval_policy": "approve_all", "approve_live_orders": True},
+    "approval_settings": {"approval_policy": "approve_all"},
   }
   _, spawned, launch = _resume_for_approval(
-    monkeypatch, tmp_path, continuation=reported,
+    monkeypatch, tmp_path, continuation=reported, approval_policy="approve_all",
   )
   asyncio.run(launch())
 
@@ -1851,14 +2377,13 @@ def test_a_launch_snapshot_altered_after_signing_fails_the_envelope_verification
     verify_autonomous_launch_envelope,
   )
 
-  _operator_file(monkeypatch, tmp_path, approval_policy="ask_all")
-  env = asyncio.run(_start_and_capture_env(monkeypatch, tmp_path))
+  env = asyncio.run(_start_and_capture_env(monkeypatch, tmp_path, approval_policy="ask_all"))
   raw = Path(env[AUTONOMOUS_CAPABILITY_ENVELOPE_FILE_ENV]).read_text(encoding="utf-8")
   verify_autonomous_launch_envelope(HMAC_KEY, raw)
 
   for forged in (
-    {"approval_policy": "approve_all", "approve_live_orders": False},
-    {"approval_policy": "ask_all", "approve_live_orders": True},
+    {"approval_policy": "approve_all"},
+    {"approval_policy": "ask_all", "extra": True},
     None,
   ):
     payload = json.loads(raw)
@@ -1895,18 +2420,18 @@ def test_plain_resume_of_a_pre_pin_run_is_a_new_launch_with_a_fresh_snapshot(
   monkeypatch,
   tmp_path,
 ) -> None:
-  _operator_file(monkeypatch, tmp_path, approval_policy="ask_all")
+  # No pinned snapshot on the source: the successor launches under the entry's policy.
   _write_manifest(
     tmp_path, control_run_id="run-source", state="interrupted",
     launch_approval_settings=None,
   )
   registry, spawned, launch = _resume_for_approval(
-    monkeypatch, tmp_path, continuation=None,
+    monkeypatch, tmp_path, continuation=None, approval_policy="ask_all",
   )
   asyncio.run(launch())
 
   assert _launched_workload(spawned[0]).approval_settings == {
-    "approval_policy": "ask_all", "approve_live_orders": False,
+    "approval_policy": "ask_all",
   }
   assert registry._tasks["bg_1"].launch_approval_settings is not None
 
@@ -1919,7 +2444,7 @@ def test_resume_with_an_invalid_persisted_snapshot_is_refused_by_name(
 
   _write_manifest(
     tmp_path, control_run_id="run-source", state="interrupted",
-    launch_approval_settings={"approval_policy": "live_orders_only", "approve_live_orders": False},
+    launch_approval_settings={"approval_policy": "live_orders_only"},
   )
   registry, spawned, launch = _resume_for_approval(
     monkeypatch, tmp_path, continuation=dict(_APPROVED_CONTINUATION),
@@ -1927,6 +2452,577 @@ def test_resume_with_an_invalid_persisted_snapshot_is_refused_by_name(
   with pytest.raises(ApprovalSettingsPinError, match="run-source.*invalid approval settings"):
     asyncio.run(launch())
   assert spawned == []
+
+
+@pytest.mark.parametrize("stored_switch", [True, False])
+def test_a_run_stored_with_the_deleted_live_order_key_resumes_on_its_policy_and_asks(
+  monkeypatch,
+  tmp_path,
+  stored_switch: bool,
+) -> None:
+  """The store drops the key when the registry opens it; the exact reader then
+  reads the run's pinned policy, under which a live order needs a human."""
+  from agent_gateway.single_user_policy import ApprovalSettings, approval_requires_human
+
+  # The source's pinned policy wins over the policy the resume launches under.
+  _write_manifest(
+    tmp_path, control_run_id="run-source", state="interrupted",
+    launch_approval_settings={
+      "approval_policy": "approve_all", "approve_live_orders": stored_switch,
+    },
+    launch_tool_answer=_TOOL_ANSWER,
+  )
+  registry, spawned, launch = _resume_for_approval(
+    monkeypatch, tmp_path, continuation=dict(_APPROVED_CONTINUATION),
+    approval_policy="ask_all",
+  )
+  asyncio.run(launch())
+
+  assert len(spawned) == 1
+  record = _launched_workload(spawned[0]).approval_settings
+  assert record is not None
+  assert record == {"approval_policy": "approve_all"}
+  assert registry._tasks["bg_1"].launch_approval_settings == record
+  assert approval_requires_human(
+    "irreversible", "standard", ApprovalSettings.from_record(record),
+  ) is True
+
+
+_JOB_ID = "job_" + "0123456789abcdef" * 2
+
+
+def _launched_envelope(env: dict[str, str]):
+  from agent_gateway.autonomous_launch_envelope import (
+    AUTONOMOUS_CAPABILITY_ENVELOPE_FILE_ENV,
+    verify_autonomous_launch_envelope,
+  )
+
+  return verify_autonomous_launch_envelope(
+    HMAC_KEY,
+    Path(env[AUTONOMOUS_CAPABILITY_ENVELOPE_FILE_ENV]).read_text(encoding="utf-8"),
+  )
+
+
+def test_a_job_launch_signs_persists_and_reads_back_its_job_identity(
+  monkeypatch,
+  tmp_path,
+) -> None:
+  from agent_workflow_contracts.ids import parse_job_id
+
+  env = asyncio.run(_start_and_capture_env(
+    monkeypatch, tmp_path, start_overrides={"job_id": parse_job_id(_JOB_ID)},
+  ))
+
+  envelope = _launched_envelope(env)
+  assert envelope.job_id == _JOB_ID
+  assert envelope.run_job_id == _JOB_ID
+  assert _read_manifest(tmp_path)["job_id"] == _JOB_ID
+
+  restarted = _registry(tmp_path)
+  record = restarted._tasks["bg_0"]
+  owner = record.owner_user_id
+  assert owner is not None
+  assert record.job_id == _JOB_ID
+  assert restarted.runs_for_job(_JOB_ID, owner) == [record]
+  # Tenant-checked: another owner's read of the same job id finds nothing.
+  assert restarted.runs_for_job(_JOB_ID, owner + "-other") == []
+  assert restarted.runs_for_job("job_" + "f" * 32, owner) == []
+
+
+def test_a_launch_without_a_job_carries_none_and_executes_as_its_task(
+  monkeypatch,
+  tmp_path,
+) -> None:
+  env = asyncio.run(_start_and_capture_env(monkeypatch, tmp_path))
+
+  envelope = _launched_envelope(env)
+  assert envelope.job_id is None
+  assert envelope.run_job_id == envelope.task_id == "bg_0"
+  assert _read_manifest(tmp_path)["job_id"] is None
+  assert _registry(tmp_path)._tasks["bg_0"].job_id is None
+
+
+def test_a_resumed_successor_inherits_its_predecessors_job_identity(
+  monkeypatch,
+  tmp_path,
+) -> None:
+  _write_manifest(
+    tmp_path, control_run_id="run-source", state="interrupted", job_id=_JOB_ID,
+  )
+  registry, spawned, launch = _resume_for_approval(
+    monkeypatch, tmp_path, continuation=None,
+  )
+  asyncio.run(launch())
+
+  predecessor, successor = registry._tasks["bg_0"], registry._tasks["bg_1"]
+  assert predecessor.job_id == successor.job_id == _JOB_ID
+  assert _launched_envelope(spawned[0]).run_job_id == _JOB_ID
+  assert _read_manifest(tmp_path, "bg_1")["job_id"] == _JOB_ID
+  owner = successor.owner_user_id
+  assert owner is not None
+  assert registry.runs_for_job(_JOB_ID, owner) == [successor, predecessor]
+
+
+@pytest.mark.parametrize("job_id", ["bg_9", "job_" + "A" * 32, ""])
+def test_a_manifest_with_a_job_id_off_the_grammar_is_not_rehydrated(
+  tmp_path,
+  job_id: str,
+) -> None:
+  _write_manifest(tmp_path, job_id=job_id)
+  assert "bg_0" not in _registry(tmp_path)._tasks
+
+
+_OBJECTIVE = "Job job_1, brief revision 1, for the analyst.\nScope: build the model."
+
+
+def test_a_skill_launch_signs_persists_and_reads_back_its_objective(
+  monkeypatch,
+  tmp_path,
+) -> None:
+  env = asyncio.run(_start_and_capture_env(
+    monkeypatch, tmp_path, start_overrides={
+      "mode": "skill", "task": None, "skill": "risk.scan",
+      "context": "Ticker: MSFT", "objective": _OBJECTIVE,
+    },
+  ))
+
+  assert _launched_workload(env).objective == _OBJECTIVE
+  manifest = _read_manifest(tmp_path)
+  assert manifest["objective"] == _OBJECTIVE
+  # The direct path repeats signed text on argv, objective after context.
+  cmd = manifest["cmd"]
+  assert cmd[cmd.index("--context"):] == [
+    "--context", "Ticker: MSFT", "--objective", _OBJECTIVE,
+  ]
+  assert _registry(tmp_path)._tasks["bg_0"].objective == _OBJECTIVE
+
+
+def test_a_launch_without_an_objective_persists_none(
+  monkeypatch,
+  tmp_path,
+) -> None:
+  env = asyncio.run(_start_and_capture_env(
+    monkeypatch, tmp_path, start_overrides={
+      "mode": "skill", "task": None, "skill": "risk.scan",
+    },
+  ))
+
+  assert _launched_workload(env).objective is None
+  manifest = _read_manifest(tmp_path)
+  assert manifest["objective"] is None
+  assert "--objective" not in manifest["cmd"]
+  assert _registry(tmp_path)._tasks["bg_0"].objective is None
+
+
+def test_a_successor_inherits_its_predecessors_objective(
+  monkeypatch,
+  tmp_path,
+) -> None:
+  _write_manifest(
+    tmp_path, control_run_id="run-source", state="interrupted",
+    mode="skill", task=None, skill="risk.scan", objective=_OBJECTIVE,
+  )
+  registry, spawned, _launch = _resume_for_approval(
+    monkeypatch, tmp_path, continuation=None,
+  )
+
+  async def launch() -> None:
+    # Both successor paths (an approval vote and an owner resume) start the
+    # successor with resumed_from and no objective of their own.
+    payload = await registry.start(
+      role="owner", profile="analyst", mode="skill", skill="risk.scan",
+      user_id=USER_ID, user_email=USER_EMAIL, resumed_from="run-source",
+    )
+    await registry.wait(payload["task_id"], timeout_sec=1)
+
+  asyncio.run(launch())
+
+  predecessor, successor = registry._tasks["bg_0"], registry._tasks["bg_1"]
+  assert predecessor.objective == successor.objective == _OBJECTIVE
+  assert _launched_workload(spawned[0]).objective == _OBJECTIVE
+  assert _read_manifest(tmp_path, "bg_1")["objective"] == _OBJECTIVE
+
+
+_TOOL_RULES = {
+  "version": 1,
+  "rules": [{"when": {"run_kind": "skill_run"}, "groups": {"fred-mcp": "off"}}],
+}
+
+
+def _tool_rules_document(raw: object = _TOOL_RULES):
+  from agent_gateway.tool_availability import parse_tool_rules_document
+
+  return parse_tool_rules_document(raw, source="test")
+
+
+def test_a_launch_persists_its_tool_rules_outside_the_signed_envelope_and_reads_them_back(
+  monkeypatch,
+  tmp_path,
+) -> None:
+  from agent_gateway.autonomous_launch_envelope import AUTONOMOUS_CAPABILITY_ENVELOPE_FILE_ENV
+
+  env = asyncio.run(_start_and_capture_env(
+    monkeypatch, tmp_path, start_overrides={
+      "mode": "skill", "task": None, "skill": "risk.scan", "tool_rules": _tool_rules_document(),
+    },
+  ))
+
+  assert _read_manifest(tmp_path)["launch_tool_rules"] == _TOOL_RULES
+  # Nothing the child reads carries the rules: the signed bytes are a no-rules launch's.
+  assert "fred-mcp" not in Path(env[AUTONOMOUS_CAPABILITY_ENVELOPE_FILE_ENV]).read_text(encoding="utf-8")
+  # A restart reads the stored document back as an equal typed value.
+  assert _registry(tmp_path)._tasks["bg_0"].launch_tool_rules == _tool_rules_document()
+
+
+def test_a_stored_document_written_in_any_key_order_reads_back_as_an_equal_value(tmp_path) -> None:
+  written = {
+    "version": 1,
+    "rules": [
+      {"groups": {"fred-mcp": "on_demand", "edgar": "shown"}},
+      {"when": {"skill": "risk.scan", "agent_type": "analyst"}, "groups": {"fred-mcp": "off"}},
+    ],
+  }
+  _write_manifest(tmp_path, mode="skill", task=None, skill="risk.scan", launch_tool_rules=written)
+
+  rehydrated = _registry(tmp_path)._tasks["bg_0"].launch_tool_rules
+
+  assert rehydrated is not None
+  assert rehydrated == _tool_rules_document(written) == _tool_rules_document(rehydrated.to_json())
+
+
+@pytest.mark.parametrize(
+  "stored",
+  [
+    {"version": 2, "rules": []},
+    {"version": 1, "rules": [{"groups": {}}]},
+    {"version": 1, "rules": [{"groups": {"fred-mcp": "hidden"}}]},
+    ["not", "a", "document"],
+  ],
+)
+def test_a_manifest_whose_tool_rules_do_not_parse_is_not_rehydrated(
+  tmp_path,
+  stored: object,
+) -> None:
+  _write_manifest(tmp_path, mode="skill", task=None, skill="risk.scan", launch_tool_rules=stored)
+  assert "bg_0" not in _registry(tmp_path)._tasks
+
+
+def test_a_successor_carries_its_sources_tool_rules_and_refuses_its_own(
+  monkeypatch,
+  tmp_path,
+) -> None:
+  from agent_gateway.tool_availability import ToolRulesDocument
+
+  _write_manifest(
+    tmp_path, control_run_id="run-source", state="interrupted",
+    mode="skill", task=None, skill="risk.scan", launch_tool_rules=_TOOL_RULES,
+  )
+  registry, _spawned, _launch = _resume_for_approval(
+    monkeypatch, tmp_path, continuation=None,
+  )
+
+  async def start_successor(
+    tool_rules: ToolRulesDocument | None = None,
+  ) -> dict[str, object]:
+    return await registry.start(
+      role="owner", profile="analyst", mode="skill", skill="risk.scan",
+      user_id=USER_ID, user_email=USER_EMAIL, resumed_from="run-source",
+      tool_rules=tool_rules,
+    )
+
+  async def launch() -> str:
+    with pytest.raises(ValueError):
+      await start_successor(tool_rules=ToolRulesDocument())
+    payload = await start_successor()
+    await registry.wait(str(payload["task_id"]), timeout_sec=1)
+    return str(payload["task_id"])
+
+  successor_id = asyncio.run(launch())
+
+  assert registry._tasks[successor_id].launch_tool_rules == _tool_rules_document()
+  assert _read_manifest(tmp_path, successor_id)["launch_tool_rules"] == _TOOL_RULES
+
+
+_TOOL_ANSWER = {
+  "available": ["docs_fetch", "late_tool"],
+  "shown": ["docs_fetch"],
+  "on_demand": {"late-pack": ["late_tool"]},
+  "not_here": [],
+  "connect": [],
+  "overrides": [],
+  "defaults_version": 1,
+  "defaults_hash": "h",
+  "situation": {
+    "agent_type": "analyst", "surface": "web", "run_kind": "chat_turn",
+    "model_route": None, "tenant": None, "skills": [],
+  },
+}
+
+
+def test_a_successor_carries_its_sources_tool_answer_and_its_manifest_keeps_it(
+  monkeypatch,
+  tmp_path,
+) -> None:
+  _write_manifest(
+    tmp_path, control_run_id="run-source", state="interrupted",
+    mode="skill", task=None, skill="risk.scan", launch_tool_answer=_TOOL_ANSWER,
+  )
+  registry, _spawned, _launch = _resume_for_approval(
+    monkeypatch, tmp_path, continuation=None,
+  )
+
+  async def launch() -> str:
+    payload = await registry.start(
+      role="owner", profile="analyst", mode="skill", skill="risk.scan",
+      user_id=USER_ID, user_email=USER_EMAIL, resumed_from="run-source",
+    )
+    await registry.wait(str(payload["task_id"]), timeout_sec=1)
+    return str(payload["task_id"])
+
+  successor_id = asyncio.run(launch())
+
+  from agent_gateway.tool_availability import ToolAnswer, parse_tool_answer_record
+
+  # Read back as a typed answer, and written again as the record it was read from.
+  carried = registry._tasks[successor_id].launch_tool_answer
+  assert isinstance(carried, ToolAnswer)
+  assert carried == parse_tool_answer_record(_TOOL_ANSWER, source="test")
+  assert carried.shown == ("docs_fetch",)
+  assert carried.on_demand == {"late-pack": ("late_tool",)}
+  assert _read_manifest(tmp_path, successor_id)["launch_tool_answer"] == _TOOL_ANSWER
+
+
+@pytest.mark.asyncio
+async def test_an_answerless_unadmitted_approval_continuation_fails_and_publishes_its_source(
+  monkeypatch, tmp_path,
+) -> None:
+  from agent_gateway.approval_policy import (
+    ApprovalVote, RunContext, build_approval_request, new_approval_id, utc_now,
+  )
+  from agent_gateway.approval_store import SQLiteApprovalStore
+  from agent_gateway.registry_scope import NoRegistryScope
+  from agent_gateway.tool_policy_registry import PreparedToolCall
+
+  _write_manifest(
+    tmp_path, control_run_id="run-source", state="awaiting_approval",
+    mode="task", task="resume", skill=None,
+  )
+  registry = _registry(tmp_path)
+  source = registry._tasks["bg_0"]
+  assert source.admitted_context is None and source.launch_tool_answer is None
+  store = SQLiteApprovalStore(tmp_path / "approvals.sqlite3")
+  registry._approval_store = store
+  bus = ManifestObservingEventBus(tmp_path)
+  registry.set_user_event_bus(bus)
+  request = await store.create(build_approval_request(
+    tool_call_id="call-original", tool_name="native_write", tool_class="state_write",
+    tool_args_redacted={}, args_hash="args-hash", state="pending_user",
+    run_context=RunContext(
+      user_id=USER_ID, request_id=source.control_run_id,
+      session_id=source.task_id, run_id=source.control_run_id, channel="cli",
+      registry_scope=NoRegistryScope(),
+    ),
+  ))
+  await store.record_executable_binding(
+    approval_id=request.approval_id, job_id=source.task_id,
+    tool_call_id=request.tool_call_id, nonce="nonce-1", tenant_storage_id=USER_ID,
+    tool_name=request.tool_name, prepared_call=PreparedToolCall({}),
+    dispatch_context={"call_index": 0, "registry_scope": {"scope_type": "none"}},
+    credential_generation_ref=None,
+  )
+  await store.record_vote(request.approval_id, ApprovalVote(
+    vote_id=new_approval_id(), approval_id=request.approval_id,
+    decider_id=USER_ID, decider_role="owner", decision="approved",
+    decision_reason="Reviewed", decided_at=utc_now(),
+    caller_kind="human", decider_signed_in=True,
+  ))
+  source.approval_continuation = {
+    "approval_id": request.approval_id,
+    "session_log_path": str(tmp_path / "session.jsonl"), "pack_cursor": None,
+  }
+
+  outcome = await registry.continue_approval(
+    approval_id=request.approval_id, tenant_storage_id=USER_ID,
+  )
+
+  assert outcome is not None and outcome.status == "not_restorable"
+  assert outcome.refusal is not None
+  assert outcome.refusal.reason_code == "tool_answer_unpinned"
+  located = await store.locate_request(
+    approval_id=request.approval_id, tenant_storage_id=USER_ID,
+  )
+  assert located is not None
+  assert located.continuation_refusal == {
+    "reason_code": "tool_answer_unpinned",
+    "message": outcome.refusal.message,
+    "resolvable_by_retry": False,
+  }
+  assert source.state == "failed"
+  assert source.error is not None and "tool_answer_unpinned" in source.error
+  assert source.completed_at is not None
+  manifest = _read_manifest(tmp_path)
+  assert manifest["state"] == "failed" and manifest["error"] == source.error
+  assert bus.terminal_manifest_states == ["failed"]
+  assert bus.cleanup_manifest_states == ["failed"]
+  assert len(registry._tasks) == 1 and source.resumed_as == []
+
+
+@pytest.mark.parametrize(
+  "stored",
+  [
+    ["not", "a", "record"],
+    {**_TOOL_ANSWER, "shown": "docs_fetch"},
+    {**_TOOL_ANSWER, "available": ["docs_fetch", 7]},
+    {**_TOOL_ANSWER, "on_demand": {"late-pack": "late_tool"}},
+    {**_TOOL_ANSWER, "defaults_version": "1"},
+    {**_TOOL_ANSWER, "defaults_version": True},
+    {**_TOOL_ANSWER, "extra": 1},
+    {key: value for key, value in _TOOL_ANSWER.items() if key != "defaults_hash"},
+    {**_TOOL_ANSWER, "not_here": [{"tool": "t", "reason": "bored", "detail": "", "layer": None, "essential": False}]},
+    {**_TOOL_ANSWER, "overrides": [{"group": "g", "state": "hidden", "layer": "user"}]},
+  ],
+)
+def test_a_manifest_whose_tool_answer_does_not_parse_is_not_rehydrated(
+  tmp_path,
+  stored: object,
+) -> None:
+  _write_manifest(tmp_path, mode="skill", task=None, skill="risk.scan", launch_tool_answer=stored)
+  assert "bg_0" not in _registry(tmp_path)._tasks
+
+
+def test_a_stored_tool_answer_reads_back_as_the_answer_it_was_written_from() -> None:
+  from agent_gateway.tool_availability import (
+    GroupOverride,
+    NotHere,
+    ToolAnswer,
+    ToolAnswerSituation,
+    parse_tool_answer_record,
+    tool_answer_record,
+  )
+
+  answer = ToolAnswer(
+    available=frozenset({"a", "b"}),
+    shown=("a",),
+    on_demand={"pack": ("b",)},
+    not_here=(NotHere(tool="c", reason="setting", detail="off", layer="user", essential=True),),
+    connect=("srv",),
+    overrides=(GroupOverride(group="pack", state="on_demand", layer="launch"),),
+    defaults_version=3,
+    defaults_hash="h",
+    situation=ToolAnswerSituation(agent_type="analyst", surface="web", run_kind="chat_turn"),
+  )
+  assert parse_tool_answer_record(tool_answer_record(answer), source="test") == answer
+
+
+@pytest.mark.parametrize("objective", ["", " padded ", "a\x00b", 7])
+def test_a_manifest_with_a_malformed_objective_is_not_rehydrated(
+  tmp_path,
+  objective: object,
+) -> None:
+  _write_manifest(tmp_path, mode="skill", task=None, skill="risk.scan", objective=objective)
+  assert "bg_0" not in _registry(tmp_path)._tasks
+
+
+def _control_session():
+  from agent_gateway.session import GatewaySession
+
+  return GatewaySession(
+    session_id="control-session",
+    api_key_hash="test",
+    created_at=1,
+    expires_at=2,
+    user_id=USER_ID,
+    owner_user_id=USER_ID,
+    role="owner",
+    tenant_id=TENANT_ID,
+    channel="cli",
+    kind="control",
+  )
+
+
+def _dispatch(registry, *, job_id: str | None, tmp_path: Path):
+  from types import SimpleNamespace
+
+  from agent_gateway.approval_store import SQLiteApprovalStore
+  from agent_gateway.control_plane.runs_helpers import (
+    AutonomousDispatchRequest,
+    dispatch_autonomous_run,
+  )
+
+  ledger = tmp_path / "ledger"
+  ledger.mkdir(mode=0o700, exist_ok=True)
+  os.chmod(ledger, 0o700)
+  app_state = SimpleNamespace(
+    user_event_bus=None,
+    gateway_approval_store=SQLiteApprovalStore(ledger / "approvals.db"),
+  )
+
+  return dispatch_autonomous_run(
+    registry,
+    _control_session(),
+    app_state,
+    AutonomousDispatchRequest.model_validate({
+      "kind": "autonomous", "profile": "analyst", "mode": "task", "task": "summarize",
+    }),
+    channel=None,
+    job_id=job_id,
+  )
+
+
+class _StartObserved(Exception):
+  pass
+
+
+def test_dispatch_launches_the_run_for_its_job_and_roots_it_at_that_job(
+  monkeypatch,
+  tmp_path,
+) -> None:
+  registry = _registry(tmp_path)
+  started: list[dict] = []
+
+  async def observe_start(**kwargs):
+    started.append(kwargs)
+    raise _StartObserved()
+
+  monkeypatch.setattr(registry, "start", observe_start)
+  for job_id in (_JOB_ID, None):
+    with pytest.raises(_StartObserved):
+      asyncio.run(_dispatch(registry, job_id=job_id, tmp_path=tmp_path))
+
+  job_launch, plain_launch = started
+  assert job_launch["job_id"] == _JOB_ID
+  assert job_launch["parent"].job_id == _JOB_ID
+  # No job: the dispatch root stays the launching session's own, as before.
+  assert plain_launch["job_id"] is None
+  assert plain_launch["parent"].job_id == "control-session"
+
+
+@pytest.mark.parametrize("job_id", ["bg_7", "job_" + "A" * 32, "job_", ""])
+def test_dispatch_refuses_a_job_id_off_the_grammar_before_anything_starts(
+  monkeypatch,
+  tmp_path,
+  job_id: str,
+) -> None:
+  from agent_gateway import autonomous_runner
+  from agent_gateway.control_plane.runs_helpers import InvalidJobId
+
+  spawned: list[object] = []
+
+  async def fake_exec(*args, **kwargs):
+    spawned.append(args)
+    return FakeProcess()
+
+  monkeypatch.setattr(autonomous_runner.asyncio, "create_subprocess_exec", fake_exec)
+  registry = _registry(tmp_path)
+
+  with pytest.raises(InvalidJobId) as raised:
+    asyncio.run(_dispatch(registry, job_id=job_id, tmp_path=tmp_path))
+
+  assert raised.value.code == "invalid_job_id"
+  assert raised.value.http_status == 422
+  assert spawned == []
+  assert registry._tasks == {}
+  assert not any(tmp_path.glob("bg_*"))
 
 
 def test_autonomous_start_signs_exact_session_authority_only(
@@ -1974,6 +3070,77 @@ def test_autonomous_start_signs_exact_session_authority_only(
   assert authority.expires_at - authority.created_at == 7200
   assert resolver_calls == [(USER_ID, AUTONOMOUS_SESSION_AUTHORITY_TTL)]
   assert authority.credential_handle == _test_service_credential_handle()
+
+
+@pytest.mark.parametrize(
+  ("capabilities", "sealed"),
+  [
+    (["team_workspace_write", "enrolled_idea_workbench_write"], ("enrolled_idea_workbench_write", "team_workspace_write")),
+    (None, ()),
+  ],
+)
+def test_autonomous_start_seals_the_launching_sessions_capabilities(
+  monkeypatch,
+  tmp_path,
+  capabilities,
+  sealed,
+) -> None:
+  """The capabilities parent admission read at start() reach the child's sealed session:
+  an enrolled invite admitted into a child holds, there, what admission checked."""
+  from agent_gateway.autonomous_launch_envelope import (
+    AUTONOMOUS_CAPABILITY_ENVELOPE_FILE_ENV,
+    verify_autonomous_launch_envelope,
+  )
+
+  env = asyncio.run(_start_and_capture_env(
+    monkeypatch, tmp_path, start_overrides={"capabilities": capabilities},
+  ))
+  authority = verify_autonomous_launch_envelope(
+    HMAC_KEY,
+    Path(env[AUTONOMOUS_CAPABILITY_ENVELOPE_FILE_ENV]).read_text(encoding="utf-8"),
+  ).session_authority
+  assert authority.ordinary_authority.capabilities == sealed
+  assert authority.to_gateway_session().capabilities == frozenset(sealed)
+
+
+def test_autonomous_approval_continuation_seals_the_capabilities_it_is_started_with(
+  monkeypatch,
+  tmp_path,
+) -> None:
+  """A resumed launch is sealed with the capabilities its caller names, in the
+  successor's record and its signed envelope alike."""
+  from agent_gateway.autonomous_launch_envelope import (
+    AUTONOMOUS_CAPABILITY_ENVELOPE_FILE_ENV,
+    verify_autonomous_launch_envelope,
+  )
+  from agent_gateway.control_plane import autonomous_approval_delivery
+
+  async def claim(*, store, continuation, claim_token):
+    _ = store, continuation
+
+  monkeypatch.setattr(
+    autonomous_approval_delivery, "claim_continued_executable_attempt", claim,
+  )
+  _write_manifest(
+    tmp_path, control_run_id="run-source", state="interrupted",
+    launch_tool_answer=_TOOL_ANSWER,
+  )
+  env = asyncio.run(_start_and_capture_env(
+    monkeypatch, tmp_path,
+    start_overrides={
+      "resumed_from": "run-source",
+      "approval_continuation": dict(_APPROVED_CONTINUATION),
+      "capabilities": frozenset({"enrolled_idea_workbench_write"}),
+    },
+  ))
+  authority = verify_autonomous_launch_envelope(
+    HMAC_KEY,
+    Path(env[AUTONOMOUS_CAPABILITY_ENVELOPE_FILE_ENV]).read_text(encoding="utf-8"),
+  ).session_authority
+  assert authority.ordinary_authority.capabilities == ("enrolled_idea_workbench_write",)
+  assert authority.to_gateway_session().capabilities == frozenset(
+    {"enrolled_idea_workbench_write"}
+  )
 
 
 def test_autonomous_session_authority_ttl_observes_each_owner(
@@ -2164,9 +3331,9 @@ def test_autonomous_start_signs_exact_executable_workload(
     "admitted_skill_execution_limits"
   )
   assert workload_receipt.pop("approval_continuation") is None
+  assert workload_receipt.pop("input_continuation") is None
   assert workload_receipt.pop("approval_settings") == {
     "approval_policy": "approve_all",
-    "approve_live_orders": False,
   }
   assert workload_receipt == expected_workload
   assert admitted_limits == (
@@ -2258,7 +3425,7 @@ def test_autonomous_start_refuses_missing_session_authority_source(
     fake_exec,
   )
   monkeypatch.setenv("AGENT_API_USER_CLAIM_HMAC_KEY", HMAC_KEY)
-  registry = AutonomousRegistry(
+  registry = _launching_under(AutonomousRegistry(
     api_dir=tmp_path,
     tenant_id=tenant_id,
     python_executable="python3",
@@ -2269,7 +3436,7 @@ def test_autonomous_start_refuses_missing_session_authority_source(
     identity_resolver=fake_identity_resolver,
     mcp_user_key_lookup=fake_mcp_user_key_lookup,
     claim_signing_authority=GatewayClaimSigningAuthority(HMAC_KEY),
-  )
+  ))
 
   with pytest.raises(RuntimeError, match=expected_error):
     asyncio.run(
@@ -2285,7 +3452,7 @@ def test_autonomous_start_refuses_missing_session_authority_source(
 
   assert registry._tasks == {}
   assert registry._reserved_slots == 0
-  assert not list(tmp_path.glob("*.task.json"))
+  assert not run_manifest_exists(tmp_path)
 
 
 def test_autonomous_start_does_not_clobber_existing_run_files_after_restart(monkeypatch, tmp_path) -> None:
@@ -2342,7 +3509,7 @@ def test_autonomous_seq_continues_past_legacy_run_files(monkeypatch, tmp_path) -
   (tmp_path / "bg_2.log").write_text("legacy log\n", encoding="utf-8")
   (tmp_path / "bg_7.events.jsonl").write_text("", encoding="utf-8")
   (tmp_path / "bg_9.operator-messages.jsonl").write_text("", encoding="utf-8")
-  (tmp_path / "bg_11.task.json").write_text('{"manifest_version":1}\n', encoding="utf-8")
+  _write_manifest(tmp_path, "bg_11", manifest_version=1)
   (tmp_path / "bg_nope.log").write_text("", encoding="utf-8")
   (tmp_path / "not-bg_99.log").write_text("", encoding="utf-8")
   monkeypatch.setattr(autonomous_runner.asyncio, "create_subprocess_exec", fake_exec)
@@ -2449,7 +3616,7 @@ def test_autonomous_registry_rehydrates_manifest_without_event_file_compatibilit
     "expected_degraded",
   ),
   (
-    ("linux", "landlock-v6", False),
+    ("linux", "landlock", False),
     ("darwin", "darwin-degraded", True),
   ),
 )
@@ -2492,109 +3659,19 @@ def test_autonomous_v7_manifest_without_containment_expectation_loads(
   assert registry._tasks["bg_0"].manifest_version == 8
 
 
-@pytest.mark.parametrize("resolved", [False, True])
-def test_missing_v7_skill_resume_fact_is_resolved_once_and_frozen(
-  tmp_path,
-  resolved,
-) -> None:
+@pytest.mark.parametrize("missing", ["skill_resume_allowed", "admitted_skill_execution_limits", "both"])
+def test_missing_admission_facts_are_skipped_without_resolving_or_rewriting(tmp_path, missing) -> None:
   manifest = _write_manifest(tmp_path, skill="legacy-skill")
-  manifest.pop("skill_resume_allowed")
-  manifest.pop("admitted_skill_execution_limits")
+  for field in ("skill_resume_allowed", "admitted_skill_execution_limits"):
+    if missing in {field, "both"}:
+      manifest.pop(field)
   _replace_manifest_payload(tmp_path, manifest)
-  calls: list[str] = []
-
-  def resolver(skill: str) -> bool:
-    calls.append(skill)
-    return resolved
-
-  registry = _registry(
-    tmp_path,
-    skill_resume_allowed_resolver=resolver,
-  )
-
-  assert calls == ["legacy-skill"]
-  assert registry._tasks["bg_0"].skill_resume_allowed is resolved
-  assert _read_manifest(tmp_path)["skill_resume_allowed"] is resolved
-
-  second = _registry(
-    tmp_path,
-    skill_resume_allowed_resolver=lambda _skill: (_ for _ in ()).throw(
-      AssertionError("frozen manifest must not resolve source again")
-    ),
-  )
-  assert second._tasks["bg_0"].skill_resume_allowed is resolved
-
-
-def test_missing_v7_admission_siblings_resolve_once_and_freeze_together(
-  tmp_path,
-) -> None:
-  from agent_gateway.skill_limits import (
-    AutonomousSkillAdmissionPolicy,
-    SkillExecutionLimits,
-  )
-
-  manifest = _write_manifest(tmp_path, skill="legacy-skill")
-  manifest.pop("skill_resume_allowed")
-  manifest.pop("admitted_skill_execution_limits")
-  old_bytes = _replace_manifest_payload(tmp_path, manifest)
-  calls: list[str] = []
-  expected_limits = SkillExecutionLimits()
-
-  def resolver(skill_name: str) -> AutonomousSkillAdmissionPolicy:
-    calls.append(skill_name)
-    return AutonomousSkillAdmissionPolicy(True, expected_limits)
-
-  registry = _registry(
-    tmp_path,
-    autonomous_skill_admission_policy_resolver=resolver,
-  )
-
-  assert calls == ["legacy-skill"]
-  record = registry._tasks["bg_0"]
-  assert record.skill_resume_allowed is True
-  assert record.admitted_skill_execution_limits == expected_limits
-  frozen = _read_manifest(tmp_path)
-  assert frozen["skill_resume_allowed"] is True
-  assert frozen["admitted_skill_execution_limits"] == {}
-  assert _manifest_path(tmp_path).read_bytes() != old_bytes
-
-  second = _registry(
-    tmp_path,
-    autonomous_skill_admission_policy_resolver=lambda skill_name: (
-      _ for _ in ()
-    ).throw(AssertionError("frozen siblings must not reread source")),
-  )
-  assert second._tasks["bg_0"].admitted_skill_execution_limits == expected_limits
-
-
-def test_missing_v7_limits_preserves_present_resume_sibling(tmp_path) -> None:
-  from agent_gateway.skill_limits import (
-    AutonomousSkillAdmissionPolicy,
-    SkillExecutionLimits,
-  )
-
-  manifest = _write_manifest(
-    tmp_path,
-    skill="legacy-skill",
-    skill_resume_allowed=True,
-  )
-  manifest.pop("admitted_skill_execution_limits")
-  _replace_manifest_payload(tmp_path, manifest)
-  calls: list[str] = []
-  expected_limits = SkillExecutionLimits()
-
-  registry = _registry(
-    tmp_path,
-    autonomous_skill_admission_policy_resolver=lambda skill_name: (
-      calls.append(skill_name)
-      or AutonomousSkillAdmissionPolicy(False, expected_limits)
-    ),
-  )
-
-  assert calls == ["legacy-skill"]
-  assert registry._tasks["bg_0"].skill_resume_allowed is True
-  assert registry._tasks["bg_0"].admitted_skill_execution_limits == expected_limits
-  assert _read_manifest(tmp_path)["skill_resume_allowed"] is True
+  calls = []
+  registry = _registry(tmp_path, skill_resume_allowed_resolver=lambda skill: calls.append(skill) or True)
+  assert registry._tasks == {}
+  assert calls == []
+  assert _read_manifest(tmp_path) == manifest
+  assert _registry(tmp_path)._tasks == {}
 
 
 @pytest.mark.parametrize(
@@ -2656,7 +3733,7 @@ def test_retired_skill_limit_keys_are_dropped_and_not_rederived(
   )
 
 
-def test_missing_v7_non_skill_limits_freeze_null_without_resolver(
+def test_a_non_skill_row_without_skill_execution_limits_is_skipped_and_left_unchanged(
   tmp_path,
 ) -> None:
   manifest = _write_manifest(
@@ -2675,38 +3752,13 @@ def test_missing_v7_non_skill_limits_freeze_null_without_resolver(
     ).throw(AssertionError("non-skill migration must not resolve source")),
   )
 
-  assert registry._tasks["bg_0"].admitted_skill_execution_limits is None
-  assert _read_manifest(tmp_path)["admitted_skill_execution_limits"] is None
+  assert registry._tasks == {}
+  assert _read_manifest(tmp_path) == manifest
 
 
-def test_noncanonical_manifest_filename_cannot_resolve_or_overwrite_task(
-  tmp_path,
-) -> None:
-  _write_manifest(tmp_path, "bg_0", skill_resume_allowed=False)
-  original_bytes = _manifest_path(tmp_path, "bg_0").read_bytes()
-  misplaced = _write_manifest(
-    tmp_path,
-    "bg_1",
-    skill="legacy-skill",
-  )
-  misplaced["task_id"] = "bg_0"
-  misplaced["session_id"] = "bg_0"
-  misplaced.pop("skill_resume_allowed")
-  _replace_manifest_payload(tmp_path, misplaced, "bg_1")
-  calls: list[str] = []
-
-  registry = _registry(
-    tmp_path,
-    skill_resume_allowed_resolver=lambda skill: calls.append(skill) or True,
-  )
-
-  assert calls == []
-  assert set(registry._tasks) == {"bg_0"}
-  assert _manifest_path(tmp_path, "bg_0").read_bytes() == original_bytes
-  assert "skill_resume_allowed" not in _read_manifest(tmp_path, "bg_1")
 
 
-def test_missing_v7_non_skill_resume_fact_freezes_false_without_resolver(
+def test_a_non_skill_row_without_the_skill_resume_fact_is_skipped_and_left_unchanged(
   tmp_path,
 ) -> None:
   manifest = _write_manifest(
@@ -2725,8 +3777,8 @@ def test_missing_v7_non_skill_resume_fact_freezes_false_without_resolver(
     ),
   )
 
-  assert registry._tasks["bg_0"].skill_resume_allowed is False
-  assert _read_manifest(tmp_path)["skill_resume_allowed"] is False
+  assert registry._tasks == {}
+  assert _read_manifest(tmp_path) == manifest
 
 
 @pytest.mark.parametrize("value", [None, 0, 1, "true", [], {}])
@@ -2758,92 +3810,10 @@ def test_present_v7_non_skill_true_resume_fact_is_rejected(tmp_path) -> None:
   assert _registry(tmp_path)._tasks == {}
 
 
-def test_missing_v7_resume_freeze_pre_replace_failure_preserves_old_bytes(
-  monkeypatch,
-  tmp_path,
-) -> None:
-  from agent_gateway import autonomous_runner_state
-
-  manifest = _write_manifest(tmp_path, skill="legacy-skill")
-  manifest.pop("skill_resume_allowed")
-  manifest.pop("admitted_skill_execution_limits")
-  old_bytes = _replace_manifest_payload(tmp_path, manifest)
-
-  def fail_replace(_source: Path, _destination: Path) -> None:
-    raise OSError("injected pre-replace failure")
-
-  monkeypatch.setattr(autonomous_runner_state, "_os_replace", fail_replace)
-
-  with pytest.raises(
-    RuntimeError,
-    match="failed to persist autonomous skill admission compatibility facts",
-  ):
-    _registry(tmp_path, skill_resume_allowed_resolver=lambda _skill: True)
-
-  assert _manifest_path(tmp_path).read_bytes() == old_bytes
-
-
-def test_missing_v7_resume_resolver_failure_preserves_old_bytes(
-  tmp_path,
-) -> None:
-  manifest = _write_manifest(tmp_path, skill="legacy-skill")
-  manifest.pop("skill_resume_allowed")
-  manifest.pop("admitted_skill_execution_limits")
-  old_bytes = _replace_manifest_payload(tmp_path, manifest)
-
-  with pytest.raises(RuntimeError, match="unexpected resolver failure"):
-    _registry(
-      tmp_path,
-      skill_resume_allowed_resolver=lambda _skill: (_ for _ in ()).throw(
-        RuntimeError("unexpected resolver failure")
-      ),
-    )
-
-  assert _manifest_path(tmp_path).read_bytes() == old_bytes
-
-
-def test_missing_v7_resume_freeze_post_replace_failure_aborts_then_rehydrates(
-  monkeypatch,
-  tmp_path,
-) -> None:
-  from agent_gateway import autonomous_runner_state
-
-  manifest = _write_manifest(tmp_path, skill="legacy-skill")
-  manifest.pop("skill_resume_allowed")
-  manifest.pop("admitted_skill_execution_limits")
-  _replace_manifest_payload(tmp_path, manifest)
-  original_fsync = autonomous_runner_state.os.fsync
-
-  def fail_directory_fsync(fd: int) -> None:
-    if stat.S_ISDIR(os.fstat(fd).st_mode):
-      raise OSError("injected post-replace directory fsync failure")
-    original_fsync(fd)
-
-  monkeypatch.setattr(
-    autonomous_runner_state.os,
-    "fsync",
-    fail_directory_fsync,
-  )
-  with pytest.raises(
-    RuntimeError,
-    match="failed to persist autonomous skill admission compatibility facts",
-  ):
-    _registry(tmp_path, skill_resume_allowed_resolver=lambda _skill: True)
-
-  assert _read_manifest(tmp_path)["skill_resume_allowed"] is True
-  assert _read_manifest(tmp_path)["admitted_skill_execution_limits"] == {}
-  monkeypatch.setattr(autonomous_runner_state.os, "fsync", original_fsync)
-  registry = _registry(
-    tmp_path,
-    skill_resume_allowed_resolver=lambda _skill: (_ for _ in ()).throw(
-      AssertionError("complete replacement must be idempotent")
-    ),
-  )
-  assert registry._tasks["bg_0"].skill_resume_allowed is True
 
 
 @pytest.mark.parametrize("state", ["completed", "running"])
-def test_missing_v7_resume_freeze_refuses_active_prior_owner(
+def test_a_skill_row_without_its_admission_facts_is_skipped_unresolved_and_left_unchanged_whatever_its_lease(
   tmp_path,
   state,
 ) -> None:
@@ -2861,21 +3831,24 @@ def test_missing_v7_resume_freeze_refuses_active_prior_owner(
   fcntl.flock(lease_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
   calls: list[str] = []
   try:
-    with pytest.raises(RuntimeError, match="prior owner is active"):
-      _registry(
-        tmp_path,
-        skill_resume_allowed_resolver=lambda skill: calls.append(skill) or True,
-      )
+    registry = _registry(
+      tmp_path,
+      skill_resume_allowed_resolver=lambda skill: calls.append(skill) or True,
+    )
+    assert registry._tasks == {}
   finally:
     os.close(lease_fd)
 
   assert calls == []
-  assert _manifest_path(tmp_path).read_bytes() == old_bytes
+  assert _read_manifest(tmp_path) == old_bytes
 
 
 def test_gateway_generic_admission_resolver_preserves_source_semantics(
   tmp_path,
 ) -> None:
+  from agent_gateway.autonomous_capability_handoff import (
+    AutonomousLaunchAdmissionRefused,
+  )
   from agent_gateway.server import _generic_skill_admission_policy_resolver
   from agent_gateway.skill_limits import SkillExecutionLimits
 
@@ -2917,8 +3890,12 @@ Do writer work.
     SkillExecutionLimits()
   )
   assert resolver("writer").skill_resume_allowed is False
-  with pytest.raises(FileNotFoundError):
+  with pytest.raises(AutonomousLaunchAdmissionRefused) as missing:
     resolver("missing")
+  assert missing.value.http_status == 422
+  assert missing.value.payload()["code"] == "operation_unavailable"
+  assert "Skill 'missing' not found" in missing.value.payload()["detail"]
+  assert isinstance(missing.value.__cause__, FileNotFoundError)
   with pytest.raises(ValueError):
     resolver("malformed")
 
@@ -2962,6 +3939,7 @@ def test_effective_resume_projection_preserves_dynamic_narrowing_order(
     ("budget_limited", "interrupted", True),
     ("killed", "cancelled", True),
     ("cancelled", "cancelled", True),
+    ("paused", "paused", True),
     ("finished", "completed", False),
     ("completed", "completed", False),
     ("continued", "completed", False),
@@ -2987,14 +3965,330 @@ def test_resume_eligibility_is_the_public_state_classification(
     skill="frozen-skill",
     skill_resume_allowed=True,
   )
-  record = _registry(tmp_path)._tasks["bg_0"]
+  registry = _registry(tmp_path)
+  record = registry._tasks["bg_0"]
   record.state = internal_state
 
-  run = _autonomous_run_from_task(record)
+  run = _autonomous_run_from_task(record, registry=registry, pending_approval_refs=[])
 
   assert run.state == public_state
   assert _autonomous_task_resumable(record) is resumable
   assert run.resumable is resumable
+
+
+def _pause_owner_session(owner_user_id: str = USER_ID):
+  from agent_gateway.session import GatewaySession
+
+  return GatewaySession(
+    session_id="pause-control-session",
+    api_key_hash="test",
+    created_at=1,
+    expires_at=2,
+    user_id=owner_user_id,
+    owner_user_id=owner_user_id,
+    role="owner",
+    tenant_id=TENANT_ID,
+    channel="cli",
+    kind="control",
+  )
+
+
+def _live_skill_run(tmp_path: Path, *, skill_resume_allowed: bool = True):
+  """A rehydrated skill run put back to running on a live (fake) child."""
+  _write_manifest(
+    tmp_path,
+    state="interrupted",
+    skill="frozen-skill",
+    skill_resume_allowed=skill_resume_allowed,
+  )
+  registry = _registry(tmp_path)
+  record = registry._tasks["bg_0"]
+  record.state = "running"
+  record.proc = SlowFakeProcess()
+  assert record.operator_inbox_path is not None
+  assert record.operator_inbox_path.read_bytes() == b""
+  return registry, record
+
+
+def _inbox_lines(record) -> list[dict]:
+  return [
+    json.loads(line)
+    for line in record.operator_inbox_path.read_text(encoding="utf-8").splitlines()
+  ]
+
+
+def test_pausable_is_the_owner_resume_capability_on_a_live_child(tmp_path) -> None:
+  from agent_gateway.control_plane.runs_helpers import (
+    _autonomous_run_from_task,
+    autonomous_run_resumable,
+  )
+
+  registry, record = _live_skill_run(tmp_path)
+  run = _autonomous_run_from_task(record, registry=registry, pending_approval_refs=[])
+  assert run.state == "running"
+  assert autonomous_run_resumable(record) is True
+  assert run.pausable is True
+  assert run.resumable is False
+
+  record.skill_resume_allowed = False
+  assert autonomous_run_resumable(record) is False
+  assert _autonomous_run_from_task(record, registry=registry, pending_approval_refs=[]).pausable is False
+
+  record.skill_resume_allowed = True
+  record.state = "paused"
+  paused = _autonomous_run_from_task(record, registry=registry, pending_approval_refs=[])
+  assert paused.state == "paused"
+  assert paused.pausable is False
+  assert paused.resumable is True
+
+
+def test_pause_appends_one_typed_inbox_record_beside_operator_messages(
+  tmp_path,
+) -> None:
+  from types import SimpleNamespace
+
+  from agent_gateway.autonomous_control_contract import (
+    AUTONOMOUS_OPERATOR_PAUSE_RECORD_FIELDS,
+  )
+  from agent_gateway.control_plane.runs_helpers import pause_autonomous_run
+
+  async def _case() -> None:
+    registry, record = _live_skill_run(tmp_path)
+    session = _pause_owner_session()
+    first = await pause_autonomous_run(
+      registry, session, SimpleNamespace(), record.control_run_id,
+    )
+    second = await pause_autonomous_run(
+      registry, session, SimpleNamespace(), record.control_run_id,
+    )
+    assert first.state == second.state == "running"
+    (pause,) = _inbox_lines(record)
+    assert set(pause) == AUTONOMOUS_OPERATOR_PAUSE_RECORD_FIELDS
+    assert pause["kind"] == "operator_pause"
+    assert (
+      pause["task_id"], pause["control_run_id"], pause["session_id"], pause["channel_id"],
+    ) == (
+      record.task_id, record.control_run_id, record.session_id, record.channel_id,
+    )
+
+    # A steer still lands beside the pause record, and the message lookup
+    # that projects it reads past the pause line.
+    delivery = await registry.send_operator_message(
+      record.control_run_id,
+      user_id=USER_ID,
+      channel=record.channel,
+      message="keep going",
+      message_id="message-1",
+    )
+    assert delivery["delivery_status"] == "delivered"
+    assert [line["kind"] for line in _inbox_lines(record)] == [
+      "operator_pause",
+      "operator_message",
+    ]
+    assert await registry.pause(record.task_id) == "duplicate"
+    assert len(_inbox_lines(record)) == 2
+
+  asyncio.run(_case())
+
+
+def test_pause_refuses_a_run_the_owner_cannot_resume_and_sends_nothing(
+  tmp_path,
+) -> None:
+  from types import SimpleNamespace
+
+  from agent_gateway.control_plane.runs_helpers import (
+    RunNotPausable,
+    pause_autonomous_run,
+  )
+
+  async def _case() -> None:
+    registry, record = _live_skill_run(tmp_path, skill_resume_allowed=False)
+    with pytest.raises(RunNotPausable) as refused:
+      await pause_autonomous_run(
+        registry, _pause_owner_session(), SimpleNamespace(), record.control_run_id,
+      )
+    assert refused.value.code == "autonomous_run_not_resumable"
+    assert refused.value.alternatives == ("cancel", "steer")
+    assert refused.value.http_status == 409
+    assert refused.value.to_detail()["alternatives"] == ["cancel", "steer"]
+    assert record.operator_inbox_path is not None
+    assert record.operator_inbox_path.read_bytes() == b""
+
+  asyncio.run(_case())
+
+
+@pytest.mark.parametrize(
+  ("internal_state", "code", "alternatives"),
+  [
+    ("paused", None, None),
+    ("interrupted", "autonomous_run_settled", ("resume",)),
+    ("finished", "autonomous_run_settled", ()),
+    ("awaiting_approval", "autonomous_run_not_running", ("cancel",)),
+  ],
+)
+def test_pause_answers_what_is_true_of_a_run_that_is_not_running(
+  tmp_path,
+  internal_state: str,
+  code: str | None,
+  alternatives: tuple[str, ...] | None,
+) -> None:
+  from types import SimpleNamespace
+
+  from agent_gateway.control_plane.runs_helpers import (
+    RunNotPausable,
+    pause_autonomous_run,
+  )
+
+  async def _case() -> None:
+    registry, record = _live_skill_run(tmp_path)
+    record.state = internal_state
+    if code is None:
+      run = await pause_autonomous_run(
+        registry, _pause_owner_session(), SimpleNamespace(), record.control_run_id,
+      )
+      assert run.state == "paused"
+    else:
+      with pytest.raises(RunNotPausable) as refused:
+        await pause_autonomous_run(
+          registry, _pause_owner_session(), SimpleNamespace(), record.control_run_id,
+        )
+      assert refused.value.code == code
+      assert refused.value.alternatives == alternatives
+    assert record.operator_inbox_path is not None
+    assert record.operator_inbox_path.read_bytes() == b""
+
+  asyncio.run(_case())
+
+
+def test_pause_of_another_owners_run_is_not_found(tmp_path) -> None:
+  from types import SimpleNamespace
+
+  from agent_gateway.control_plane.runs_helpers import (
+    AutonomousRunNotFound,
+    pause_autonomous_run,
+  )
+
+  async def _case() -> None:
+    registry, record = _live_skill_run(tmp_path)
+    with pytest.raises(AutonomousRunNotFound):
+      await pause_autonomous_run(
+        registry,
+        _pause_owner_session(owner_user_id="someone-else"),
+        SimpleNamespace(),
+        record.control_run_id,
+      )
+    assert record.operator_inbox_path is not None
+    assert record.operator_inbox_path.read_bytes() == b""
+
+  asyncio.run(_case())
+
+_OPERATOR_PAUSE_TERMINAL = {
+  "type": "stream_complete",
+  "terminal_disposition": "interrupted",
+  "reason": "operator_pause",
+}
+
+
+def test_operator_pause_terminal_without_owner_pause_settles_interrupted(
+  tmp_path,
+) -> None:
+  registry, record = _live_skill_run(tmp_path)
+  assert record.pause_requested_at_ns is None
+  record.event_channel_projected_events = [_OPERATOR_PAUSE_TERMINAL]
+  record.state = "completed"
+  record.exit_code = 0
+  registry._apply_terminal_event_state(record)
+  assert record.state == "interrupted"
+  assert record.error == "operator_pause"
+  assert record.terminal_reason is None
+
+
+def test_operator_pause_terminal_after_pause_settles_paused(tmp_path) -> None:
+  async def _case() -> None:
+    registry, record = _live_skill_run(tmp_path)
+    assert await registry.pause(record.task_id) == "requested"
+    record.event_channel_projected_events = [_OPERATOR_PAUSE_TERMINAL]
+    record.state = "completed"
+    record.exit_code = 0
+    registry._apply_terminal_event_state(record)
+    assert record.state == "paused"
+    assert record.error is None
+
+  asyncio.run(_case())
+
+
+def test_second_pause_after_child_terminal_is_duplicate_and_appends_nothing(
+  tmp_path,
+) -> None:
+  async def _case() -> None:
+    registry, record = _live_skill_run(tmp_path)
+    assert await registry.pause(record.task_id) == "requested"
+    record.event_lines = [_OPERATOR_PAUSE_TERMINAL]
+    proc = record.proc
+    assert isinstance(proc, SlowFakeProcess)
+    proc.returncode = 0
+    inbox_path = record.operator_inbox_path
+    assert inbox_path is not None
+    before = inbox_path.read_bytes()
+    assert await registry.pause(record.task_id) == "duplicate"
+    assert inbox_path.read_bytes() == before
+
+  asyncio.run(_case())
+
+
+def test_a_pause_whose_inbox_append_failed_records_no_intent_and_a_retry_appends(
+  monkeypatch,
+  tmp_path,
+) -> None:
+  from agent_gateway import autonomous_runner
+  from agent_gateway.autonomous_control_files import AutonomousControlAppendError
+
+  real_append = autonomous_runner._append_control_record
+  failures = [AutonomousControlAppendError("disk full", stream_recovered=True)]
+
+  def append_once_failing(record, *, endpoint, payload):
+    if failures:
+      raise failures.pop()
+    real_append(record, endpoint=endpoint, payload=payload)
+
+  monkeypatch.setattr(autonomous_runner, "_append_control_record", append_once_failing)
+
+  async def _case() -> None:
+    registry, record = _live_skill_run(tmp_path)
+    with pytest.raises(AutonomousControlAppendError):
+      await registry.pause(record.task_id)
+    assert record.pause_requested_at_ns is None
+    assert record.cancellation_requested is False
+    assert await registry.pause(record.task_id) == "requested"
+    assert record.pause_requested_at_ns is not None
+    assert [line["kind"] for line in _inbox_lines(record)] == ["operator_pause"]
+
+  asyncio.run(_case())
+
+
+def test_pause_requested_at_ns_round_trips_and_a_malformed_value_skips_the_manifest(
+  tmp_path,
+) -> None:
+  async def _case() -> int:
+    registry, record = _live_skill_run(tmp_path)
+    assert record.pause_requested_at_ns is None
+    assert await registry.pause(record.task_id) == "requested"
+    requested_at_ns = record.pause_requested_at_ns
+    assert requested_at_ns is not None
+    return requested_at_ns
+
+  requested_at_ns = asyncio.run(_case())
+  manifest = _read_manifest(tmp_path)
+  assert manifest["pause_requested_at_ns"] == requested_at_ns
+  assert type(requested_at_ns) is int and requested_at_ns > 0
+  rehydrated = _registry(tmp_path)._tasks["bg_0"]
+  assert rehydrated.pause_requested_at_ns == requested_at_ns
+
+  stored = _read_manifest(tmp_path)
+  stored["pause_requested_at_ns"] = True
+  store_run_manifest(tmp_path, stored)
+  assert _registry(tmp_path)._tasks == {}
+
 
 
 @pytest.mark.parametrize("schedule_id", [None, "schedule-1"])
@@ -3168,7 +4462,7 @@ def test_autonomous_v7_manifest_rejects_malformed_role(tmp_path, role) -> None:
 def test_autonomous_v7_manifest_rejects_missing_role(tmp_path) -> None:
   manifest = _write_manifest(tmp_path)
   del manifest["role"]
-  _manifest_path(tmp_path).write_text(json.dumps(manifest) + "\n", encoding="utf-8")
+  store_run_manifest(tmp_path, manifest)
 
   assert "bg_0" not in _registry(tmp_path)._tasks
 
@@ -3197,6 +4491,15 @@ def test_rehydrated_manifest_carries_claims_served(
 
   record = _registry(tmp_path)._tasks["bg_0"]
   assert record.claims_served == expected
+
+
+def test_a_stored_manifest_still_carrying_session_log_authority_rehydrates(tmp_path) -> None:
+  _write_manifest(
+    tmp_path,
+    session_log_authority={"layout": "v1", "base_path": str(tmp_path / "sessions")},
+  )
+
+  assert "bg_0" in _registry(tmp_path)._tasks
 
 
 @pytest.mark.parametrize(
@@ -3239,10 +4542,7 @@ def test_autonomous_registry_rejects_v5_manifest_missing_exact_launch_field(
 ) -> None:
   manifest = _write_manifest(tmp_path)
   del manifest[missing_field]
-  _manifest_path(tmp_path).write_text(
-    json.dumps(manifest) + "\n",
-    encoding="utf-8",
-  )
+  store_run_manifest(tmp_path, manifest)
 
   registry = _registry(tmp_path)
 
@@ -3401,6 +4701,39 @@ def test_manifest_unions_disjoint_visible_tool_names(tmp_path) -> None:
   assert manifest["visible_tool_count"] == 2
 
 
+def test_manifest_lists_on_demand_tools_apart_from_the_visible_ones(tmp_path) -> None:
+  _write_manifest(tmp_path, "bg_8", state="blocked", exit_code=0, error="x", completed_at=200.0)
+  registry = _registry(tmp_path)
+  record = registry._tasks["bg_8"]
+  first = {
+    "type": "tool_surface_declared",
+    "allowed_tools": ["a", "late_b", "late_c"],
+    "on_demand_tools": ["late_c", "late_b"],
+    "visible_tool_names": ["a"],
+    "visible_tool_count": 1,
+  }
+  later = {
+    "type": "tool_surface_declared",
+    "allowed_tools": ["a", "late_d"],
+    "on_demand_tools": ["late_d"],
+    "visible_tool_names": ["a"],
+    "visible_tool_count": 1,
+  }
+
+  registry._record_tool_surface(record, first)
+  assert _read_manifest(tmp_path, "bg_8")["on_demand_tools"] == ["late_c", "late_b"]
+  registry._record_tool_surface(record, later)
+
+  manifest = _read_manifest(tmp_path, "bg_8")
+  assert manifest["on_demand_tools"] == ["late_b", "late_c", "late_d"]
+  assert manifest["visible_tool_names"] == ["a"]
+  surface = _registry(tmp_path)._tasks["bg_8"].tool_surface
+  assert surface is not None
+  assert surface["on_demand_tools"] == [
+    "late_b", "late_c", "late_d",
+  ]
+
+
 @pytest.mark.parametrize("legacy_first", [False, True])
 def test_manifest_discards_visible_tool_names_after_legacy_declaration(tmp_path, legacy_first) -> None:
   _write_manifest(tmp_path, "bg_8", state="blocked", exit_code=0, error="x", completed_at=200.0)
@@ -3472,7 +4805,9 @@ def test_autonomous_registry_rehydrates_active_states_as_interrupted(
     exit_code=None,
     error=None,
     completed_at=None,
+    host_boot_id="boot-before-restart",
   )
+  monkeypatch.setattr(autonomous_runner, "host_boot_id", lambda: "boot-after-restart")
   (tmp_path / "bg_0.events.jsonl").write_text(
     '{"type":"text_delta","text":"before restart","ts":456}\n',
     encoding="utf-8",
@@ -3508,7 +4843,9 @@ def test_autonomous_registry_rehydrates_active_state_without_event_timestamp_use
     exit_code=None,
     error=None,
     completed_at=None,
+    host_boot_id="boot-before-restart",
   )
+  monkeypatch.setattr(autonomous_runner, "host_boot_id", lambda: "boot-after-restart")
   (tmp_path / "bg_0.events.jsonl").write_text(
     "\n".join(
       [
@@ -3631,7 +4968,7 @@ def test_autonomous_registry_reads_conventional_event_file(tmp_path, caplog) -> 
 
 def test_autonomous_registry_skips_corrupt_unknown_and_legacy_runs(tmp_path, caplog) -> None:
   (tmp_path / "bg_0.log").write_text("legacy only\n", encoding="utf-8")
-  _manifest_path(tmp_path, "bg_1").write_text("{not-json\n", encoding="utf-8")
+  _write_manifest(tmp_path, "bg_1", role=None)
   _write_manifest(tmp_path, "bg_2", manifest_version=999)
 
   with caplog.at_level(logging.WARNING, logger="agent_gateway.autonomous_runner"):
@@ -3639,8 +4976,71 @@ def test_autonomous_registry_skips_corrupt_unknown_and_legacy_runs(tmp_path, cap
 
   assert registry._tasks == {}
   assert registry._seq == 3
-  assert "Skipping unreadable autonomous task manifest" in caplog.text
   assert "Skipping autonomous manifest with unsupported version" in caplog.text
+
+
+def test_autonomous_registry_names_a_declined_row_with_its_reason_and_leaves_the_row_in_the_store(
+  tmp_path,
+) -> None:
+  from agent_gateway.autonomous_runner_state import DeclinedRun
+
+  _write_manifest(tmp_path, "bg_0")
+  _write_manifest(tmp_path, "bg_1", manifest_version=999)
+  _write_manifest(tmp_path, "bg_2", role=None)
+  first = _registry(tmp_path)
+  stored_before = {task_id: first._run_store.row(task_id) for task_id in ("bg_1", "bg_2")}
+  assert all(row is not None for row in stored_before.values())
+
+  registry = _registry(tmp_path)
+
+  assert set(registry._tasks) == {"bg_0"}
+  assert registry._declined_runs == {
+    "bg_1": DeclinedRun(
+      task_id="bg_1",
+      control_run_id="bg_1",
+      owner_user_id=USER_ID,
+      reason="autonomous manifest with unsupported version",
+    ),
+    "bg_2": DeclinedRun(
+      task_id="bg_2",
+      control_run_id="bg_2",
+      owner_user_id=USER_ID,
+      reason="autonomous manifest with invalid task invariants",
+    ),
+  }
+  assert registry.declined_run_for_owner("bg_1", USER_ID) == registry._declined_runs["bg_1"]
+  assert registry.declined_run_for_owner("bg_2", USER_ID) == registry._declined_runs["bg_2"]
+  # Another owner's row, a registered run and an id no row carries are not declined rows.
+  assert registry.declined_run_for_owner("bg_1", "someone-else") is None
+  assert registry.declined_run_for_owner("bg_0", USER_ID) is None
+  assert registry.declined_run_for_owner("bg_404", USER_ID) is None
+  assert {task_id: registry._run_store.row(task_id) for task_id in stored_before} == stored_before
+
+def test_a_row_with_a_malformed_identity_is_declined_alone_and_the_registry_still_starts(
+  tmp_path,
+) -> None:
+  _write_manifest(tmp_path, "bg_0")
+  _write_manifest(tmp_path, "bg_1", owner_user_id=["not", "an", "id"])
+  _write_manifest(tmp_path, "bg_2", user_slug=1.5)
+  # A row whose owner_user_id is null is owned by nobody: its user_id never stands in
+  # for the owner (stored_run_owner).
+  _write_manifest(tmp_path, "bg_3", owner_user_id=None, user_id=42, user_slug=1.5)
+
+  registry = _registry(tmp_path)
+
+  # The well-formed run is registered; each malformed row is declined by name.
+  assert set(registry._tasks) == {"bg_0"}
+  assert set(registry._declined_runs) == {"bg_1", "bg_2", "bg_3"}
+  assert "owner_user_id" in registry._declined_runs["bg_1"].reason
+  assert "user_slug" in registry._declined_runs["bg_2"].reason
+  # A malformed owner cannot be named, so nobody reads that row as theirs.
+  assert registry._declined_runs["bg_1"].owner_user_id == ""
+  assert registry.declined_run_for_owner("bg_1", USER_ID) is None
+  # A malformed field other than the owner keeps the recorded owner.
+  assert registry.declined_run_for_owner("bg_2", USER_ID) == registry._declined_runs["bg_2"]
+  assert registry._declined_runs["bg_3"].owner_user_id == ""
+  assert registry.declined_run_for_owner("bg_3", "42") is None
+
 
 
 def test_autonomous_registry_warn_once_is_process_and_disk_scoped(tmp_path, caplog) -> None:
@@ -3658,7 +5058,7 @@ def test_autonomous_registry_warn_once_is_process_and_disk_scoped(tmp_path, capl
   assert caplog.text.count("Skipping autonomous manifest with unsupported version") == 1
   assert skip_path.is_file()
   persisted = json.loads(skip_path.read_text(encoding="utf-8"))
-  assert any(str(_manifest_path(tmp_path, "bg_1")) in item for item in persisted)
+  assert any(f"{tmp_path}/bg_1 (row in " in item for item in persisted)
 
   saved_warned = set(autonomous_runner_state._SKIP_WARNED)
   saved_dirs = set(autonomous_runner_state._SKIP_WARNED_LOADED_DIRS)
@@ -3672,8 +5072,7 @@ def test_autonomous_registry_warn_once_is_process_and_disk_scoped(tmp_path, capl
     assert restarted._tasks == {}
     assert "Skipping autonomous manifest with unsupported version" not in caplog.text
 
-    manifest_path = _manifest_path(tmp_path, "bg_1")
-    os.utime(manifest_path, (0, manifest_path.stat().st_mtime + 5))
+    store_run_manifest(tmp_path, _read_manifest(tmp_path, "bg_1"))
     autonomous_runner_state._SKIP_WARNED.clear()
     autonomous_runner_state._SKIP_WARNED_LOADED_DIRS.clear()
     caplog.clear()
@@ -3707,85 +5106,32 @@ def test_autonomous_registry_skips_manifest_with_invalid_task_invariants(
   assert "invalid task invariants" in caplog.text
 
 
-def test_autonomous_manifest_write_fsyncs_file_and_directory(
-  monkeypatch,
-  tmp_path,
-) -> None:
-  from agent_gateway import autonomous_runner_state
+def test_autonomous_manifest_write_commits_row_with_private_store_mode(tmp_path) -> None:
+  from agent_gateway.artifact_paths import autonomous_run_store_path
 
   _write_manifest(tmp_path)
   registry = _registry(tmp_path)
   record = registry._tasks["bg_0"]
-  original_fsync = os.fsync
-  fsync_targets: list[str] = []
-
-  def recording_fsync(fd: int) -> None:
-    fd_stat = os.fstat(fd)
-    fsync_targets.append("directory" if stat.S_ISDIR(fd_stat.st_mode) else "file")
-    original_fsync(fd)
-
-  monkeypatch.setattr(autonomous_runner_state.os, "fsync", recording_fsync)
-
+  record.error = "updated"
   assert registry._write_task_manifest(record, checked=True) is True
-  assert fsync_targets == ["file", "directory"]
-  assert stat.S_IMODE(_manifest_path(tmp_path).stat().st_mode) == 0o600
+  assert _read_manifest(tmp_path)["error"] == "updated"
+  assert stat.S_IMODE(autonomous_run_store_path(tmp_path).stat().st_mode) == 0o600
 
 
-def test_autonomous_manifest_delete_fsyncs_parent_and_reports_result(
-  monkeypatch,
-  tmp_path,
-) -> None:
-  from agent_gateway import autonomous_runner_state
-
+def test_autonomous_manifest_delete_reports_result_and_removes_row(tmp_path) -> None:
   _write_manifest(tmp_path)
   registry = _registry(tmp_path)
-  original_fsync = os.fsync
-  directory_fsyncs = 0
-
-  def recording_fsync(fd: int) -> None:
-    nonlocal directory_fsyncs
-    if stat.S_ISDIR(os.fstat(fd).st_mode):
-      directory_fsyncs += 1
-    original_fsync(fd)
-
-  monkeypatch.setattr(
-    autonomous_runner_state.os,
-    "fsync",
-    recording_fsync,
-  )
-
   assert registry._delete_task_manifest("bg_0") is True
-  assert directory_fsyncs == 1
-  assert not _manifest_path(tmp_path).exists()
+  assert not run_manifest_exists(tmp_path)
+  assert registry._delete_task_manifest("bg_0") is True
 
 
-def test_autonomous_manifest_delete_retry_fsyncs_prior_unlink(
-  monkeypatch,
-  tmp_path,
-) -> None:
-  from agent_gateway import autonomous_runner_state
-
+def test_autonomous_manifest_quarantine_hides_row(tmp_path) -> None:
   _write_manifest(tmp_path)
   registry = _registry(tmp_path)
-  original_fsync = os.fsync
-  fail_once = True
-
-  def fail_first_directory_fsync(fd: int) -> None:
-    nonlocal fail_once
-    if fail_once and stat.S_ISDIR(os.fstat(fd).st_mode):
-      fail_once = False
-      raise OSError("injected directory fsync failure")
-    original_fsync(fd)
-
-  monkeypatch.setattr(
-    autonomous_runner_state.os,
-    "fsync",
-    fail_first_directory_fsync,
-  )
-
-  assert registry._delete_task_manifest("bg_0") is False
-  assert not _manifest_path(tmp_path).exists()
-  assert registry._delete_task_manifest("bg_0") is True
+  assert registry._quarantine_task_manifest("bg_0") is True
+  assert not run_manifest_exists(tmp_path)
+  assert _registry(tmp_path)._tasks == {}
 
 
 def test_legacy_autonomous_run_retention_env_no_longer_prunes_on_registry_boot(
@@ -3819,10 +5165,14 @@ def test_legacy_autonomous_run_retention_env_no_longer_prunes_on_registry_boot(
   assert not (tmp_path / ".autonomous-sequence.json").exists()
 
 
-def test_starting_manifest_cleanup_removes_dead_child_spill_before_rehydrate(tmp_path) -> None:
+def test_starting_manifest_cleanup_removes_dead_child_spill_before_rehydrate(monkeypatch, tmp_path) -> None:
+  from agent_gateway import autonomous_runner
+
   spill_dir = tmp_path / "bg_12.tool_result_spill"
   spill_dir.mkdir()
   (spill_dir / "partial.index.json").write_text("partial", encoding="utf-8")
+  # The run's group was claimed in an earlier boot: the owner's observation
+  # that it is gone, which is what lets it write the interrupted record.
   _write_manifest(
     tmp_path,
     "bg_12",
@@ -3830,7 +5180,9 @@ def test_starting_manifest_cleanup_removes_dead_child_spill_before_rehydrate(tmp
     exit_code=None,
     completed_at=None,
     tool_result_spill_dir=str(spill_dir),
+    host_boot_id="boot-before-restart",
   )
+  monkeypatch.setattr(autonomous_runner, "host_boot_id", lambda: "boot-after-restart")
 
   registry = _registry(tmp_path)
 
@@ -4003,7 +5355,7 @@ def test_retired_boot_retention_does_not_attempt_sequence_cursor_persistence(
   assert "Failed to write autonomous run sequence cursor" not in caplog.text
 
 
-def test_autonomous_run_retention_ignores_malformed_manifest_task_id(
+def test_autonomous_run_retention_ignores_malformed_manifest_role(
   monkeypatch,
   tmp_path,
 ) -> None:
@@ -4014,8 +5366,8 @@ def test_autonomous_run_retention_ignores_malformed_manifest_task_id(
   monkeypatch.setenv("AGENT_AUTONOMOUS_RUN_RETENTION_DAYS", "7")
   monkeypatch.setattr(autonomous_runner.time, "time", lambda: now)
   manifest = _write_manifest(tmp_path, "bg_8", state="completed", completed_at=old)
-  manifest["task_id"] = "*"
-  _manifest_path(tmp_path, "bg_8").write_text(json.dumps(manifest) + "\n", encoding="utf-8")
+  manifest["role"] = None
+  store_run_manifest(tmp_path, manifest)
   _write_run_files(tmp_path, "bg_8")
 
   registry = _registry(tmp_path)
@@ -4075,6 +5427,9 @@ def test_autonomous_manifest_committed_before_spawn_with_full_field_set(monkeypa
       _ = args
       starting = _read_manifest(tmp_path)
       assert starting["state"] == "starting"
+      assert starting["process_group_id"] is None
+      assert starting["process_group_pid"] is None
+      assert starting["host_boot_id"] is None
       assert Path(starting["tool_result_spill_dir"]).is_dir()
       assert kwargs["env"]["AGENT_AUTONOMOUS_TOOL_RESULT_SPILL_DIR"] == starting["tool_result_spill_dir"]
       envelope = verify_autonomous_launch_envelope(
@@ -4138,7 +5493,9 @@ def test_autonomous_manifest_committed_before_spawn_with_full_field_set(monkeypa
         "credential_handoff_bytes",
         "claims_served",
         "dispatch_scope",
+        "launch_facts",
         "containment_expectation",
+        "commercial_billing_mode",
         "cmd",
           "log_path",
           "events_path",
@@ -4154,11 +5511,31 @@ def test_autonomous_manifest_committed_before_spawn_with_full_field_set(monkeypa
         "error",
         "terminal_reason",
         "completed_at",
+        "child_completion",
+        "shutdown_window_expiry",
+        "process_reap",
+        "process_group_id",
+        "process_group_pid",
+        "host_boot_id",
+        "terminal_writer",
+        "terminal_writer_epoch",
+        "terminal_basis",
+        "predecessor_bound",
+        "edge_clock",
+        "group_observation",
+        "successor_placement",
+        "successor_took_over",
+        "predecessor_stopped_generation",
+        "pause_requested_at_ns",
         "resumed_from",
         "resumed_as",
+        "job_id",
+        "objective",
         "approval_continuation",
         "launch_approval_settings",
         "resumed_approval_id",
+        "resumed_input_decision_id",
+        "launch_session_log_authority",
         "schedule_id",
         "schedule_name",
         "capability_bind",
@@ -4166,15 +5543,18 @@ def test_autonomous_manifest_committed_before_spawn_with_full_field_set(monkeypa
         "active_servers",
         "allowed_mcp_tools_by_server",
         "allowed_tools",
+        "on_demand_tools",
         "visible_tool_names",
         "visible_tool_count",
       }
       assert manifest["manifest_version"] == 8
+      assert manifest["pause_requested_at_ns"] is None
       assert manifest["active_servers"] is None
       assert manifest["allowed_mcp_tools_by_server"] is None
       assert manifest["allowed_tools"] is None
       assert manifest["visible_tool_count"] is None
       assert manifest["visible_tool_names"] is None
+      assert manifest["on_demand_tools"] is None
       assert manifest["autonomous_in_flight_at_start"] == 1
       assert type(manifest["credential_handoff_bytes"]) is int
       assert manifest["credential_handoff_bytes"] > 0
@@ -4208,7 +5588,7 @@ def test_autonomous_manifest_committed_before_spawn_with_full_field_set(monkeypa
       assert manifest["containment_expectation"] == {
         "platform": sys.platform,
         "expected_backend": (
-          "landlock-v6"
+          "landlock"
           if sys.platform == "linux"
           else "darwin-degraded"
         ),
@@ -4241,7 +5621,6 @@ def test_autonomous_manifest_committed_before_spawn_with_full_field_set(monkeypa
       assert manifest["approval_continuation"] is None
       assert manifest["launch_approval_settings"] == {
         "approval_policy": "approve_all",
-        "approve_live_orders": False,
       }
       assert manifest["resumed_approval_id"] is None
       assert manifest["schedule_id"] is None
@@ -4291,9 +5670,45 @@ def test_autonomous_start_rejects_unredacted_dispatch_scope_before_spawn(monkeyp
       )
 
     assert registry._tasks == {}
-    assert not _manifest_path(tmp_path).exists()
+    assert not run_manifest_exists(tmp_path)
 
   asyncio.run(_case())
+
+
+def test_a_control_run_id_held_by_a_quarantined_row_refuses_the_start_by_name(
+  monkeypatch,
+  tmp_path,
+) -> None:
+  """A quarantined row is not loaded, but its control run id is still taken."""
+  from agent_gateway import autonomous_runner
+  from agent_gateway.autonomous_runner_start import DuplicateControlRunId
+
+  async def fake_exec(*args, **kwargs):
+    _ = args, kwargs
+    raise AssertionError("a refused start must not spawn")
+
+  monkeypatch.setattr(autonomous_runner.asyncio, "create_subprocess_exec", fake_exec)
+  monkeypatch.setenv("AGENT_API_USER_CLAIM_HMAC_KEY", HMAC_KEY)
+  write_v6_manifest(tmp_path, "bg_0", control_run_id="run-quarantined")
+  assert run_store(tmp_path).quarantine("bg_0")
+  registry = _registry(tmp_path)
+  assert registry._tasks == {}
+
+  with pytest.raises(DuplicateControlRunId) as raised:
+    asyncio.run(
+      registry.start(
+        role="owner",
+        profile="analyst",
+        mode="task",
+        task="summarize",
+        user_id=USER_ID,
+        user_email=USER_EMAIL,
+        control_run_id="run-quarantined",
+      )
+    )
+
+  assert raised.value.control_run_id == "run-quarantined"
+  assert registry._tasks == {}
 
 
 def test_autonomous_manifest_removed_when_spawn_fails(monkeypatch, tmp_path) -> None:
@@ -4321,10 +5736,154 @@ def test_autonomous_manifest_removed_when_spawn_fails(monkeypatch, tmp_path) -> 
 
   assert registry._tasks == {}
   assert registry._reserved_slots == 0
-  assert not _manifest_path(tmp_path).exists()
-  assert list(tmp_path.glob("*.task.json")) == []
+  assert not run_manifest_exists(tmp_path)
   assert list(tmp_path.glob("*.events.jsonl")) == []
   assert not (tmp_path / "bg_0.tool_result_spill").exists()
+
+
+def test_in_flight_control_run_id_refuses_the_second_start_before_it_spawns(
+  monkeypatch,
+  tmp_path,
+) -> None:
+  """A start still awaiting spawn already holds the id."""
+  from agent_gateway import autonomous_runner
+  from agent_gateway.autonomous_runner_start import DuplicateControlRunId
+
+  spawn_calls = 0
+  entered_spawn = asyncio.Event()
+  release_spawn = asyncio.Event()
+  spawned: list[SlowFakeProcess] = []
+
+  async def fake_exec(*args, **kwargs):
+    nonlocal spawn_calls
+    _ = args, kwargs
+    spawn_calls += 1
+    proc = SlowFakeProcess()
+    spawned.append(proc)
+    entered_spawn.set()
+    await release_spawn.wait()
+    return proc
+
+  monkeypatch.setattr(autonomous_runner.asyncio, "create_subprocess_exec", fake_exec)
+  monkeypatch.setenv("AGENT_API_USER_CLAIM_HMAC_KEY", HMAC_KEY)
+  registry = _registry(tmp_path)
+
+  async def scenario() -> None:
+    first = asyncio.create_task(registry.start(
+      role="owner",
+      profile="analyst",
+      mode="task",
+      task="summarize",
+      user_id=USER_ID,
+      user_email=USER_EMAIL,
+      control_run_id="run-held",
+    ))
+    await entered_spawn.wait()
+    with pytest.raises(DuplicateControlRunId) as raised:
+      await registry.start(
+        role="owner",
+        profile="analyst",
+        mode="task",
+        task="the other brief",
+        user_id=USER_ID,
+        user_email=USER_EMAIL,
+        control_run_id="run-held",
+      )
+    assert raised.value.control_run_id == "run-held"
+    assert raised.value.code == "duplicate_control_run_id"
+    assert spawn_calls == 1
+    release_spawn.set()
+    payload = await first
+    assert payload["run_id"] == "run-held"
+    with pytest.raises(DuplicateControlRunId):
+      await registry.start(
+        role="owner",
+        profile="analyst",
+        mode="task",
+        task="after registration",
+        user_id=USER_ID,
+        user_email=USER_EMAIL,
+        control_run_id="run-held",
+      )
+    assert spawn_calls == 1
+    spawned[0].returncode = 0
+    await registry.wait(payload["task_id"], timeout_sec=1)
+
+  asyncio.run(scenario())
+
+
+def test_failed_start_before_registration_frees_the_control_run_id(
+  monkeypatch,
+  tmp_path,
+) -> None:
+  """A start that fails before the task is registered leaves the id usable."""
+  from agent_gateway import autonomous_runner
+  from agent_gateway import autonomous_runner_start
+  from agent_gateway.autonomous_runner_start import DuplicateControlRunId
+
+  spawn_calls = 0
+  held = asyncio.Event()
+  release = asyncio.Event()
+  original_binding = autonomous_runner_start.resolve_autonomous_capability_binding
+
+  async def fail_before_registration(resolver, request):
+    _ = resolver, request
+    held.set()
+    await release.wait()
+    raise RuntimeError("binding refused before registration")
+
+  async def fake_exec(*args, **kwargs):
+    nonlocal spawn_calls
+    _ = args, kwargs
+    spawn_calls += 1
+    return FakeProcess()
+
+  monkeypatch.setattr(
+    autonomous_runner_start,
+    "resolve_autonomous_capability_binding",
+    fail_before_registration,
+  )
+  monkeypatch.setattr(autonomous_runner.asyncio, "create_subprocess_exec", fake_exec)
+  monkeypatch.setenv("AGENT_API_USER_CLAIM_HMAC_KEY", HMAC_KEY)
+  registry = _registry(tmp_path)
+
+  async def start_freed():
+    return await registry.start(
+      role="owner",
+      profile="analyst",
+      mode="task",
+      task="summarize",
+      user_id=USER_ID,
+      user_email=USER_EMAIL,
+      control_run_id="run-freed",
+    )
+
+  async def failed() -> None:
+    with pytest.raises(RuntimeError, match="binding refused before registration"):
+      await start_freed()
+
+  async def refused_while_in_flight() -> None:
+    await held.wait()
+    with pytest.raises(DuplicateControlRunId) as raised:
+      await start_freed()
+    assert raised.value.control_run_id == "run-freed"
+    assert spawn_calls == 0
+    release.set()
+
+  async def scenario() -> None:
+    await asyncio.gather(failed(), refused_while_in_flight())
+    assert spawn_calls == 0
+    monkeypatch.setattr(
+      autonomous_runner_start,
+      "resolve_autonomous_capability_binding",
+      original_binding,
+    )
+    payload = await start_freed()
+    assert payload["run_id"] == "run-freed"
+    assert spawn_calls == 1
+    await registry.wait(payload["task_id"], timeout_sec=1)
+
+  asyncio.run(scenario())
 
 
 def test_autonomous_initial_manifest_failure_refuses_before_spawn(
@@ -4345,18 +5904,10 @@ def test_autonomous_initial_manifest_failure_refuses_before_spawn(
     monkeypatch.setattr(autonomous_runner.asyncio, "create_subprocess_exec", fake_exec)
     monkeypatch.setenv("AGENT_API_USER_CLAIM_HMAC_KEY", HMAC_KEY)
     registry = _registry(tmp_path)
-    original_write = registry._write_task_manifest
-    calls = 0
+    def fail_initial_once(*_args, **_kwargs):
+      raise RuntimeError("failed to persist starting autonomous task manifest")
 
-    def fail_initial_once(record, *, checked: bool = False):
-      nonlocal calls
-      calls += 1
-      if calls == 1:
-        assert checked is True
-        return False
-      return original_write(record, checked=checked)
-
-    registry._write_task_manifest = fail_initial_once
+    monkeypatch.setattr(registry._run_store, "reserve_launch", fail_initial_once)
     with pytest.raises(
       RuntimeError,
       match="failed to persist starting autonomous task manifest",
@@ -4373,7 +5924,7 @@ def test_autonomous_initial_manifest_failure_refuses_before_spawn(
     assert spawn_calls == 0
     assert registry._tasks == {}
     assert registry._reserved_slots == 0
-    assert not _manifest_path(tmp_path).exists()
+    assert not run_manifest_exists(tmp_path)
     assert not (tmp_path / "bg_0.tool_result_spill").exists()
 
   asyncio.run(_case())
@@ -4398,17 +5949,19 @@ def test_autonomous_post_spawn_manifest_failure_terminates_child_and_cleans_spil
     monkeypatch.setattr(autonomous_runner.asyncio, "create_subprocess_exec", fake_exec)
     monkeypatch.setenv("AGENT_API_USER_CLAIM_HMAC_KEY", HMAC_KEY)
     registry = _registry(tmp_path)
-    original_write = registry._write_task_manifest
+    from agent_gateway.autonomous_run_store import Lost
+
+    original_finish = registry._run_store.finish_handoff
     failed_running_commit = False
 
-    def fail_running_commit(record, *, checked: bool = False):
+    def fail_running_commit(launch_id, payload):
       nonlocal failed_running_commit
-      if checked and record.state == "running" and not failed_running_commit:
+      if not failed_running_commit:
         failed_running_commit = True
-        return False
-      return original_write(record, checked=checked)
+        return Lost(current=None)
+      return original_finish(launch_id, payload)
 
-    registry._write_task_manifest = fail_running_commit
+    monkeypatch.setattr(registry._run_store, "finish_handoff", fail_running_commit)
     with pytest.raises(RuntimeError, match="commit running autonomous task manifest"):
       await registry.start(
         role="owner",
@@ -4419,11 +5972,14 @@ def test_autonomous_post_spawn_manifest_failure_terminates_child_and_cleans_spil
         user_email=USER_EMAIL,
       )
 
+    if "bg_0" in registry._tasks and registry._tasks["bg_0"].reaper_task is not None:
+      await registry._tasks["bg_0"].reaper_task
     assert process.returncode == -15
     assert failed_running_commit
     assert not (tmp_path / "bg_0.tool_result_spill").exists()
-    assert not _manifest_path(tmp_path).exists()
-    assert registry._tasks == {}
+    launch_row = registry._run_store.launch_of(None, "bg_0")
+    assert launch_row is not None and getattr(launch_row, "phase", None) == "unknown"
+    assert registry._reserved_slots == 0
 
   asyncio.run(_case())
 
@@ -4472,6 +6028,40 @@ def test_autonomous_manifest_updates_on_terminal_reap(
   asyncio.run(_case())
 
 
+def test_a_started_run_stores_its_process_group_and_host_boot(monkeypatch, tmp_path) -> None:
+  from agent_gateway import autonomous_runner
+  from agent_gateway.autonomous_runner_start import host_boot_id
+
+  async def _case() -> None:
+    started: list[FakeProcess] = []
+
+    async def fake_exec(*args, **kwargs):
+      _ = args, kwargs
+      started.append(FakeProcess())
+      return started[-1]
+
+    monkeypatch.setattr(autonomous_runner.asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setenv("AGENT_API_USER_CLAIM_HMAC_KEY", HMAC_KEY)
+    registry = _registry(tmp_path)
+    payload = await registry.start(
+      role="owner", profile="analyst", mode="task", task="summarize",
+      user_id=USER_ID, user_email=USER_EMAIL,
+    )
+    running = read_run_manifest(tmp_path, payload["task_id"])
+    await registry.wait(payload["task_id"], timeout_sec=1)
+    settled = read_run_manifest(tmp_path, payload["task_id"])
+
+    [process] = started
+    boot = host_boot_id()
+    assert isinstance(boot, str) and boot
+    for row in (running, settled):
+      assert (row["process_group_id"], row["process_group_pid"], row["host_boot_id"]) == (
+        process.pid, process.pid, boot,
+      )
+
+  asyncio.run(_case())
+
+
 def test_autonomous_terminal_replace_failure_commits_fenced_failure_before_publish(
   monkeypatch,
   tmp_path,
@@ -4483,38 +6073,26 @@ def test_autonomous_terminal_replace_failure_commits_fenced_failure_before_publi
       _ = args, kwargs
       return FakeProcess()
 
-    manifest_path = _manifest_path(tmp_path)
+    manifest_path = tmp_path
     bus = ManifestObservingEventBus(manifest_path)
-    original_replace = os.replace
     failed_terminal_replace = False
 
-    def fail_first_completed_replace(src, dst, *args, **kwargs):
+    def fail_first_completed_write(record, *, checked=False):
       nonlocal failed_terminal_replace
-      source_path = Path(src)
-      destination_path = Path(dst)
-      if (
-        not failed_terminal_replace
-        and destination_path == manifest_path
-        and source_path.exists()
-      ):
-        payload = json.loads(source_path.read_text(encoding="utf-8"))
-        if payload.get("state") == "completed":
-          failed_terminal_replace = True
-          raise OSError("injected terminal replace failure")
-      return original_replace(src, dst, *args, **kwargs)
+      if not failed_terminal_replace and record.state == "completed":
+        failed_terminal_replace = True
+        return False
+      return original_write(record, checked=checked)
 
     monkeypatch.setattr(
       autonomous_runner.asyncio,
       "create_subprocess_exec",
       fake_exec,
     )
-    monkeypatch.setattr(
-      autonomous_runner.os,
-      "replace",
-      fail_first_completed_replace,
-    )
     monkeypatch.setenv("AGENT_API_USER_CLAIM_HMAC_KEY", HMAC_KEY)
     registry = _registry(tmp_path)
+    original_write = registry._write_task_manifest
+    monkeypatch.setattr(registry, "_write_task_manifest", fail_first_completed_write)
     registry.set_user_event_bus(bus)
     payload = await registry.start(
       role="owner",
@@ -4552,14 +6130,9 @@ def test_autonomous_terminal_replace_failure_commits_fenced_failure_before_publi
   asyncio.run(_case())
 
 
-@pytest.mark.parametrize(
-  "failure_target",
-  ["file", "directory"],
-)
-def test_autonomous_terminal_fsync_failure_commits_fenced_failure_before_publish(
+def test_autonomous_terminal_write_failure_commits_fenced_failure_before_publish(
   monkeypatch,
   tmp_path,
-  failure_target: str,
 ) -> None:
   async def _case() -> None:
     from agent_gateway import autonomous_runner
@@ -4577,7 +6150,7 @@ def test_autonomous_terminal_fsync_failure_commits_fenced_failure_before_publish
       fake_exec,
     )
     monkeypatch.setenv("AGENT_API_USER_CLAIM_HMAC_KEY", HMAC_KEY)
-    manifest_path = _manifest_path(tmp_path)
+    manifest_path = tmp_path
     bus = ManifestObservingEventBus(manifest_path)
     registry = _registry(tmp_path)
     registry.set_user_event_bus(bus)
@@ -4590,34 +6163,18 @@ def test_autonomous_terminal_fsync_failure_commits_fenced_failure_before_publish
       user_email=USER_EMAIL,
     )
 
-    original_fsync = os.fsync
+    original_write = registry._write_task_manifest
     record = registry._tasks[payload["task_id"]]
     fail_once = True
 
-    def fail_terminal_fsync(fd: int) -> None:
+    def fail_terminal_write(record, *, checked=False):
       nonlocal fail_once
-      fd_is_directory = stat.S_ISDIR(os.fstat(fd).st_mode)
-      target_matches = (
-        fd_is_directory
-        if failure_target == "directory"
-        else (
-          not fd_is_directory
-          and (os.fstat(fd).st_dev, os.fstat(fd).st_ino)
-          != (record.events_device, record.events_inode)
-        )
-      )
-      if fail_once and target_matches:
+      if fail_once and record.state == "completed":
         fail_once = False
-        raise OSError(
-          f"injected terminal {failure_target} fsync failure"
-        )
-      original_fsync(fd)
+        return False
+      return original_write(record, checked=checked)
 
-    monkeypatch.setattr(
-      autonomous_runner_state.os,
-      "fsync",
-      fail_terminal_fsync,
-    )
+    monkeypatch.setattr(registry, "_write_task_manifest", fail_terminal_write)
     process.returncode = 0
 
     status = await registry.wait(payload["task_id"], timeout_sec=1)
@@ -4658,7 +6215,7 @@ def test_autonomous_double_terminal_manifest_failure_removes_stale_manifest_with
       fake_exec,
     )
     monkeypatch.setenv("AGENT_API_USER_CLAIM_HMAC_KEY", HMAC_KEY)
-    manifest_path = _manifest_path(tmp_path)
+    manifest_path = tmp_path
     bus = ManifestObservingEventBus(manifest_path)
     registry = _registry(tmp_path)
     registry.set_user_event_bus(bus)
@@ -4671,18 +6228,10 @@ def test_autonomous_double_terminal_manifest_failure_removes_stale_manifest_with
       user_email=USER_EMAIL,
     )
     record = registry._tasks[payload["task_id"]]
-    original_replace = os.replace
+    def fail_terminal_write(record, *, checked=False):
+      return False
 
-    def fail_terminal_replaces(src, dst, *args, **kwargs):
-      if Path(dst) == manifest_path:
-        raise OSError("injected persistent terminal replace failure")
-      return original_replace(src, dst, *args, **kwargs)
-
-    monkeypatch.setattr(
-      autonomous_runner.os,
-      "replace",
-      fail_terminal_replaces,
-    )
+    monkeypatch.setattr(registry, "_write_task_manifest", fail_terminal_write)
     process.returncode = 0
 
     status = await registry.wait(payload["task_id"], timeout_sec=1)
@@ -4695,7 +6244,7 @@ def test_autonomous_double_terminal_manifest_failure_removes_stale_manifest_with
     assert status["state"] == "failed"
     assert "could not be durably persisted" in (status["error"] or "")
     assert record.terminal_manifest_committed is False
-    assert not manifest_path.exists()
+    assert not run_manifest_exists(tmp_path)
     assert bus.terminal_manifest_states == []
     assert bus.cleanup_manifest_states == []
     assert not any(
@@ -4831,7 +6380,7 @@ def test_process_exit_wakes_reaper_fences_group_then_settles_channel(
   asyncio.run(_case())
 
 
-def test_pre_ack_cancellation_interrupts_signals_and_settles(
+def test_pre_ack_cancellation_requests_shutdown_and_keeps_the_acknowledged_terminal(
   monkeypatch,
   tmp_path,
 ) -> None:
@@ -4860,6 +6409,12 @@ def test_pre_ack_cancellation_interrupts_signals_and_settles(
       return process
 
     def tracked_group_signal(_process_group_id: int, signal_number: int) -> None:
+      if signal_number == 0:
+        # The reaper's probe of the group changes nothing; it answers "no such
+        # process" once the fake's only member has exited.
+        if process.returncode is not None:
+          raise ProcessLookupError(_process_group_id)
+        return
       observations.append(signal.Signals(signal_number).name)
       if signal_number == signal.SIGKILL:
         process.kill()
@@ -4895,9 +6450,13 @@ def test_pre_ack_cancellation_interrupts_signals_and_settles(
     status = await registry.cancel(payload["task_id"])
     record = registry._tasks[payload["task_id"]]
 
+    # Shutdown is requested first; the child's terminal arrives inside the
+    # window and is acknowledged, so the channel is never interrupted.
     assert record.event_channel_task is not None
-    assert observations[:2] == ["interrupt", "SIGTERM"]
+    assert observations == ["SIGTERM"]
     assert status["state"] == "killed"
+    assert record.event_channel_acknowledgement is not None
+    assert record.shutdown_window_expiry is None
     assert record.event_channel_task.done()
     assert record.slot_reserved is False
 
@@ -5082,6 +6641,248 @@ def test_writer_lease_terminal_reason_persists_and_rehydrates(
 
 
 @pytest.mark.parametrize(
+  ("start_kwargs", "source_manifest", "resume_allowed", "expected"),
+  [
+    pytest.param(
+      {"mode": "task", "task": "summarize"},
+      None,
+      False,
+      {"mode": "task", "task": "summarize", "deliver": True},
+      id="task",
+    ),
+    pytest.param(
+      {"mode": "skill", "skill": "frozen-skill"},
+      None,
+      True,
+      {"mode": "skill", "skill": "frozen-skill", "skill_resume_allowed": True},
+      id="skill-admitted-resumable",
+    ),
+    pytest.param(
+      {"mode": "skill", "skill": "frozen-skill", "schedule_id": "schedule-1"},
+      None,
+      True,
+      {"mode": "skill", "skill": "frozen-skill", "schedule_id": "schedule-1"},
+      id="scheduled-skill",
+    ),
+    pytest.param(
+      {"mode": "skill", "skill": "risk.scan", "tool_rules": _tool_rules_document()},
+      None,
+      False,
+      {"mode": "skill", "skill": "risk.scan", "launch_tool_rules": _tool_rules_document()},
+      id="tool-rules",
+    ),
+    pytest.param(
+      {
+        "mode": "skill",
+        "skill": "risk.scan",
+        "context": "Ticker: MSFT",
+        "objective": _OBJECTIVE,
+        "job_id": _JOB_ID,
+      },
+      None,
+      False,
+      {
+        "mode": "skill",
+        "skill": "risk.scan",
+        "context": "Ticker: MSFT",
+        "objective": _OBJECTIVE,
+        "job_id": _JOB_ID,
+      },
+      id="job-and-objective",
+    ),
+    pytest.param(
+      {"mode": "pack", "pack": "daily-risk"},
+      None,
+      False,
+      {"mode": "pack", "pack": "daily-risk", "deliver": True},
+      id="pack-deliver",
+    ),
+    pytest.param(
+      {"mode": "pack", "pack": "daily-risk", "deliver": False},
+      None,
+      False,
+      {"mode": "pack", "pack": "daily-risk", "deliver": False},
+      id="pack-no-deliver",
+    ),
+    pytest.param(
+      {
+        "mode": "skill",
+        "skill": "risk.scan",
+        "context": " inspect current book ",
+        "ticker": "msft",
+        "channel": "TUI",
+        "control_run_id": "  run-custom  ",
+      },
+      None,
+      False,
+      {
+        "mode": "skill",
+        "control_run_id": "run-custom",
+        "context": "inspect current book",
+        "ticker": "MSFT",
+      },
+      id="supplied-control-run-id",
+    ),
+    pytest.param(
+      {"mode": "skill", "skill": "risk.scan", "resumed_from": "run-source"},
+      {
+        "control_run_id": "run-source",
+        "state": "interrupted",
+        "mode": "skill",
+        "task": None,
+        "skill": "risk.scan",
+        "objective": _OBJECTIVE,
+        "job_id": _JOB_ID,
+        "launch_tool_rules": _TOOL_RULES,
+      },
+      False,
+      {
+        "mode": "skill",
+        "resumed_from": "run-source",
+        "objective": _OBJECTIVE,
+        "job_id": _JOB_ID,
+        "launch_tool_rules": _tool_rules_document(),
+      },
+      id="resume-successor",
+    ),
+  ],
+)
+def test_a_run_started_in_each_launch_shape_is_named_by_a_new_registry_on_the_same_directory(
+  monkeypatch,
+  tmp_path,
+  start_kwargs: dict,
+  source_manifest: dict | None,
+  resume_allowed: bool,
+  expected: dict,
+) -> None:
+  from agent_gateway import autonomous_runner
+
+  carried = (
+    "task_id",
+    "control_run_id",
+    "mode",
+    "profile",
+    "owner_user_id",
+    "user_id",
+    "role",
+    "task",
+    "skill",
+    "pack",
+    "deliver",
+    "context",
+    "ticker",
+    "channel",
+    "job_id",
+    "objective",
+    "launch_tool_rules",
+    "resumed_from",
+    "schedule_id",
+    "skill_resume_allowed",
+    "admitted_skill_execution_limits",
+  )
+
+  def named(record) -> dict:
+    return {field: getattr(record, field) for field in carried}
+
+  async def _case() -> tuple[str, dict]:
+    process = SlowFakeProcess()
+
+    async def fake_exec(*args, **kwargs):
+      _ = args, kwargs
+      return process
+
+    monkeypatch.setattr(
+      autonomous_runner.asyncio,
+      "create_subprocess_exec",
+      fake_exec,
+    )
+    monkeypatch.setenv("AGENT_API_USER_CLAIM_HMAC_KEY", HMAC_KEY)
+    if source_manifest is not None:
+      _write_manifest(tmp_path, **source_manifest)
+    registry = _registry(
+      tmp_path,
+      skill_resume_allowed_resolver=lambda _skill: resume_allowed,
+    )
+    payload = await registry.start(
+      role="owner",
+      profile="analyst",
+      user_id=USER_ID,
+      user_email=USER_EMAIL,
+      **start_kwargs,
+    )
+    task_id = payload["task_id"]
+    record = registry._tasks[task_id]
+    launched = named(record)
+    for field, value in expected.items():
+      assert launched[field] == value
+
+    # The run's first row, as start leaves it, while this registry still holds the run.
+    first_reader = _registry(tmp_path)
+    assert task_id in first_reader._tasks
+    assert named(first_reader._tasks[task_id]) == launched
+
+    await registry._record_and_publish_event(
+      record,
+      {
+        "type": "stream_complete",
+        "terminal_disposition": "completed",
+      },
+    )
+    process.returncode = 0
+    await registry.wait(task_id, timeout_sec=1)
+    return task_id, launched
+
+  task_id, launched = asyncio.run(_case())
+
+  terminal_reader = _registry(tmp_path)
+  assert task_id in terminal_reader._tasks
+  assert named(terminal_reader._tasks[task_id]) == launched
+
+
+@pytest.mark.parametrize("handed", [True, False], ids=["handed", "unplaced"])
+def test_a_run_started_through_the_real_start_path_carries_the_handed_epoch_on_its_row(
+  monkeypatch, tmp_path, handed: bool,
+) -> None:
+  """The start path stamps a fresh run from the facts the placement handed; a new registry reads them from the row."""
+  from agent_gateway import autonomous_runner
+  from agent_gateway.completion_reads import HandedEpochFacts
+
+  facts = HandedEpochFacts(
+    writer_epoch=3, took_over="termination_proven", predecessor_released=True, fence=False,
+    predecessor_bound=None,
+  ) if handed else None
+
+  async def _case() -> str:
+    process = SlowFakeProcess()
+
+    async def fake_exec(*args, **kwargs):
+      _ = args, kwargs
+      return process
+
+    monkeypatch.setattr(autonomous_runner.asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setenv("AGENT_API_USER_CLAIM_HMAC_KEY", HMAC_KEY)
+    registry = _registry(tmp_path, handed_epoch=facts)
+    payload = await registry.start(
+      role="owner", profile="analyst", user_id=USER_ID, user_email=USER_EMAIL,
+      mode="task", task="summarize",
+    )
+    task_id = payload["task_id"]
+    record = registry._tasks[task_id]
+    assert (record.writer_epoch, record.took_over) == ((3, "termination_proven") if handed else (None, None))
+    process.returncode = 0
+    await registry.wait(task_id, timeout_sec=1)
+    return task_id
+
+  task_id = asyncio.run(_case())
+
+  reader = _registry(tmp_path)
+  rehydrated = reader._tasks[task_id]
+  assert (rehydrated.writer_epoch, rehydrated.took_over) == (
+    (3, "termination_proven") if handed else (None, None)
+  )
+
+
+@pytest.mark.parametrize(
   ("terminal_event", "exit_code", "state", "error"),
   [
     (
@@ -5257,7 +7058,7 @@ def test_sentinel_status_failure_is_not_masked_by_cleanup_channel_cancellation(
     )
     record = registry._tasks[payload["task_id"]]
     assert record.reaper_task is not None
-    await asyncio.wait_for(record.reaper_task, timeout=1)
+    await record.reaper_task
 
     assert channel_cancelled.is_set() is (channel_outcome == "cleanup-cancel")
     assert record.state == "failed"
@@ -5519,7 +7320,7 @@ def test_approval_delivery_quarantine_fails_the_active_run_and_finalisation_keep
 
     reaper_task = record.reaper_task
     assert reaper_task is not None
-    await asyncio.wait_for(reaper_task, timeout=1)
+    await reaper_task
 
     assert record.state == "failed"
     assert record.approval_delivery_quarantined is True
@@ -5721,14 +7522,12 @@ def test_autonomous_post_spawn_manifest_commit_failure_aborts_unowned_child(
     monkeypatch.setenv("AGENT_API_USER_CLAIM_HMAC_KEY", HMAC_KEY)
     registry = _registry(tmp_path)
 
-    original_write = registry._write_task_manifest
+    from agent_gateway.autonomous_run_store import Lost
 
-    def fail_running_commit(record, *, checked: bool = False):
-      if record.state == "running":
-        return False
-      return original_write(record, checked=checked)
+    def fail_running_commit(_launch_id, _payload):
+      return Lost(current=None)
 
-    registry._write_task_manifest = fail_running_commit
+    monkeypatch.setattr(registry._run_store, "finish_handoff", fail_running_commit)
 
     with caplog.at_level(logging.WARNING, logger="agent_gateway.autonomous_runner"):
       with pytest.raises(RuntimeError, match="commit running autonomous task manifest"):
@@ -5741,9 +7540,11 @@ def test_autonomous_post_spawn_manifest_commit_failure_aborts_unowned_child(
           user_email=USER_EMAIL,
         )
 
-    assert registry._tasks == {}
+    if "bg_0" in registry._tasks and registry._tasks["bg_0"].reaper_task is not None:
+      await registry._tasks["bg_0"].reaper_task
     assert registry._reserved_slots == 0
-    assert not _manifest_path(tmp_path).exists()
+    launch_row = registry._run_store.launch_of(None, "bg_0")
+    assert launch_row is not None and getattr(launch_row, "phase", None) == "unknown"
 
   asyncio.run(_case())
 
@@ -5994,7 +7795,7 @@ def test_autonomous_start_scrubs_key_on_spawn_failure(monkeypatch, tmp_path) -> 
   assert os.environ.get("AGENT_API_USER_CLAIM_HMAC_KEY") == HMAC_KEY
   assert registry._tasks == {}
   assert registry._reserved_slots == 0
-  assert not _manifest_path(tmp_path).exists()
+  assert not run_manifest_exists(tmp_path)
 
 
 def test_autonomous_start_signs_identity_without_unsigned_aliases(
@@ -6077,6 +7878,33 @@ def test_autonomous_start_resolves_slug_metadata_to_canonical_owner(monkeypatch,
   assert "must-not-reach-child" not in env["GATEWAY_USER_KEYS"]
 
 
+@pytest.mark.parametrize("session_role", ["invite", "owner"])
+def test_a_placed_runtime_spawn_asks_for_the_childs_key_of_the_starting_sessions_role(
+  monkeypatch, tmp_path, session_role,
+) -> None:
+  # The spawn is the one place a child's key is chosen: in a placed runtime it asks the lookup for the
+  # children row of the role the run was started under (the signed launch record), never a fixed owner.
+  from agent_gateway import autonomous_runner_start
+
+  monkeypatch.setattr(autonomous_runner_start, "load_user_runtime_credentials", lambda _environ: object())
+  asked: list[tuple[str | None, frozenset[str] | None]] = []
+
+  def lookup(user_id, user_email, *, run_role=None, run_capabilities=None):
+    asked.append((run_role, run_capabilities))
+    return {
+      "key": f"children-key-{run_role}", "channel": "mcp", "slug": "henry", "email": USER_EMAIL,
+      "risk_user_id": 1, "role": run_role,
+    }
+
+  env = asyncio.run(_start_and_capture_env(
+    monkeypatch, tmp_path, mcp_user_key_lookup=lookup, start_overrides={"role": session_role},
+  ))
+
+  assert asked == [(session_role, frozenset())]
+  (row,) = json.loads(env["GATEWAY_USER_KEYS"])
+  assert (row["key"], row["role"]) == (f"children-key-{session_role}", session_role)
+
+
 def test_autonomous_skill_start_seals_session_authority_from_admitted_identity(
   monkeypatch,
   tmp_path,
@@ -6146,7 +7974,6 @@ def test_autonomous_skill_start_seals_session_authority_from_admitted_identity(
           operation_routes=frozenset(),
         ),
         capability_execution_resolver=stub_capability_execution_resolver(),
-        session=None,
         route_registered=lambda _tool_id: False,
         resolve_tool_authority=lambda _tool_ids: ResolvedAuthority(
           operation_name="risk.scan",
@@ -6284,7 +8111,7 @@ def test_autonomous_start_contains_mcp_lookup_system_exit(
   assert spawned is False
   assert registry._tasks == {}
   assert registry._reserved_slots == 0
-  assert not list(tmp_path.glob("*.task.json"))
+  assert not run_manifest_exists(tmp_path)
 
 
 @pytest.mark.parametrize(
@@ -6300,6 +8127,17 @@ def test_autonomous_start_contains_mcp_lookup_system_exit(
         "role": "owner",
       },
       "entry key is empty",
+    ),
+    (
+      {
+        "key": "mcp-key-for-henry",
+        "slug": "henry",
+        "email": USER_EMAIL,
+        "risk_user_id": 1,
+        "channel": "cli",
+        "role": "owner",
+      },
+      "a child is never a person",
     ),
     (
       None,
@@ -6481,7 +8319,7 @@ def test_autonomous_start_fails_without_installed_claim_authority(
     return FakeProcess()
 
   monkeypatch.setattr(autonomous_runner.asyncio, "create_subprocess_exec", fake_exec)
-  registry = AutonomousRegistry(
+  registry = _launching_under(AutonomousRegistry(
     api_dir=tmp_path,
     tenant_id=TENANT_ID,
     python_executable="python3",
@@ -6495,7 +8333,7 @@ def test_autonomous_start_fails_without_installed_claim_authority(
     ),
     identity_resolver=fake_identity_resolver,
     mcp_user_key_lookup=fake_mcp_user_key_lookup,
-  )
+  ))
 
   with pytest.raises(
     RuntimeError,
@@ -6515,7 +8353,7 @@ def test_autonomous_start_fails_without_installed_claim_authority(
   assert called is False
   assert registry._tasks == {}
   assert registry._reserved_slots == 0
-  assert not _manifest_path(tmp_path).exists()
+  assert not run_manifest_exists(tmp_path)
 
 
 def test_event_evidence_concurrent_callers_are_durable_before_publish(
@@ -6831,8 +8669,12 @@ def test_missing_event_file_adoption_fsyncs_directory_before_append_and_rehydrat
 def test_oversized_event_evidence_tail_load_is_structured(
   monkeypatch,
   tmp_path,
+  caplog,
 ) -> None:
   from agent_gateway import autonomous_runner_state
+
+  assert autonomous_runner_state._REHYDRATE_EVENTS_SIZE_CAP_BYTES == 32 * 1024 * 1024
+  assert autonomous_runner_state._REHYDRATE_EVENTS_TAIL_LINES == 10_000
 
   _write_manifest(tmp_path, state="completed")
   (tmp_path / "bg_0.events.jsonl").write_text(
@@ -6842,11 +8684,15 @@ def test_oversized_event_evidence_tail_load_is_structured(
   monkeypatch.setattr(autonomous_runner_state, "_REHYDRATE_EVENTS_SIZE_CAP_BYTES", 1)
   monkeypatch.setattr(autonomous_runner_state, "_REHYDRATE_EVENTS_TAIL_LINES", 3)
 
-  record = _registry(tmp_path)._tasks["bg_0"]
+  with caplog.at_level("WARNING", logger="agent_gateway.autonomous_runner"):
+    record = _registry(tmp_path)._tasks["bg_0"]
   assert record.events_evidence_status == "tail_truncated"
   assert record.event_lines is not None
   assert [event["idx"] for event in record.event_lines] == [5, 6, 7]
-
+  assert record.events_truncation_metadata is not None
+  assert record.events_truncation_metadata["dropped_lines"] == 5
+  assert record.events_truncation_metadata["retained_lines"] == 3
+  assert any("tail-truncated event history" in rec.getMessage() for rec in caplog.records)
 
 @pytest.mark.parametrize(
   ("manifest_state", "manifest_error"),
@@ -6932,7 +8778,7 @@ def test_event_evidence_path_and_identity_containment(tmp_path, shape) -> None:
     canonical.symlink_to(outside)
   else:
     os.link(outside, canonical)
-  _manifest_path(tmp_path).write_text(json.dumps(manifest) + "\n", encoding="utf-8")
+  store_run_manifest(tmp_path, manifest)
 
   record = _registry(tmp_path)._tasks["bg_0"]
   assert record.event_lines == []
@@ -7285,6 +9131,8 @@ def test_autonomous_cancel_survives_process_group_signal_failure(
       eperm_once_killpg,
     )
     _install_silent_event_channel(monkeypatch)
+    # The first SIGTERM fails, so the shutdown window closes unanswered.
+    monkeypatch.setattr(autonomous_runner, "_CANCEL_SHUTDOWN_WINDOW_SECONDS", 0.05)
     monkeypatch.setenv("AGENT_API_USER_CLAIM_HMAC_KEY", HMAC_KEY)
     registry = _registry(tmp_path)
     payload = await registry.start(
@@ -7322,76 +9170,6 @@ def _private_group_record(proc: subprocess.Popen):
   ))
 
 
-@pytest.mark.skipif(
-  sys.platform != "darwin",
-  reason="killpg on an all-zombie group is EPERM only on Darwin (Linux returns 0)",
-)
-def test_signal_owned_process_group_treats_all_zombie_group_eperm_as_no_live_member(
-  monkeypatch,
-  tmp_path,
-) -> None:
-  """Darwin killpg returns EPERM on a same-uid private group whose only
-  member is an exited-but-unreaped leader (XNU skips zombies in the group
-  walk). That is the sentinel-zombie window before asyncio's returncode
-  catches up: no live member remains, so it is not a signalling failure."""
-  from agent_gateway import autonomous_runner
-  from agent_gateway import autonomous_runner_start
-
-  proc = subprocess.Popen(
-    [sys.executable, "-c", "pass"],
-    start_new_session=True,
-  )
-  pgid = proc.pid
-  try:
-    # Confirm the leader is a zombie without reaping it, so proc.returncode
-    # stays None exactly as asyncio's lagging returncode does in production.
-    deadline = time.monotonic() + 10
-    while os.waitid(
-      os.P_PID,
-      pgid,
-      os.WEXITED | os.WNOHANG | os.WNOWAIT,
-    ) is None:
-      assert time.monotonic() < deadline, "leader did not exit"
-      time.sleep(0.01)
-    assert proc.returncode is None
-    # The kernel really does refuse to signal the all-zombie group.
-    with pytest.raises(PermissionError):
-      os.killpg(pgid, 0)
-
-    # Staged race: the live-group lookup in _signal_owned_process_group
-    # succeeded while the sentinel was still alive; the cross-check lookup
-    # after EPERM is the real getpgid (ESRCH on a Darwin zombie leader).
-    lookups = {"count": 0}
-
-    def lookup_succeeds_once_then_real(pid: int) -> int:
-      lookups["count"] += 1
-      if lookups["count"] == 1:
-        return pgid
-      return os.getpgid(pid)
-
-    monkeypatch.setattr(
-      autonomous_runner,
-      "_get_process_group_id",
-      lookup_succeeds_once_then_real,
-    )
-    monkeypatch.setattr(
-      autonomous_runner,
-      "_signal_process_group",
-      autonomous_runner_start._signal_process_group,
-    )
-    registry = _registry(tmp_path)
-
-    assert registry._signal_owned_process_group(
-      _private_group_record(proc),
-      signal.SIGTERM,
-    ) is False
-    assert lookups["count"] == 2
-  finally:
-    proc.wait(timeout=5)
-  with pytest.raises(ProcessLookupError):
-    os.killpg(pgid, 0)
-
-
 def test_signal_owned_process_group_live_leader_permission_error_stays_loud(
   monkeypatch,
   tmp_path,
@@ -7426,231 +9204,6 @@ def test_signal_owned_process_group_live_leader_permission_error_stays_loud(
   finally:
     proc.kill()
     proc.wait(timeout=5)
-
-
-@pytest.mark.skipif(
-  sys.platform != "darwin",
-  reason="killpg on an all-zombie group is EPERM only on Darwin (Linux returns 0)",
-)
-def test_sentinel_startup_death_cleanup_is_terminal_and_leak_free(
-  monkeypatch,
-  tmp_path,
-) -> None:
-  import errno
-  import select
-
-  from agent_gateway import autonomous_runner
-  from agent_gateway import autonomous_runner_start
-  from agent_gateway.autonomous_credential_handoff import (
-    AUTONOMOUS_CREDENTIAL_HANDOFF_ENV,
-    AUTONOMOUS_CREDENTIAL_HANDOFF_STDIN,
-    encode_autonomous_credential_handoff,
-  )
-  from hank_model_transport.capability_execution import MaterializedCredential
-
-  handoff = encode_autonomous_credential_handoff(MaterializedCredential(
-    handle=_test_service_credential_handle(),
-    auth_config={
-      "provider": "anthropic",
-      "billing_mode": "byok",
-      "api_key": "startup-death-test-credential",
-    },
-  ))
-  grandchild_pid_path = tmp_path / "startup-death-grandchild.pid"
-  target_source = """
-import os
-from pathlib import Path
-import sys
-import time
-
-grandchild_source = (
-    "import os, pathlib, sys, time; "
-    "pathlib.Path(sys.argv[1]).write_text(str(os.getpid())); "
-    "time.sleep(60)"
-)
-if os.fork() == 0:
-    null_fd = os.open(os.devnull, os.O_RDWR)
-    for fd in (0, 1, 2):
-        os.dup2(null_fd, fd)
-    os.close(null_fd)
-    os.execl(sys.executable, sys.executable, "-c", grandchild_source, sys.argv[1])
-pid_path = Path(sys.argv[1])
-deadline = time.monotonic() + 5
-while not pid_path.exists() or not pid_path.read_text():
-    if time.monotonic() >= deadline:
-        raise RuntimeError("grandchild did not publish its pid")
-    time.sleep(0.01)
-# Deliberately never read the credential handoff from stdin.
-sys.exit(3)
-"""
-  event_read, event_write = os.pipe()
-  claim_read, claim_write = os.pipe()
-  owner_read, owner_write = os.pipe()
-  status_read, status_write = os.pipe()
-  lease_fd = os.open(
-    tmp_path / "startup-death.lease",
-    os.O_RDWR | os.O_CREAT | os.O_EXCL,
-    0o600,
-  )
-  env = dict(os.environ)
-  env[AUTONOMOUS_CREDENTIAL_HANDOFF_ENV] = AUTONOMOUS_CREDENTIAL_HANDOFF_STDIN
-  env["AGENT_AUTONOMOUS_EVENT_CHANNEL_FD"] = str(event_write)
-  env["AGENT_AUTONOMOUS_CLAIM_BROKER_FD"] = str(claim_write)
-  package_dir = Path(__file__).resolve().parents[1]
-  env["PYTHONPATH"] = os.pathsep.join(
-    [str(package_dir), env.get("PYTHONPATH", "")]
-  ).rstrip(os.pathsep)
-  proc = None
-  status_pipe = None
-  grandchild_pid = None
-  try:
-    with (tmp_path / "startup-death.log").open("wb") as log_handle:
-      proc = subprocess.Popen(
-        [
-          sys.executable,
-          "-c",
-          autonomous_runner_start._OWNED_PROCESS_SENTINEL_SOURCE,
-          str(autonomous_runner_start._CHILD_OUTPUT_LINE_MAX_BYTES),
-          str(owner_read),
-          str(lease_fd),
-          "0.01",
-          str(status_write),
-          sys.executable,
-          "-c",
-          target_source,
-          str(grandchild_pid_path),
-        ],
-        stdin=subprocess.PIPE,
-        stdout=log_handle,
-        stderr=log_handle,
-        env=env,
-        pass_fds=(event_write, claim_write, owner_read, lease_fd, status_write),
-        start_new_session=True,
-      )
-      os.close(status_write)
-      status_write = -1
-      assert proc.stdin is not None
-      proc.stdin.write(handoff)
-      proc.stdin.close()
-      status_pipe = os.fdopen(status_read, "rb")
-      status_read = -1
-      assert select.select([status_pipe], [], [], 10)[0], "sentinel did not report exit"
-      assert json.loads(status_pipe.readline()) == {
-        "kind": "exited",
-        "returncode": 3,
-        "version": 1,
-      }
-      grandchild_pid = int(grandchild_pid_path.read_text())
-      assert proc.returncode is None
-      os.kill(grandchild_pid, 0)
-
-      registry = _registry(tmp_path)
-      record = _private_group_record(proc)
-      record.process_group_pid = None
-      record.process_group_id = None
-      registry._claim_owned_process_group(record)
-      pgid = proc.pid
-      assert record.process_group_pid == record.process_group_id == pgid
-
-      real_signal_process_group = autonomous_runner_start._signal_process_group
-      lookups = 0
-      signal_errnos = []
-
-      def lookup_then_close_lifeline(pid: int) -> int:
-        nonlocal owner_write, lookups
-        genuine_pgid = os.getpgid(pid)
-        lookups += 1
-        if lookups == 1:
-          assert owner_write is not None
-          os.close(owner_write)
-          owner_write = None
-          deadline = time.monotonic() + 5
-          while os.waitid(
-            os.P_PID,
-            pid,
-            os.WEXITED | os.WNOHANG | os.WNOWAIT,
-          ) is None:
-            assert time.monotonic() < deadline, "sentinel did not become a zombie"
-            time.sleep(0.01)
-          assert proc.returncode is None
-        return genuine_pgid
-
-      def record_real_signal_errno(process_group_id: int, signal_number: int) -> None:
-        try:
-          real_signal_process_group(process_group_id, signal_number)
-        except PermissionError as exc:
-          signal_errnos.append(exc.errno)
-          raise
-
-      # Schedule event-loop lag between the genuine lookup and signal, closing
-      # the lifeline first as _terminate_owned_process does. No syscall result
-      # is fabricated: the unstaged race measured 0/40 on this host.
-      # The autouse fixture passes real pids through, but its runner overrides
-      # mask start-module patches; replace both with these call-through wrappers.
-      for module in (autonomous_runner_start, autonomous_runner):
-        monkeypatch.setattr(module, "_get_process_group_id", lookup_then_close_lifeline)
-        monkeypatch.setattr(module, "_signal_process_group", record_real_signal_errno)
-
-      assert registry._signal_owned_process_group(record, signal.SIGKILL) is False
-      assert signal_errnos == [errno.EPERM]
-      # monitor_owner -> terminate_owned_group self-kills the sentinel with
-      # SIGKILL after its grace period (autonomous_runner_start.py:444-473).
-      assert proc.wait(timeout=5) == -signal.SIGKILL
-      deadline = time.monotonic() + 5
-      while True:
-        try:
-          os.kill(grandchild_pid, 0)
-        except ProcessLookupError:
-          break
-        assert time.monotonic() < deadline, "owned grandchild survived cleanup"
-        time.sleep(0.01)
-      with pytest.raises(ProcessLookupError):
-        os.killpg(pgid, 0)
-  finally:
-    if owner_write is not None:
-      os.close(owner_write)
-    try:
-      if proc is not None:
-        try:
-          os.killpg(proc.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-          pass
-      if grandchild_pid is None and grandchild_pid_path.exists():
-        raw_pid = grandchild_pid_path.read_text()
-        if raw_pid:
-          grandchild_pid = int(raw_pid)
-      if grandchild_pid is not None:
-        try:
-          os.kill(grandchild_pid, signal.SIGKILL)
-        except ProcessLookupError:
-          pass
-      if proc is not None:
-        try:
-          proc.kill()
-        except ProcessLookupError:
-          pass
-        proc.wait(timeout=5)
-    finally:
-      if proc is not None and proc.stdin is not None:
-        proc.stdin.close()
-      if status_pipe is not None:
-        status_pipe.close()
-      for fd in (
-        event_read,
-        event_write,
-        claim_read,
-        claim_write,
-        owner_read,
-        lease_fd,
-        status_read,
-        status_write,
-      ):
-        if fd < 0:
-          continue
-        try:
-          os.close(fd)
-        except OSError:
-          pass
 
 
 def test_user_revocation_terminates_runs_and_disables_schedules(
@@ -7813,6 +9366,8 @@ def test_a_cancelled_run_reports_its_exit_code_when_the_sentinel_status_never_ar
       autonomous_runner.asyncio, "create_subprocess_exec", lambda *_a, **_kw: asyncio.sleep(0, result=proc),
     )
     monkeypatch.setattr(autonomous_runner, "_SPAWN_CLEANUP_GRACE_SEC", 0.05)
+    # Only SIGKILL ends this process, so the shutdown window closes unanswered.
+    monkeypatch.setattr(autonomous_runner, "_CANCEL_SHUTDOWN_WINDOW_SECONDS", 0.05)
     monkeypatch.setattr(autonomous_runner_start, "_SPAWN_CLEANUP_GRACE_SEC", 0.05)
     monkeypatch.setenv("AGENT_API_USER_CLAIM_HMAC_KEY", HMAC_KEY)
 
@@ -7868,6 +9423,8 @@ def test_cancel_waits_for_reaper_post_exit_settlement_after_sigkill_without_500(
       autonomous_runner.asyncio, "create_subprocess_exec", lambda *_a, **_kw: asyncio.sleep(0, result=proc),
     )
     monkeypatch.setattr(autonomous_runner, "_SPAWN_CLEANUP_GRACE_SEC", 0.05)
+    # Only SIGKILL ends these processes, so each shutdown window closes unanswered.
+    monkeypatch.setattr(autonomous_runner, "_CANCEL_SHUTDOWN_WINDOW_SECONDS", 0.05)
     monkeypatch.setattr(autonomous_runner_start, "_SPAWN_CLEANUP_GRACE_SEC", 0.05)
     monkeypatch.setenv("AGENT_API_USER_CLAIM_HMAC_KEY", HMAC_KEY)
 
@@ -7946,3 +9503,888 @@ def test_cancel_waits_for_reaper_post_exit_settlement_after_sigkill_without_500(
     await registry.shutdown(grace_sec=0.1)
 
   asyncio.run(_case())
+
+
+def test_a_second_cancel_after_the_window_expires_does_not_reopen_it_or_signal(
+  monkeypatch: pytest.MonkeyPatch,
+  tmp_path: Path,
+) -> None:
+  """The shutdown window opens once. A later cancel waits; it does not signal."""
+
+  from agent_gateway import autonomous_runner, autonomous_runner_start
+
+  class _HeldProcess(SlowFakeProcess):
+    def __init__(self) -> None:
+      super().__init__()
+      self._done = asyncio.Event()
+
+    async def wait(self) -> int:
+      await self._done.wait()
+      if self.returncode is None:
+        self.returncode = -9
+      return self.returncode
+
+  async def _case() -> None:
+    proc = _HeldProcess()
+    pair = _FakeEventChannelPair()
+    # Each signal with the task that sent it: the reaper may end the group on the
+    # first cancel's interrupt at any moment, so only the sender tells whether the
+    # second cancel signalled. The probe's signal 0 runs in a worker thread (no task).
+    sent: list[tuple[int, asyncio.Task[object] | None]] = []
+    monkeypatch.setattr(
+      autonomous_runner_start, "create_autonomous_event_channel", lambda **_kw: pair,
+    )
+    monkeypatch.setattr(
+      autonomous_runner.asyncio,
+      "create_subprocess_exec",
+      lambda *_a, **_kw: asyncio.sleep(0, result=proc),
+    )
+    monkeypatch.setattr(autonomous_runner, "_CANCEL_SHUTDOWN_WINDOW_SECONDS", 0.05)
+    monkeypatch.setattr(autonomous_runner, "_SPAWN_CLEANUP_GRACE_SEC", 0.2)
+    monkeypatch.setattr(autonomous_runner, "_POST_EXIT_SETTLE_SECONDS", 0.5)
+    monkeypatch.setattr(autonomous_runner_start, "_SPAWN_CLEANUP_GRACE_SEC", 0.2)
+    monkeypatch.setenv("AGENT_API_USER_CLAIM_HMAC_KEY", HMAC_KEY)
+
+    def track(_pgid: int, sig: int) -> None:
+      try:
+        sender = asyncio.current_task()
+      except RuntimeError:
+        sender = None
+      sent.append((sig, sender))
+
+    monkeypatch.setattr(autonomous_runner, "_signal_process_group", track)
+    monkeypatch.setattr(autonomous_runner_start, "_signal_process_group", track)
+    monkeypatch.setattr(autonomous_runner, "_get_process_group_id", lambda pid: pid)
+    monkeypatch.setattr(autonomous_runner_start, "_get_process_group_id", lambda pid: pid)
+
+    registry = _registry(tmp_path)
+    started = await registry.start(
+      user_id="alice",
+      user_email="alice@example.com",
+      **_START_KWARGS,
+    )
+    record = registry._tasks[started["task_id"]]
+    expiry_seen = asyncio.Event()
+
+    async def watch_expiry() -> None:
+      while record.shutdown_window_expiry is None:
+        await asyncio.sleep(0)
+      expiry_seen.set()
+
+    watcher = asyncio.create_task(watch_expiry())
+    first = asyncio.create_task(registry.cancel(started["task_id"]))
+    await expiry_seen.wait()
+    expiry = record.shutdown_window_expiry
+    assert expiry is not None
+    assert record.cancel_window_open is False
+    assert registry._is_active_process_state(record)
+    second = asyncio.create_task(registry.cancel(started["task_id"]))
+    await asyncio.sleep(0)
+    assert record.cancel_window_open is False
+    assert record.shutdown_window_expiry is expiry
+    proc.returncode = -9
+    proc._done.set()
+    await first
+    await second
+    await watcher
+    assert [sig for sig, sender in sent if sender is second] == [], sent
+    await registry.shutdown(grace_sec=0.1)
+
+  asyncio.run(_case())
+
+
+
+def test_a_held_terminal_cancel_that_overruns_does_not_claim_a_kill(
+  monkeypatch: pytest.MonkeyPatch,
+  tmp_path: Path,
+) -> None:
+  """No signal was sent; the timeout must not say a process-group kill happened."""
+
+  from agent_gateway import autonomous_runner, autonomous_runner_start
+
+  async def _case() -> None:
+    proc = SlowFakeProcess()
+    pair = _FakeEventChannelPair()
+    signals: list[int] = []
+    monkeypatch.setattr(
+      autonomous_runner_start, "create_autonomous_event_channel", lambda **_kw: pair,
+    )
+    monkeypatch.setattr(
+      autonomous_runner.asyncio,
+      "create_subprocess_exec",
+      lambda *_a, **_kw: asyncio.sleep(0, result=proc),
+    )
+    monkeypatch.setattr(autonomous_runner, "_POST_EXIT_SETTLE_SECONDS", 0.05)
+    monkeypatch.setattr(autonomous_runner, "_SPAWN_CLEANUP_GRACE_SEC", 0.05)
+    monkeypatch.setenv("AGENT_API_USER_CLAIM_HMAC_KEY", HMAC_KEY)
+
+    def track(_pgid: int, sig: int) -> None:
+      signals.append(sig)
+
+    monkeypatch.setattr(autonomous_runner, "_signal_process_group", track)
+    monkeypatch.setattr(autonomous_runner_start, "_signal_process_group", track)
+    monkeypatch.setattr(autonomous_runner, "_get_process_group_id", lambda pid: pid)
+    monkeypatch.setattr(autonomous_runner_start, "_get_process_group_id", lambda pid: pid)
+
+    registry = _registry(tmp_path)
+    started = await registry.start(
+      user_id="alice",
+      user_email="alice@example.com",
+      **_START_KWARGS,
+    )
+    record = registry._tasks[started["task_id"]]
+    record.event_channel_ack_started = True
+    with pytest.raises(autonomous_runner.AutonomousCancelUnsettledError) as exc_info:
+      await registry.cancel(started["task_id"])
+    error = exc_info.value
+    assert error.code == "cancel_process_unsettled"
+    assert error.settlement_pending is False
+    assert error.run_id == started["run_id"]
+    assert error.pid == proc.pid
+    assert error.process_group_id == record.process_group_id
+    assert "after its terminal was received" in str(error)
+    assert "after final process-group kill" not in str(error)
+    assert signals == []
+    assert record.cancel_window_open is False
+    proc.returncode = 0
+    await registry.shutdown(grace_sec=0.1)
+
+  asyncio.run(_case())
+
+
+
+# --- resume admission through the real start path --------------------------------------------
+
+
+def _resume_through_start(
+  monkeypatch,
+  tmp_path: Path,
+  *,
+  handed: HandedEpochFacts | None,
+  run_epoch: int | None,
+  lease: bool,
+  **manifest_overrides,
+):
+  """Rehydrate `run-source` (stamped `run_epoch`) and return the coroutine that resumes it through start()."""
+  from agent_gateway import autonomous_runner
+
+  async def fake_exec(*args, **kwargs):
+    _ = args, kwargs
+    return FakeProcess()
+
+  monkeypatch.setattr(autonomous_runner.asyncio, "create_subprocess_exec", fake_exec)
+  monkeypatch.setenv("AGENT_API_USER_CLAIM_HMAC_KEY", HMAC_KEY)
+  _write_manifest(tmp_path, control_run_id="run-source", state="interrupted", **manifest_overrides)
+  if not lease:
+    (tmp_path / "bg_0.owner-lease").unlink()
+  registry = _registry(tmp_path, handed_epoch=handed)
+  registry._tasks["bg_0"].writer_epoch = run_epoch
+
+  async def resume() -> dict:
+    payload = await registry.start(
+      role="owner", profile="analyst", mode="task", task="resume",
+      user_id=USER_ID, user_email=USER_EMAIL, resumed_from="run-source",
+    )
+    await registry.wait(payload["task_id"], timeout_sec=1)
+    return payload
+
+  return registry, resume
+
+
+@pytest.mark.parametrize("fence", [True, False])
+def test_a_run_of_an_earlier_epoch_on_a_new_root_resumes_only_when_the_fence_was_handed(
+  monkeypatch, tmp_path, fence: bool,
+) -> None:
+  """EDGE's run 2: a continuation after a replacement, with the predecessor's lease file gone."""
+  from agent_gateway.completion_reads import HandedEpochFacts
+
+  handed = HandedEpochFacts(
+    writer_epoch=2, took_over="expired", predecessor_released=False, fence=fence, predecessor_bound=None,
+  )
+  registry, resume = _resume_through_start(monkeypatch, tmp_path, handed=handed, run_epoch=1, lease=False)
+
+  if fence:
+    payload = asyncio.run(resume())
+    assert registry._tasks[payload["task_id"]].resumed_from == "run-source"
+  else:
+    with pytest.raises(RuntimeError, match="owner lease"):
+      asyncio.run(resume())
+
+
+def test_a_current_epoch_resume_through_start_is_admitted_when_the_recorded_group_is_gone(
+  monkeypatch, tmp_path,
+) -> None:
+  from agent_gateway import autonomous_runner
+
+  probed: list[tuple[int, int]] = []
+  original = autonomous_runner._signal_process_group
+
+  def probe(group: int, signal_number: int) -> None:
+    if group != 4242:
+      original(group, signal_number)
+      return
+    probed.append((group, signal_number))
+    raise ProcessLookupError
+
+  monkeypatch.setattr(autonomous_runner, "_signal_process_group", probe)
+  registry, resume = _resume_through_start(
+    monkeypatch, tmp_path, handed=None, run_epoch=None, lease=True,
+    process_group_id=4242, process_group_pid=4242,
+  )
+
+  payload = asyncio.run(resume())
+
+  assert registry._tasks[payload["task_id"]].resumed_from == "run-source"
+  assert (4242, 0) in probed
+
+
+def test_run_chain_of_lists_every_run_oldest_first_loaded_or_not_and_refuses_a_cycle() -> None:
+  from agent_gateway.autonomous_runner_start import run_chain_of
+
+  links = {"run-2": "run-1", "run-1": "run-0", "run-0": None}
+  assert run_chain_of("run-2", resumed_from_of=links.__getitem__) == ("run-0", "run-1", "run-2")
+  assert run_chain_of("run-0", resumed_from_of=links.__getitem__) == ("run-0",)
+  with pytest.raises(ValueError, match="repeats"):
+    run_chain_of("run-a", resumed_from_of={"run-a": "run-b", "run-b": "run-a"}.__getitem__)
+
+
+def test_two_parked_child_continuations_reverse_approve_uses_successor_running_and_wakes_drainer(
+  monkeypatch, tmp_path,
+) -> None:
+  from types import SimpleNamespace
+  from agent_gateway import autonomous_runner
+  from agent_gateway.approval_policy import (
+    ApprovalVote, RunContext, build_approval_request, new_approval_id, utc_now,
+  )
+  from agent_gateway.approval_store import SQLiteApprovalStore
+  from agent_gateway.control_plane.autonomous_approval_delivery import (
+    autonomous_approval_delivery_context, deliver_autonomous_approval_outbox,
+  )
+  from agent_gateway.control_plane.autonomous_approval_drainer import (
+    AutonomousApprovalDeliveryCoordinator,
+  )
+  from agent_gateway.registry_scope import NoRegistryScope
+  from agent_gateway.tool_availability import parse_tool_answer_record
+  from agent_gateway.tool_policy_registry import PreparedToolCall
+  from gateway_test_support.approval_policy_test_support import launching_under
+
+  spawned: list[SlowFakeProcess] = []
+
+  async def fake_exec(*_args, **_kwargs):
+    proc = SlowFakeProcess()
+    spawned.append(proc)
+    return proc
+
+  class _AuditEmitter:
+    async def emit_audit_for_lifecycle_event(self, **_kwargs):
+      return None
+
+  monkeypatch.setattr(autonomous_runner.asyncio, "create_subprocess_exec", fake_exec)
+  monkeypatch.setenv("AGENT_API_USER_CLAIM_HMAC_KEY", HMAC_KEY)
+
+  # Also prove pre-cutover single-slot manifest rehydration populates approval_continuations.
+  _write_manifest(
+    tmp_path, task_id="bg_99", control_run_id="run-legacy", state="awaiting_approval",
+    mode="task", task="legacy", skill=None,
+    approval_continuation={
+      "approval_id": "ap-legacy", "job_id": "bg_99",
+      "tool_call_id": "call-legacy", "nonce": "n-legacy",
+      "tenant_storage_id": USER_ID,
+      "session_log_path": str(tmp_path / "legacy.jsonl"), "pack_cursor": None,
+    },
+  )
+  _write_manifest(
+    tmp_path, task_id="bg_0", control_run_id="run-0", state="awaiting_approval",
+    mode="task", task="coordinate two children", skill=None, ticker=None, context=None, channel="cli",
+    launch_approval_settings={"approval_policy": "approve_all"},
+  )
+  store = SQLiteApprovalStore(tmp_path / "approvals.sqlite3", audit_emitter=_AuditEmitter())
+  registry = _registry(tmp_path)
+  registry._approval_store = store
+  assert "ap-legacy" in registry._tasks["bg_99"].approval_continuations
+
+  source = registry._tasks["bg_0"]
+  source.launch_tool_answer = parse_tool_answer_record(_TOOL_ANSWER, source="test")
+  journal_path = tmp_path / "sessions" / "active.jsonl"
+  journal_path.parent.mkdir(parents=True, exist_ok=True)
+  journal_path.write_text("", encoding="utf-8")
+
+  async def scenario() -> None:
+    app_state = SimpleNamespace(
+      commercial_gateway_runtime=None, commercial_resume_verifier=None,
+    )
+    registry.app_state = app_state
+    monkeypatch.setattr(
+      registry,
+      "_observe_recorded_group",
+      lambda rec: "observed_empty" if rec.proc is None or rec.proc.returncode is not None else None,
+    )
+    drainer = AutonomousApprovalDeliveryCoordinator(
+      store=store, registry=registry, app_state=app_state,
+    )
+    app_state.autonomous_approval_delivery_coordinator = drainer
+
+    requests = []
+    for idx, child_job in enumerate(("child-1", "child-2"), start=1):
+      req = await store.create(build_approval_request(
+        tool_call_id=f"call-{idx}", tool_name="native_write", tool_class="state_write",
+        tool_args_redacted={"idx": idx}, args_hash=f"hash-{idx}", state="pending_user",
+        run_context=RunContext(
+          user_id=USER_ID, request_id=source.control_run_id,
+          session_id=source.task_id, run_id=source.control_run_id, channel="cli",
+          registry_scope=NoRegistryScope(),
+        ),
+      ))
+      nonce = f"nonce-{idx}"
+      await store.record_executable_binding(
+        approval_id=req.approval_id, job_id=child_job,
+        tool_call_id=req.tool_call_id, nonce=nonce, tenant_storage_id=USER_ID,
+        tool_name=req.tool_name, prepared_call=PreparedToolCall({"idx": idx}),
+        dispatch_context={"call_index": idx, "registry_scope": {"scope_type": "none"}},
+        credential_generation_ref=None,
+      )
+      source.put_approval_continuation({
+        "approval_id": req.approval_id, "job_id": child_job, "owner_job_id": source.task_id,
+        "tool_call_id": req.tool_call_id, "nonce": nonce, "tenant_storage_id": USER_ID,
+        "session_log_path": str(journal_path), "pack_cursor": None,
+      })
+      requests.append((req, nonce, child_job))
+
+    assert registry._write_task_manifest(source, checked=True)
+    rehydrated = _registry(tmp_path)
+    assert set(rehydrated._tasks["bg_0"].approval_continuations) == {
+      requests[0][0].approval_id, requests[1][0].approval_id,
+    }
+
+    (req1, nonce1, _), (req2, nonce2, _) = requests
+    for req, nonce in ((req2, nonce2), (req1, nonce1)):
+      await store.record_vote_with_autonomous_delivery(
+        req.approval_id,
+        ApprovalVote(
+          vote_id=new_approval_id(), approval_id=req.approval_id,
+          decider_id=USER_ID, decider_role="owner", decision="approved",
+          decision_reason="Approved", decided_at=utc_now(),
+          caller_kind="human", decider_signed_in=True,
+        ),
+        delivery=autonomous_approval_delivery_context(
+          source, tool_call_id=req.tool_call_id, nonce=nonce,
+        ),
+      )
+
+    settled2 = await store.get(req2.approval_id)
+    delivery2 = await store.get_autonomous_approval_delivery(
+      req2.approval_id, tool_call_id=req2.tool_call_id, nonce=nonce2,
+    )
+    assert settled2 is not None and delivery2 is not None
+    with launching_under("approve_all"):
+      out2 = await deliver_autonomous_approval_outbox(
+        registry=registry, store=store, record=source, request_record=settled2,
+        delivery=delivery2, approval_id=req2.approval_id,
+        tool_call_id=req2.tool_call_id, nonce=nonce2, approved=True,
+        user_id=USER_ID, channel="cli", app_state=app_state,
+      )
+    assert out2 is not None and out2.status == "delivered"
+    assert len(spawned) == 1
+    assert source.state == "continued" and len(source.resumed_as) == 1
+    bg1 = next(t for t in registry._tasks.values() if t.control_run_id == source.resumed_as[0])
+    assert bg1.resumed_approval_id == req2.approval_id
+    assert set(bg1.approval_continuations) == {req1.approval_id}
+    assert bg1.launch_approval_continuation is not None
+    assert bg1.launch_approval_continuation["job_id"] == "child-2"
+    assert bg1.launch_approval_continuation["owner_job_id"] == source.task_id
+
+    # While bg1 is still active, approving/delivering req1 returns successor_running and stays pending.
+    settled1 = await store.get(req1.approval_id)
+    delivery1 = await store.get_autonomous_approval_delivery(
+      req1.approval_id, tool_call_id=req1.tool_call_id, nonce=nonce1,
+    )
+    assert settled1 is not None and delivery1 is not None
+    with launching_under("approve_all"):
+      running_out = await registry.continue_approval(
+        approval_id=req1.approval_id, tenant_storage_id=USER_ID,
+      )
+      assert running_out is not None and running_out.status == "successor_running"
+      with pytest.raises(RuntimeError, match="successor is still running"):
+        await deliver_autonomous_approval_outbox(
+          registry=registry, store=store, record=source, request_record=settled1,
+          delivery=delivery1, approval_id=req1.approval_id,
+          tool_call_id=req1.tool_call_id, nonce=nonce1, approved=True,
+          user_id=USER_ID, channel="cli", app_state=app_state,
+        )
+    pending1 = await store.get_autonomous_approval_delivery(
+      req1.approval_id, tool_call_id=req1.tool_call_id, nonce=nonce1,
+    )
+    assert pending1 is not None and pending1["state"] == "pending"
+
+    # Start drainer; when bg1 settles into awaiting_approval, reaper wakes drainer and launches bg2!
+    with launching_under("approve_all"):
+      drainer.start()
+      try:
+        assert isinstance(bg1.event_channel, _FakeEventChannelParent)
+        bg1.event_channel._terminal_event = {
+          "type": "stream_complete",
+          "terminal_disposition": "awaiting_approval",
+          "job_id": "child-1",
+          "approval_id": req1.approval_id,
+          "original_tool_call_id": req1.tool_call_id,
+        }
+        spawned[0].returncode = 0
+        if bg1.reaper_task is not None:
+          await bg1.reaper_task
+        check1 = None
+        for _ in range(50):
+          check1 = await store.get_autonomous_approval_delivery(
+            req1.approval_id, tool_call_id=req1.tool_call_id, nonce=nonce1,
+          )
+          if check1 is not None and check1["state"] == "published":
+            break
+          await asyncio.sleep(0.02)
+        assert check1 is not None and check1["state"] == "published"
+        assert len(spawned) == 2
+        assert bg1.state == "continued" and len(bg1.resumed_as) == 1
+        bg2 = next(t for t in registry._tasks.values() if t.control_run_id == bg1.resumed_as[0])
+        assert bg2.resumed_approval_id == req1.approval_id
+        assert bg2.approval_continuations == {}
+
+        dup2 = await registry.continue_approval(approval_id=req2.approval_id, tenant_storage_id=USER_ID)
+        dup1 = await registry.continue_approval(approval_id=req1.approval_id, tenant_storage_id=USER_ID)
+        assert dup2 is not None and dup2.status == "already_delivered"
+        assert dup1 is not None and dup1.status == "already_delivered"
+        assert len(spawned) == 2
+      finally:
+        await drainer.shutdown()
+        spawned[1].returncode = 0
+        await registry.shutdown(grace_sec=0.1)
+
+  asyncio.run(scenario())
+
+
+def test_pause_requested_while_parking_propagates_to_approval_successor_and_projects_pause_requested(
+  monkeypatch, tmp_path,
+) -> None:
+  from agent_gateway import autonomous_runner
+  from agent_gateway.approval_policy import (
+    ApprovalVote, RunContext, build_approval_request, new_approval_id, utc_now,
+  )
+  from agent_gateway.approval_store import SQLiteApprovalStore
+  from agent_gateway.autonomous_control_contract import AUTONOMOUS_OPERATOR_INBOX_RECORD_KINDS
+  from agent_gateway.control_plane.runs_helpers import _autonomous_run_from_task
+  from agent_gateway.registry_scope import NoRegistryScope
+  from agent_gateway.tool_availability import parse_tool_answer_record
+  from agent_gateway.tool_policy_registry import PreparedToolCall
+  from gateway_test_support.approval_policy_test_support import launching_under
+
+  spawned: list[SlowFakeProcess] = []
+
+  async def fake_exec(*_args, **_kwargs):
+    proc = SlowFakeProcess()
+    spawned.append(proc)
+    return proc
+
+  monkeypatch.setattr(autonomous_runner.asyncio, "create_subprocess_exec", fake_exec)
+  monkeypatch.setenv("AGENT_API_USER_CLAIM_HMAC_KEY", HMAC_KEY)
+  _write_manifest(
+    tmp_path, task_id="bg_0", control_run_id="run-0", state="running",
+    mode="skill", skill="build-model", task=None, skill_resume_allowed=True,
+    launch_approval_settings={"approval_policy": "approve_all"},
+  )
+  store = SQLiteApprovalStore(tmp_path / "approvals.sqlite3")
+  registry = _registry(tmp_path)
+  registry._approval_store = store
+  source = registry._tasks["bg_0"]
+  source.state = "running"
+  source.launch_tool_answer = parse_tool_answer_record(_TOOL_ANSWER, source="test")
+  source.proc = SlowFakeProcess()
+  journal_path = tmp_path / "sessions" / "active.jsonl"
+  journal_path.parent.mkdir(parents=True, exist_ok=True)
+  journal_path.write_text("", encoding="utf-8")
+
+  async def scenario() -> None:
+    pause_status = await registry.pause("bg_0")
+    assert pause_status == "requested"
+    assert source.pause_requested_at_ns is not None
+
+    req = await store.create(build_approval_request(
+      tool_call_id="call-park", tool_name="native_write", tool_class="state_write",
+      tool_args_redacted={}, args_hash="hash-park", state="pending_user",
+      run_context=RunContext(
+        user_id=USER_ID, request_id=source.control_run_id,
+        session_id=source.task_id, run_id=source.control_run_id, channel="cli",
+        registry_scope=NoRegistryScope(),
+      ),
+    ))
+    await store.record_executable_binding(
+      approval_id=req.approval_id, job_id="child-park",
+      tool_call_id="call-park", nonce="nonce-park", tenant_storage_id=USER_ID,
+      tool_name="native_write", prepared_call=PreparedToolCall({}),
+      dispatch_context={"call_index": 0, "registry_scope": {"scope_type": "none"}},
+      credential_generation_ref=None,
+    )
+    source.put_approval_continuation({
+      "approval_id": req.approval_id, "job_id": "child-park", "owner_job_id": source.task_id,
+      "tool_call_id": "call-park", "nonce": "nonce-park", "tenant_storage_id": USER_ID,
+      "session_log_path": str(journal_path), "pack_cursor": None,
+    })
+    source.proc = None
+    source.state = "awaiting_approval"
+
+    projected = _autonomous_run_from_task(
+      source, registry=registry, pending_approval_refs=[],
+    )
+    assert projected.state == "approval_pending"
+    assert projected.pause_requested is True
+
+    await store.record_vote(req.approval_id, ApprovalVote(
+      vote_id=new_approval_id(), approval_id=req.approval_id,
+      decider_id=USER_ID, decider_role="owner", decision="approved",
+      decision_reason="Approved", decided_at=utc_now(),
+      caller_kind="human", decider_signed_in=True,
+    ))
+    with launching_under("approve_all"):
+      cont = await registry.continue_approval(approval_id=req.approval_id, tenant_storage_id=USER_ID)
+    assert cont is not None and cont.status == "delivered"
+    bg1 = next(t for t in registry._tasks.values() if t.resumed_from == source.control_run_id)
+    assert bg1.pause_requested_at_ns is not None
+    assert bg1.operator_inbox_path is not None
+    records, _ = autonomous_runner._control_record_snapshot(
+      bg1, endpoint="operator_inbox", kinds=AUTONOMOUS_OPERATOR_INBOX_RECORD_KINDS,
+    )
+    assert [r["kind"] for r in records] == ["operator_pause"]
+    spawned[0].returncode = 0
+    await registry.shutdown(grace_sec=0.1)
+
+  asyncio.run(scenario())
+
+
+def test_approved_call_executor_consumes_signed_continuation_once_and_owner_parks_on_open_child(
+  tmp_path,
+) -> None:
+  from types import SimpleNamespace
+  from agent_gateway.agent_session_log import AgentSessionLog
+  from agent_gateway.approval_route import ParentDelegatedApprovalRoute
+  from agent_gateway.autonomous_approval_channel import (
+    AutonomousApprovalChannelAuthority, create_autonomous_approval_channel,
+  )
+  from agent_gateway.runner_run_loop import RunnerRunLoopMixin
+  from agent_gateway.session import GatewaySession
+  from agent_gateway.sub_agent import ApprovedCallRef
+  from agent_gateway.task_registry import TaskRegistry, TaskState
+  from agent_gateway.tool_dispatcher_approval_lifecycle import (
+    ApprovalPark, approved_call_executor,
+  )
+
+  now = int(time.time())
+  session = GatewaySession(
+    session_id="bg_0", api_key_hash="h", created_at=now, expires_at=now + 600,
+    user_id=USER_ID, role="owner", channel="cli",
+  )
+  pair = create_autonomous_approval_channel(authority=AutonomousApprovalChannelAuthority(
+    launch_nonce="a" * 32, task_id="bg_0", control_run_id="run-0",
+    session_id="bg_0", channel_id="b" * 64,
+  ))
+
+  async def _writer(_payload):
+    return None
+
+  try:
+    route = ParentDelegatedApprovalRoute(pair.child, session, private_capture_writer=_writer)
+    session.approval_route = route
+    signed = {
+      "approval_id": "ap-1", "job_id": "child-1", "owner_job_id": "bg_0",
+      "tool_call_id": "call-1", "nonce": "nonce-1",
+    }
+    setattr(session, "_autonomous_approval_continuation", signed)
+    session.autonomous_approval_claim_token = "secret-claim"
+    calls: list[tuple[dict, str | None]] = []
+
+    class _FakeDispatcher:
+      _approval_route = route
+
+      def parent_decided_executor(self, continuation, *, claim_token=None):
+        calls.append((dict(continuation), claim_token))
+        return ("parent_executor", claim_token)
+
+    disp = _FakeDispatcher()
+    wrong_job = ApprovedCallRef("ap-1", "wrong-job", "call-1", "nonce-1")
+    assert approved_call_executor(disp, wrong_job) is disp
+    assert calls == []
+
+    matching = ApprovedCallRef("ap-1", "child-1", "call-1", "nonce-1")
+    chosen = approved_call_executor(disp, matching)
+    assert chosen == ("parent_executor", "secret-claim")
+    assert session.autonomous_approval_claim_token is None
+    # A second consumption attempt finds the single-use continuation already spent.
+    assert approved_call_executor(disp, matching) is disp
+    assert len(calls) == 1
+
+    # Also verify _open_descendant_approval_park from durable journal stream_complete.
+    async def check_park() -> None:
+      journal = AgentSessionLog(path=tmp_path / "park.jsonl")
+      await journal.append({
+        "type": "stream_complete", "role": "sub_agent", "sub_agent_id": "sub1:bg_0",
+        "terminal_disposition": "awaiting_approval", "job_id": "child-1",
+        "approval_id": "ap-1", "original_tool_call_id": "call-1",
+      })
+      reg = TaskRegistry()
+      entry = reg.register("foreground", task_id="child-1", sub_agent_id="sub1:bg_0")
+      entry.state = TaskState.AWAITING_APPROVAL
+
+      class _DummyLoop(RunnerRunLoopMixin):
+        def __init__(self) -> None:
+          self._gateway_session = session
+          self._task_registry = reg
+          self._agent_session_log = journal
+          self._resumed: list[str] = []
+
+        def _resumed_task_ids_from_registry(self, task_id: str) -> list[str]:
+          del task_id
+          return list(self._resumed)
+
+      dummy = _DummyLoop()
+      park = await dummy._open_descendant_approval_park(TaskState)
+      assert isinstance(park, ApprovalPark)
+      assert (park.job_id, park.approval_id, park.original_tool_call_id) == (
+        "child-1", "ap-1", "call-1",
+      )
+      dummy._resumed = ["child-1_r1"]
+      assert await dummy._open_descendant_approval_park(TaskState) is None
+
+    asyncio.run(check_park())
+  finally:
+    pair.close()
+
+
+def test_malformed_approval_continuations_manifest_and_owner_job_id_fail_closed(
+  tmp_path,
+) -> None:
+  from types import SimpleNamespace
+  from agent_gateway.approval_policy import RunContext, build_approval_request
+  from agent_gateway.autonomous_credential_handoff import (
+    ApprovalLaunchClaim,
+    continuation_owner_job_id,
+  )
+  from agent_gateway.control_plane.autonomous_approval_delivery import (
+    decided_approval_continuation,
+  )
+  from agent_gateway.registry_scope import NoRegistryScope
+
+  valid_entry = {
+    "approval_id": "ap-1",
+    "job_id": "child-1",
+    "owner_job_id": "bg_0",
+    "tool_call_id": "call-1",
+    "nonce": "nonce-1",
+    "tenant_storage_id": USER_ID,
+    "session_log_path": str(tmp_path / "journal.jsonl"),
+    "pack_cursor": None,
+  }
+  bad_cases: list[tuple[str, dict[str, object]]] = [
+    ("bg_bad_str", {"approval_continuations": "corrupt"}),
+    ("bg_bad_list", {"approval_continuations": ["corrupt"]}),
+    ("bg_bad_int", {"approval_continuations": 123}),
+    ("bg_bad_val", {"approval_continuations": {"ap-1": "not-an-object"}}),
+    ("bg_bad_key", {"approval_continuations": {"": valid_entry}}),
+    ("bg_bad_mismatch", {"approval_continuations": {"ap-other": valid_entry}}),
+    ("bg_bad_owner_empty", {"approval_continuations": {"ap-1": {**valid_entry, "owner_job_id": ""}}}),
+    ("bg_bad_owner_bool", {"approval_continuations": {"ap-1": {**valid_entry, "owner_job_id": False}}}),
+    ("bg_bad_extra", {"approval_continuations": {"ap-1": {**valid_entry, "extra": 1}}}),
+    ("bg_bad_v1_type", {"approval_continuation": "corrupt"}),
+    ("bg_bad_v1_empty", {"approval_continuation": {}}),
+    ("bg_bad_v1_id", {"approval_continuation": {"approval_id": ""}}),
+  ]
+  for idx, (_case_name, fields) in enumerate(bad_cases):
+    task_id = f"bg_{idx}"
+    sub_dir = tmp_path / f"case_{idx}"
+    sub_dir.mkdir()
+    _write_manifest(
+      sub_dir,
+      task_id=task_id,
+      control_run_id=f"run-{task_id}",
+      state="awaiting_approval",
+      mode="task",
+      task="check fail-closed",
+      skill=None,
+      ticker=None,
+      context=None,
+      channel="cli",
+      **fields,
+    )
+    registry = _registry(sub_dir)
+    assert task_id not in registry._tasks
+
+  digest = hashlib.sha256(b"claim-x").hexdigest()
+  for bad_owner in ("", False, None, 123, " bg_0 "):
+    with pytest.raises(ValueError, match="owner_job_id"):
+      ApprovalLaunchClaim.parse({
+        "decision": "approved",
+        "claim_token_sha256": digest,
+        "job_id": "child-1",
+        "owner_job_id": bad_owner,
+      })
+    with pytest.raises(ValueError, match="owner_job_id"):
+      continuation_owner_job_id({
+        "job_id": "child-1",
+        "owner_job_id": bad_owner,
+      })
+
+  assert continuation_owner_job_id({"job_id": "child-1"}) == "child-1"
+  assert continuation_owner_job_id({"job_id": "child-1", "owner_job_id": "bg_0"}) == "bg_0"
+
+  decision = build_approval_request(
+    tool_call_id="call-1",
+    tool_name="native_write",
+    tool_class="state_write",
+    tool_args_redacted={},
+    args_hash="h",
+    state="approved",
+    run_context=RunContext(
+      user_id=USER_ID, request_id="run-0", session_id="bg_0", registry_scope=NoRegistryScope(),
+    ),
+  )
+  binding = SimpleNamespace(
+    approval_id=decision.approval_id,
+    job_id="child-1",
+    tool_call_id="call-1",
+    nonce="nonce-1",
+    tenant_storage_id=USER_ID,
+    tool_name="native_write",
+    prepared_input={},
+    exact_backend=None,
+    dispatch_context={"call_index": 0, "registry_scope": {"scope_type": "none"}},
+    credential_generation_ref=None,
+    operand_digest="d" * 64,
+  )
+  assert decided_approval_continuation(
+    parked={**valid_entry, "owner_job_id": ""},
+    binding=binding,
+    decision=decision,
+  ) == "not_restorable"
+
+
+def test_close_abandoned_launches_keeps_uncleaned_when_file_removal_fails(
+  tmp_path: Path,
+  monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  """A1: if removing an aborted launch's scratch file fails with OSError,
+  close_abandoned_launches must NOT mark it cleaned so a later pass retries."""
+  from agent_gateway.autonomous_run_store import LaunchCause, Reserved
+
+  registry = _registry(tmp_path)
+  reserved = registry._run_store.reserve_launch(
+    USER_ID,
+    {"task_id": "bg_101", "control_run_id": "run_a1", "state": "starting"},
+    LaunchCause(kind="direct", key=None),
+  )
+  assert isinstance(reserved, Reserved)
+  registry._run_store.abort_launch(reserved.launch_id, reason="spawn_failed")
+  scratch_file = tmp_path / "bg_101.events.jsonl"
+  scratch_file.write_text('{"type":"orphan"}\n', encoding="utf-8")
+
+  real_unlink = Path.unlink
+  fail_once = {"flag": True}
+
+  def flaky_unlink(self: Path, missing_ok: bool = False) -> None:
+    if self == scratch_file and fail_once["flag"]:
+      fail_once["flag"] = False
+      raise OSError("simulated unlink EACCES")
+    real_unlink(self, missing_ok=missing_ok)
+
+  monkeypatch.setattr(Path, "unlink", flaky_unlink)
+  registry.close_abandoned_launches(non_blocking=False)
+
+  # First pass failed to unlink: launch must remain uncleaned and file still exists.
+  assert scratch_file.exists()
+  assert [item.launch_id for item in registry._run_store.uncleaned_aborted_launches()] == [
+    reserved.launch_id
+  ]
+
+  # Second pass succeeds: file is gone and launch is marked cleaned.
+  registry.close_abandoned_launches(non_blocking=False)
+  assert not scratch_file.exists()
+  assert list(registry._run_store.uncleaned_aborted_launches()) == []
+
+
+def test_finalize_start_attempt_releases_owner_lease_fd_when_launch_read_fails(
+  tmp_path: Path,
+  monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  """A2 + A3: if launch_by_id raises during _finalize_start_attempt, owned_fds
+  (including the flock-held owner_lease_fd) must still be closed in finally so
+  the closer sees the lease released, closes the abandoned launch, and removes
+  any stale starting task from memory."""
+  import fcntl
+  from agent_gateway.autonomous_control_files import secure_create_owned_file
+  from agent_gateway.autonomous_run_store import LaunchCause, Reserved
+  from agent_gateway.autonomous_runner_state import autonomous_owner_lease_is_released
+
+  registry = _registry(tmp_path)
+  lease_path = tmp_path / "bg_102.owner-lease"
+  lease_fd, lease_stat = secure_create_owned_file(lease_path)
+  fcntl.flock(lease_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+  assert not autonomous_owner_lease_is_released(
+    lease_path,
+    expected_device=lease_stat.st_dev,
+    expected_inode=lease_stat.st_ino,
+  )
+
+  # Build a valid starting manifest pointing at this owner lease and reserve atomically.
+  manifest = _write_manifest(
+    tmp_path,
+    task_id="bg_102",
+    control_run_id="run_a2",
+    state="starting",
+    owner_lease_path=str(lease_path),
+    owner_lease_device=lease_stat.st_dev,
+    owner_lease_inode=lease_stat.st_ino,
+  )
+  registry._run_store.delete("bg_102")
+  reserved = registry._run_store.reserve_launch(
+    USER_ID,
+    manifest,
+    LaunchCause(kind="direct", key=None),
+  )
+  assert isinstance(reserved, Reserved)
+  registry.rehydrate()
+  stale_record = registry._tasks["bg_102"]
+  stale_record.launch_ready.clear()
+
+  original_launch_by_id = registry._run_store.launch_by_id
+
+  def failing_launch_by_id(_launch_id: int):
+    raise RuntimeError("simulated sqlite read failure during finalize")
+
+  monkeypatch.setattr(registry._run_store, "launch_by_id", failing_launch_by_id)
+  with pytest.raises(RuntimeError, match="simulated sqlite read failure"):
+    asyncio.run(
+      registry._finalize_start_attempt(
+        task_id="bg_102",
+        launch_id=reserved.launch_id,
+        abort_reason="spawn_failed",
+        record=stale_record,
+        log_handle=None,
+        event_channel_parent=None,
+        event_channel_child=None,
+        approval_channel_child=None,
+        owned_fds=(lease_fd,),
+        prepared_session_log=None,
+        created_run_files=[],
+      )
+    )
+
+  # Owner lease FD must have been closed despite launch_by_id raising.
+  assert stale_record.launch_ready.is_set()
+  assert autonomous_owner_lease_is_released(
+    lease_path,
+    expected_device=lease_stat.st_dev,
+    expected_inode=lease_stat.st_ino,
+  )
+
+  # Restore launch_by_id and verify close_abandoned_launches closes the launch and
+  # removes the stale starting task from memory (A3).
+  monkeypatch.setattr(registry._run_store, "launch_by_id", original_launch_by_id)
+  registry.close_abandoned_launches(non_blocking=False)
+  closed = registry._run_store.launch_by_id(reserved.launch_id)
+  assert closed is not None
+  assert closed.phase == "aborted"
+  assert "bg_102" not in registry._tasks
+

@@ -59,7 +59,7 @@ class _Urlopen:
     return None
 
   def read(self) -> bytes:
-    return b"{}"
+    return b'{"ok": true}'
 
 
 @pytest.fixture

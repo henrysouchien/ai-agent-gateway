@@ -15,13 +15,32 @@ from .autonomous_event_channel import (
 )
 from .canonical_json_target_lock import (
   LockedCanonicalJsonTarget,
+  canonical_json_target_lock_name,
   lock_canonical_json_target,
   read_locked_canonical_json_target,
   write_locked_canonical_json_target,
 )
+from .desk_marker import (
+  DeskMarker,
+  DeskMarkerError,
+  DeskMarkerPersonMismatch,
+  ensure_desk_marker,
+  read_desk_marker,
+)
 
 WAL_SCHEMA_VERSION = 1
-EFFECT_SCHEMA_VERSION = 1
+# Effect schema 2 binds a JSON effect to a person and a desk marker
+# (``desk``). Schema 1 bound it to the workspace directory's dev/ino/uid
+# (``workspace_identity``), which a copied or re-placed desk never keeps;
+# stored schema-1 effects stay readable and keep that check.
+EFFECT_SCHEMA_VERSION = 2
+_WORKSPACE_IDENTITY_EFFECT_SCHEMA = 1
+_EFFECT_BINDING_FIELD = {
+  _WORKSPACE_IDENTITY_EFFECT_SCHEMA: "workspace_identity",
+  EFFECT_SCHEMA_VERSION: "desk",
+}
+# The supported way to resolve a record that blocks a session log.
+COMPLETION_RECORD_COMMAND = "python -m agent_gateway.skill_completion_resolve"
 MAX_AFTER_IMAGE_BYTES = 4 * 1024 * 1024
 # The record also stages the run's durable result and terminal events, which
 # the session log keeps at full fidelity (FRAME-CAPS-ARE-CONTAINMENT): a
@@ -43,7 +62,21 @@ _WAL_TEMP_SUFFIX = ".tmp"
 _MISSING_DIGEST_PREFIX = b"missing\x00"
 _PRESENT_DIGEST_PREFIX = b"present\x00"
 
-CompletionWalRecordType = Literal["intent", "settled", "ambiguous"]
+# ``closed`` is an operator's resolution of a blocked or mismatched record;
+# no later run applies its effect. Its reason is what the closure proved:
+# ``COMPLETION_CLOSED_NOT_APPLIED`` settles the skill run as failed and is
+# only valid while that run has no recorded result, which a closure cannot
+# take back; ``COMPLETION_CLOSED_EFFECT_APPLIED`` (an ambiguous record whose
+# target equals the after digest) keeps a recorded result and fails a run
+# that has none.
+COMPLETION_CLOSED_NOT_APPLIED = "operator_closed_not_applied"
+COMPLETION_CLOSED_EFFECT_APPLIED = "operator_closed_effect_applied"
+CompletionWalRecordType = Literal[
+  "intent",
+  "settled",
+  "ambiguous",
+  "closed",
+]
 CompletionEffectKind = Literal[
   "noop_v1",
   "canonical_json_replace_v1",
@@ -60,6 +93,69 @@ class SkillCompletionWalCorruptError(SkillCompletionWalError):
 
 class SkillCompletionEffectConflict(SkillCompletionWalError):
   """The effect target matches neither the before nor after image."""
+
+
+class SkillCompletionWorkspaceChanged(SkillCompletionWalError):
+  """The directory at the effect's workspace path is not the desk it recorded.
+
+  Raised before any target is opened, so nothing was applied: the intent
+  stays the WAL record, not an ambiguous one, and replays once its workspace
+  is proven again or an operator rebinds it. ``reason`` is one of
+  ``workspace_identity_changed`` (a schema-1 effect), ``person_mismatch``,
+  ``desk_marker_missing``, ``desk_marker_mismatch`` and
+  ``desk_marker_unusable``.
+  """
+
+  def __init__(self, message: str, *, reason: str) -> None:
+    self.reason = reason
+    super().__init__(message)
+
+
+def _resolve_hint(session_log_path: str | Path | None) -> str:
+  if session_log_path is None:
+    return f"`{COMPLETION_RECORD_COMMAND} show`"
+  return (
+    f"`{COMPLETION_RECORD_COMMAND} show --session-log "
+    f"{session_log_path}`"
+  )
+
+
+def unsettled_intent_refusal(
+  refusal: SkillCompletionWorkspaceChanged,
+  *,
+  skill_run_id: str,
+  session_log_path: str | Path,
+) -> SkillCompletionWorkspaceChanged:
+  """The same refusal, naming the kept intent and how an operator resolves it."""
+
+  return SkillCompletionWorkspaceChanged(
+    f"{refusal}: nothing was applied, the completion intent of skill run "
+    f"{skill_run_id} is kept, and every top-level run of this session log "
+    "is refused until an operator resolves it with "
+    f"{_resolve_hint(session_log_path)}",
+    reason=refusal.reason,
+  )
+
+
+class SkillCompletionWalBlocked(SkillCompletionEffectConflict):
+  """An ambiguous effect record refuses every later top-level completion."""
+
+  def __init__(
+    self,
+    record: Mapping[str, Any],
+    *,
+    session_log_path: str | Path | None = None,
+  ) -> None:
+    self.skill_run_id = record.get("skill_run_id")
+    self.reason = record.get("reason")
+    super().__init__(
+      "Completion WAL is blocked by an ambiguous effect of skill run "
+      f"{self.skill_run_id} ({self.reason}); every top-level run of this "
+      "session log is refused until an operator resolves that record "
+      f"with {_resolve_hint(session_log_path)} "
+      "(its effect target and digests are on the session log's "
+      "top_level_skill_completion_ambiguous guard event)"
+    )
 
 
 def _canonical_json_value(
@@ -294,14 +390,22 @@ def _read_all(fd: int, *, max_bytes: int, path_label: str) -> bytes:
 class TopLevelSkillCompletionEffectPlan:
   kind: CompletionEffectKind
   workspace_path: Path | None
+  # The binding a schema-1 record carries; a new plan never sets it.
   workspace_identity: tuple[int, int, int] | None
   target: str | None
   before_digest: str
   after_digest: str
   after_image: Any | None
+  # The person and desk marker a schema-2 JSON effect is bound to.
+  desk: DeskMarker | None = None
+  schema_version: int = EFFECT_SCHEMA_VERSION
 
   @classmethod
-  def noop(cls) -> "TopLevelSkillCompletionEffectPlan":
+  def noop(
+    cls,
+    *,
+    schema_version: int = EFFECT_SCHEMA_VERSION,
+  ) -> "TopLevelSkillCompletionEffectPlan":
     digest = semantic_json_digest(None, exists=False)
     return cls(
       kind="noop_v1",
@@ -311,6 +415,7 @@ class TopLevelSkillCompletionEffectPlan:
       before_digest=digest,
       after_digest=digest,
       after_image=None,
+      schema_version=schema_version,
     )
 
   @classmethod
@@ -321,8 +426,9 @@ class TopLevelSkillCompletionEffectPlan:
     expected_workspace: str | Path | None,
   ) -> "TopLevelSkillCompletionEffectPlan":
     canonical = validate_effect_payload(payload)
+    schema_version = canonical["schema_version"]
     if canonical["kind"] == "noop_v1":
-      return cls.noop()
+      return cls.noop(schema_version=schema_version)
     if expected_workspace is None:
       raise SkillCompletionWalCorruptError(
         "completion effect requires an exact recovery workspace"
@@ -330,19 +436,22 @@ class TopLevelSkillCompletionEffectPlan:
     workspace = Path(expected_workspace).expanduser()
     if not workspace.is_absolute():
       workspace = Path(os.path.abspath(workspace))
-    identity = canonical["workspace_identity"]
+    identity = canonical.get("workspace_identity")
+    desk = canonical.get("desk")
     plan = cls(
       kind="canonical_json_replace_v1",
       workspace_path=workspace,
       workspace_identity=(
-        identity["dev"],
-        identity["ino"],
-        identity["uid"],
+        (identity["dev"], identity["ino"], identity["uid"])
+        if identity is not None
+        else None
       ),
       target=canonical["target"],
       before_digest=canonical["before_digest"],
       after_digest=canonical["after_digest"],
       after_image=canonical["after_image"],
+      desk=DeskMarker.from_binding(desk) if desk is not None else None,
+      schema_version=schema_version,
     )
     if plan.durable_payload() != canonical:
       raise SkillCompletionWalCorruptError(
@@ -357,7 +466,15 @@ class TopLevelSkillCompletionEffectPlan:
     workspace_path: str | Path,
     target_path: str | Path,
     update: Callable[[bool, Any | None], Any],
+    person: str | None,
   ) -> "TopLevelSkillCompletionEffectPlan":
+    """Plan one JSON replacement bound to ``person`` and this workspace's desk.
+
+    ``person`` is the storage identity the run is authenticated as (None for
+    a runner with no gateway session). The workspace's desk marker is minted
+    here when the desk has none.
+    """
+
     if not callable(update):
       raise TypeError("completion effect update must be callable")
     workspace = Path(workspace_path).expanduser()
@@ -375,7 +492,7 @@ class TopLevelSkillCompletionEffectPlan:
     relative = _normalize_relative_target(relative)
     workspace_fd = _open_directory(workspace)
     try:
-      workspace_stat = os.fstat(workspace_fd)
+      desk = _effect_desk(workspace_fd, person=person)
       parent_fd, target_name = _open_effect_parent(
         workspace_fd,
         relative,
@@ -408,11 +525,7 @@ class TopLevelSkillCompletionEffectPlan:
     return cls(
       kind="canonical_json_replace_v1",
       workspace_path=workspace,
-      workspace_identity=(
-        workspace_stat.st_dev,
-        workspace_stat.st_ino,
-        workspace_stat.st_uid,
-      ),
+      workspace_identity=None,
       target=relative,
       before_digest=before_digest,
       after_digest=semantic_json_digest(
@@ -420,11 +533,17 @@ class TopLevelSkillCompletionEffectPlan:
         exists=True,
       ),
       after_image=canonical_after,
+      desk=desk,
     )
 
   def durable_payload(self) -> dict[str, Any]:
+    binding_field = _EFFECT_BINDING_FIELD.get(self.schema_version)
+    if binding_field is None:
+      raise ValueError(
+        f"Unsupported effect schema version: {self.schema_version!r}"
+      )
     payload: dict[str, Any] = {
-      "schema_version": EFFECT_SCHEMA_VERSION,
+      "schema_version": self.schema_version,
       "kind": self.kind,
       "before_digest": _require_sha256(
         self.before_digest,
@@ -435,7 +554,7 @@ class TopLevelSkillCompletionEffectPlan:
         field_name="after_digest",
       ),
       "target": self.target,
-      "workspace_identity": None,
+      binding_field: None,
       "after_image": None,
     }
     if self.kind == "noop_v1":
@@ -443,6 +562,7 @@ class TopLevelSkillCompletionEffectPlan:
       if (
         self.workspace_path is not None
         or self.workspace_identity is not None
+        or self.desk is not None
         or self.target is not None
         or self.after_image is not None
         or self.before_digest != missing_digest
@@ -452,14 +572,26 @@ class TopLevelSkillCompletionEffectPlan:
       return payload
     if self.kind != "canonical_json_replace_v1":
       raise ValueError(f"Unsupported effect kind: {self.kind!r}")
-    if (
-      self.workspace_path is None
-      or self.workspace_identity is None
-      or self.target is None
-    ):
+    if self.workspace_path is None or self.target is None:
       raise ValueError(
         "canonical JSON effect plan is incomplete"
       )
+    if self.schema_version == _WORKSPACE_IDENTITY_EFFECT_SCHEMA:
+      if self.workspace_identity is None or self.desk is not None:
+        raise ValueError(
+          "schema-1 JSON effect plan needs exactly a workspace identity"
+        )
+      payload["workspace_identity"] = {
+        "dev": self.workspace_identity[0],
+        "ino": self.workspace_identity[1],
+        "uid": self.workspace_identity[2],
+      }
+    else:
+      if self.desk is None or self.workspace_identity is not None:
+        raise ValueError(
+          "canonical JSON effect plan needs exactly a desk binding"
+        )
+      payload["desk"] = self.desk.binding()
     _normalize_relative_target(self.target)
     after_bytes = canonical_json_bytes(self.after_image)
     if len(after_bytes) > MAX_AFTER_IMAGE_BYTES:
@@ -471,11 +603,6 @@ class TopLevelSkillCompletionEffectPlan:
       exists=True,
     ) != self.after_digest:
       raise ValueError("completion effect after digest is inconsistent")
-    payload["workspace_identity"] = {
-      "dev": self.workspace_identity[0],
-      "ino": self.workspace_identity[1],
-      "uid": self.workspace_identity[2],
-    }
     payload["after_image"] = self.after_image
     return payload
 
@@ -485,25 +612,27 @@ def validate_effect_payload(payload: Any) -> dict[str, Any]:
     raise SkillCompletionWalCorruptError(
       "completion effect payload must be an object"
     )
+  schema_version = payload.get("schema_version")
+  if (
+    type(schema_version) is not int
+    or schema_version not in _EFFECT_BINDING_FIELD
+  ):
+    raise SkillCompletionWalCorruptError(
+      "unsupported completion effect schema version"
+    )
+  binding_field = _EFFECT_BINDING_FIELD[schema_version]
   expected_fields = {
     "schema_version",
     "kind",
     "before_digest",
     "after_digest",
     "target",
-    "workspace_identity",
+    binding_field,
     "after_image",
   }
   if set(payload) != expected_fields:
     raise SkillCompletionWalCorruptError(
       "completion effect payload fields are invalid"
-    )
-  if (
-    type(payload["schema_version"]) is not int
-    or payload["schema_version"] != EFFECT_SCHEMA_VERSION
-  ):
-    raise SkillCompletionWalCorruptError(
-      "unsupported completion effect schema version"
     )
   kind = payload["kind"]
   if kind not in {"noop_v1", "canonical_json_replace_v1"}:
@@ -525,7 +654,7 @@ def validate_effect_payload(payload: Any) -> dict[str, Any]:
     missing_digest = semantic_json_digest(None, exists=False)
     if (
       payload["target"] is not None
-      or payload["workspace_identity"] is not None
+      or payload[binding_field] is not None
       or payload["after_image"] is not None
       or before_digest != missing_digest
       or after_digest != missing_digest
@@ -538,15 +667,23 @@ def validate_effect_payload(payload: Any) -> dict[str, Any]:
       _normalize_relative_target(payload["target"])
     except (TypeError, ValueError) as exc:
       raise SkillCompletionWalCorruptError(str(exc)) from exc
-    identity = payload["workspace_identity"]
-    if (
-      type(identity) is not dict
-      or set(identity) != {"dev", "ino", "uid"}
-      or any(type(identity[key]) is not int for key in identity)
-    ):
-      raise SkillCompletionWalCorruptError(
-        "completion effect workspace identity is invalid"
-      )
+    if schema_version == _WORKSPACE_IDENTITY_EFFECT_SCHEMA:
+      identity = payload["workspace_identity"]
+      if (
+        type(identity) is not dict
+        or set(identity) != {"dev", "ino", "uid"}
+        or any(type(identity[key]) is not int for key in identity)
+      ):
+        raise SkillCompletionWalCorruptError(
+          "completion effect workspace identity is invalid"
+        )
+    else:
+      try:
+        DeskMarker.from_binding(payload["desk"])
+      except ValueError as exc:
+        raise SkillCompletionWalCorruptError(
+          f"completion effect desk binding is invalid: {exc}"
+        ) from exc
     try:
       canonical_after = _canonical_json_value(
         payload["after_image"],
@@ -796,7 +933,7 @@ def validate_wal_record(record: Any) -> dict[str, Any]:
       "completion WAL checksum mismatch"
     )
   record_type = body.get("record_type")
-  if record_type not in {"intent", "settled", "ambiguous"}:
+  if record_type not in {"intent", "settled", "ambiguous", "closed"}:
     raise SkillCompletionWalCorruptError(
       "completion WAL record type is invalid"
     )
@@ -866,6 +1003,13 @@ def validate_wal_record(record: Any) -> dict[str, Any]:
       raise SkillCompletionWalCorruptError(
         f"completion {record_type} identity is invalid"
       )
+    if record_type == "closed" and body["reason"] not in {
+      COMPLETION_CLOSED_NOT_APPLIED,
+      COMPLETION_CLOSED_EFFECT_APPLIED,
+    }:
+      raise SkillCompletionWalCorruptError(
+        "completion closed reason is invalid"
+      )
     try:
       _require_sha256(
         body["result_digest"],
@@ -883,30 +1027,168 @@ def validate_wal_record(record: Any) -> dict[str, Any]:
   )
 
 
+def _absolute_workspace(workspace_path: str | Path) -> Path:
+  workspace = Path(workspace_path).expanduser()
+  if not workspace.is_absolute():
+    workspace = Path(os.path.abspath(workspace))
+  return workspace
+
+
+def _effect_desk(workspace_fd: int, *, person: str | None) -> DeskMarker:
+  """The desk a new binding names: this workspace's marker, minted on first use."""
+
+  try:
+    return ensure_desk_marker(workspace_fd, person=person)
+  except DeskMarkerPersonMismatch as exc:
+    raise SkillCompletionWorkspaceChanged(
+      "completion effect workspace is another person's desk",
+      reason="person_mismatch",
+    ) from exc
+  except DeskMarkerError as exc:
+    raise SkillCompletionWorkspaceChanged(
+      f"completion effect workspace desk marker is unusable: {exc}",
+      reason="desk_marker_unusable",
+    ) from exc
+
+
+def _require_effect_workspace(
+  workspace_fd: int,
+  canonical: Mapping[str, Any],
+  *,
+  expected_person: str | None,
+) -> None:
+  """Refuse unless the open directory is the desk this JSON effect recorded.
+
+  Reads only: a directory that fails the check is left exactly as it was.
+  """
+
+  if canonical["schema_version"] == _WORKSPACE_IDENTITY_EFFECT_SCHEMA:
+    identity = canonical["workspace_identity"]
+    actual = os.fstat(workspace_fd)
+    if (
+      actual.st_dev != identity["dev"]
+      or actual.st_ino != identity["ino"]
+      or actual.st_uid != identity["uid"]
+    ):
+      raise SkillCompletionWorkspaceChanged(
+        "completion effect workspace identity changed",
+        reason="workspace_identity_changed",
+      )
+    return
+  binding = DeskMarker.from_binding(canonical["desk"])
+  if binding.person != expected_person:
+    raise SkillCompletionWorkspaceChanged(
+      "completion effect is bound to another person",
+      reason="person_mismatch",
+    )
+  try:
+    marker = read_desk_marker(workspace_fd)
+  except DeskMarkerError as exc:
+    raise SkillCompletionWorkspaceChanged(
+      f"completion effect workspace desk marker is unusable: {exc}",
+      reason="desk_marker_unusable",
+    ) from exc
+  if marker is None:
+    raise SkillCompletionWorkspaceChanged(
+      "completion effect workspace has no desk marker",
+      reason="desk_marker_missing",
+    )
+  if marker != binding:
+    raise SkillCompletionWorkspaceChanged(
+      "completion effect workspace is another desk",
+      reason="desk_marker_mismatch",
+    )
+
+
 def _workspace_from_effect(
   effect: Mapping[str, Any],
   *,
   expected_workspace: str | Path,
+  expected_person: str | None,
 ) -> tuple[int, dict[str, Any]]:
   canonical = validate_effect_payload(effect)
   if canonical["kind"] == "noop_v1":
     raise ValueError("noop effect has no workspace")
-  workspace = Path(expected_workspace).expanduser()
-  if not workspace.is_absolute():
-    workspace = Path(os.path.abspath(workspace))
-  workspace_fd = _open_directory(workspace)
-  identity = canonical["workspace_identity"]
-  actual = os.fstat(workspace_fd)
-  if (
-    actual.st_dev != identity["dev"]
-    or actual.st_ino != identity["ino"]
-    or actual.st_uid != identity["uid"]
-  ):
-    os.close(workspace_fd)
-    raise SkillCompletionEffectConflict(
-      "completion effect workspace identity changed"
+  workspace_fd = _open_directory(_absolute_workspace(expected_workspace))
+  try:
+    _require_effect_workspace(
+      workspace_fd,
+      canonical,
+      expected_person=expected_person,
     )
+  except BaseException:
+    os.close(workspace_fd)
+    raise
   return workspace_fd, canonical
+
+
+def completion_effect_workspace_refusal(
+  effect: Mapping[str, Any],
+  *,
+  expected_workspace: str | Path,
+  expected_person: str | None,
+) -> SkillCompletionWorkspaceChanged | None:
+  """Why a JSON effect is not bound to the workspace as it is now, or None."""
+
+  try:
+    workspace_fd, _canonical = _workspace_from_effect(
+      effect,
+      expected_workspace=expected_workspace,
+      expected_person=expected_person,
+    )
+  except SkillCompletionWorkspaceChanged as refusal:
+    return refusal
+  os.close(workspace_fd)
+  return None
+
+
+def read_completion_effect_desk(
+  workspace_path: str | Path,
+) -> DeskMarker | None:
+  """The desk marker of an effect workspace, or None; mints nothing."""
+
+  workspace_fd = _open_directory(_absolute_workspace(workspace_path))
+  try:
+    return read_desk_marker(workspace_fd)
+  finally:
+    os.close(workspace_fd)
+
+
+def rebind_completion_effect(
+  effect: Mapping[str, Any],
+  *,
+  workspace_path: str | Path,
+  person: str | None,
+) -> dict[str, Any]:
+  """The same JSON effect, bound to ``person`` and the desk now at ``workspace_path``.
+
+  The caller has proven the target there against the effect's digests. Mints
+  the desk marker when the desk has none and makes the target's parent
+  directories, as planning the effect did.
+  """
+
+  canonical = validate_effect_payload(effect)
+  if canonical["kind"] != "canonical_json_replace_v1":
+    raise ValueError("only a canonical JSON effect binds to a desk")
+  workspace = _absolute_workspace(workspace_path)
+  workspace_fd = _open_directory(workspace)
+  try:
+    desk = _effect_desk(workspace_fd, person=person)
+  finally:
+    os.close(workspace_fd)
+  ensure_completion_effect_parent(
+    workspace_path=workspace,
+    target_path=workspace / canonical["target"],
+  )
+  return validate_effect_payload({
+    "schema_version": EFFECT_SCHEMA_VERSION,
+    "kind": canonical["kind"],
+    "before_digest": canonical["before_digest"],
+    "after_digest": canonical["after_digest"],
+    "target": canonical["target"],
+    "desk": desk.binding(),
+    "after_image": canonical["after_image"],
+  })
 
 
 def _open_effect_parent(
@@ -988,11 +1270,52 @@ def _read_effect_target(
   )
 
 
+def completion_effect_target_digest(
+  *,
+  workspace_path: str | Path,
+  target: str,
+) -> str:
+  """The semantic digest of an effect target as it is now.
+
+  An unlocked snapshot that creates nothing, lock file included: a target
+  is only ever replaced whole, and applying an effect compares the digest
+  again under the target's lock.
+  """
+
+  workspace_fd = _open_directory(_absolute_workspace(workspace_path))
+  try:
+    try:
+      parent_fd, target_name = _open_effect_parent(workspace_fd, target)
+    except FileNotFoundError:
+      return semantic_json_digest(None, exists=False)
+  finally:
+    os.close(workspace_fd)
+  try:
+    _exists, _image, digest = _read_effect_target(
+      LockedCanonicalJsonTarget(
+        parent_fd=parent_fd,
+        target_name=target_name,
+        lock_name=canonical_json_target_lock_name(target_name),
+      )
+    )
+    return digest
+  finally:
+    os.close(parent_fd)
+
+
 def apply_completion_effect(
   effect: Mapping[str, Any],
   *,
   expected_workspace: str | Path | None,
+  expected_person: str | None,
 ) -> Literal["noop", "already_applied", "applied"]:
+  """Apply one effect by compare-and-swap, in the desk it recorded only.
+
+  ``expected_person`` is the storage identity the caller is authenticated as.
+  A schema-2 effect applies only for that person and in a workspace holding
+  the desk marker it recorded; a schema-1 effect keeps its dev/ino/uid check.
+  """
+
   canonical = validate_effect_payload(effect)
   if canonical["kind"] == "noop_v1":
     return "noop"
@@ -1003,6 +1326,7 @@ def apply_completion_effect(
   workspace_fd, canonical = _workspace_from_effect(
     canonical,
     expected_workspace=expected_workspace,
+    expected_person=expected_person,
   )
   try:
     parent_fd, target_name = _open_effect_parent(
@@ -1048,18 +1372,28 @@ def envelope_digest(envelope: Mapping[str, Any]) -> str:
 
 
 __all__ = [
+  "COMPLETION_CLOSED_EFFECT_APPLIED",
+  "COMPLETION_CLOSED_NOT_APPLIED",
+  "COMPLETION_RECORD_COMMAND",
   "MAX_AFTER_IMAGE_BYTES",
   "SkillCompletionEffectConflict",
   "SkillCompletionWal",
+  "SkillCompletionWalBlocked",
   "SkillCompletionWalCorruptError",
   "SkillCompletionWalError",
+  "SkillCompletionWorkspaceChanged",
   "TopLevelSkillCompletionEffectPlan",
   "apply_completion_effect",
   "build_wal_record",
   "canonical_json_bytes",
+  "completion_effect_target_digest",
+  "completion_effect_workspace_refusal",
   "ensure_completion_effect_parent",
   "envelope_digest",
+  "read_completion_effect_desk",
+  "rebind_completion_effect",
   "semantic_json_digest",
+  "unsettled_intent_refusal",
   "validate_effect_payload",
   "validate_wal_record",
 ]

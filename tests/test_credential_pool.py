@@ -18,16 +18,22 @@ from hank_model_transport.capability_execution import (
   materialize_frozen_bind,
 )
 from hank_model_transport.providers import ModelProvider
+from hank_model_transport.providers.anthropic_oauth import resolve_anthropic_auth_store_path
 from hank_model_transport.providers.api_key_store import upsert_api_key_record
 from hank_model_transport.providers.credential_pool import (
+  CredentialStoreError,
   PoolAccountCandidate,
   ProviderCredentialPool,
   STATIC_ORG_STORE_SPECS,
+  UserScopeError,
   first_org_credential_source,
   get_provider_credential_pool,
   load_pool_accounts,
+  normalize_user_scope,
+  resolve_provider_store_paths,
   rotate_pool_candidate,
   rotate_provider_credential,
+  scope_admits_operator_seats,
   seed_org_credential_stores,
   select_pool_candidate,
   remove_pool_account,
@@ -182,6 +188,38 @@ def test_pool_parks_accounts_until_cooldown_and_never_shortens_block() -> None:
   pool.clear()
   assert pool.first_unblocked(["first", "second"], now=100) == "first"
 
+
+
+def test_pool_demote_order_re_demote_block_clears_demotion_and_thread_safety() -> None:
+  import concurrent.futures
+
+  first, second = _candidates()
+  third = PoolAccountCandidate(
+    provider="google_antigravity",
+    key="third@example.com",
+    record={"email": "third@example.com", "access_token": "token-third", "project_id": "project-third"},
+  )
+  pool = ProviderCredentialPool()
+  pool.demote(first.key)
+  pool.demote(second.key)
+  assert [c.key for c in pool.order_candidates([first, second, third])] == [
+    third.key, first.key, second.key,
+  ]
+  # Re-demoting moves `first` to the end of the demoted tail.
+  pool.demote(first.key)
+  assert [c.key for c in pool.order_candidates([first, second, third])] == [
+    third.key, second.key, first.key,
+  ]
+  # A provider-declared reset block clears demotion so post-expiry order is restored.
+  pool.block(second.key, until=200)
+  assert pool.is_demoted(second.key) is False
+  assert [c.key for c in pool.order_candidates([first, second, third])] == [
+    second.key, third.key, first.key,
+  ]
+  # Concurrent demote() calls on the same key never raise ValueError or duplicate entries.
+  with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+    list(ex.map(lambda _: pool.demote(first.key), range(64)))
+  assert [c.key for c in pool.order_candidates([first, second, third])].count(first.key) == 1
 
 def test_select_and_rotate_keep_token_and_project_of_unblocked_seat() -> None:
   first, second = _candidates()
@@ -1544,3 +1582,118 @@ def test_a_replay_store_record_is_a_model_replay_candidate_billed_as_replay() ->
     provider="ollama_cloud", key="org", record={"identity": "org", "api_key": "k"}, auth_mode="api",
   )
   assert ordinary.entitlement_kind == "org_commercial"
+
+
+_MALFORMED_SCOPES = pytest.mark.parametrize(
+  "scope", [True, False, 1.0, 7.5, -3, 0, "-3", "0", "henry", "007", " 7", b"7"],
+  ids=["bool-true", "bool-false", "float-int", "float", "negative", "zero", "negative-string",
+       "zero-string", "slug", "leading-zero", "padded", "bytes"],
+)
+
+
+@pytest.mark.parametrize(("scope", "expected"), [(7, "7"), ("7", "7"), (None, ""), ("", "")],
+  ids=["int", "canonical-string", "none-is-absent", "empty-is-absent"])
+def test_user_scope_parser_reads_a_risk_user_id_or_absent(scope: Any, expected: str) -> None:
+  assert normalize_user_scope(scope) == expected
+
+
+@_MALFORMED_SCOPES
+def test_user_scope_parser_refuses_a_present_malformed_scope_naming_the_field(scope: Any) -> None:
+  with pytest.raises(UserScopeError, match="^owner_field ") as caught:
+    normalize_user_scope(scope, field="owner_field")
+  assert caught.value.field == "owner_field"
+
+
+@_MALFORMED_SCOPES
+def test_malformed_scope_never_resolves_the_org_store(tmp_path: Path, scope: Any) -> None:
+  environ = {"USER_DATA_DIR": str(tmp_path)}
+  with pytest.raises(UserScopeError):
+    resolve_anthropic_auth_store_path(environ=environ, user_scope=scope)
+  with pytest.raises(UserScopeError):
+    resolve_anthropic_auth_store_path({"auth_user_scope": scope}, environ=environ)
+  with pytest.raises(UserScopeError):
+    resolve_provider_store_paths("muse", "credentials.json", environ=environ, user_scope=scope)
+  with pytest.raises(UserScopeError):
+    scope_admits_operator_seats(scope, environ=_OWNER_ENVIRON)
+
+
+def test_named_and_absent_scopes_resolve_their_own_anthropic_store(tmp_path: Path) -> None:
+  environ = {"USER_DATA_DIR": str(tmp_path)}
+  assert resolve_anthropic_auth_store_path(environ=environ, user_scope=7) == (
+    tmp_path / "users" / "7" / "anthropic" / "oauth.json"
+  )
+  assert resolve_anthropic_auth_store_path(environ=environ, user_scope=None) == (
+    tmp_path / "anthropic" / "oauth.json"
+  )
+
+
+def _unreadable_store(path: Path) -> None:
+  path.mkdir(parents=True)
+
+
+@pytest.mark.parametrize(("write", "reason"), [
+  (lambda path: path.write_text("{not json", encoding="utf-8"), "Invalid credential store JSON"),
+  (lambda path: path.write_text("[]", encoding="utf-8"), "Invalid credential store payload"),
+  (lambda path: path.write_bytes(b"\xff\xfe"), "Unable to read credential store"),
+  (_unreadable_store, "Unable to read credential store"),
+  (lambda path: path.write_text('{"accounts": {"api_key": "k"}}', encoding="utf-8"),
+   "Invalid credential store accounts"),
+  (lambda path: path.write_text('{"accounts": ["k"]}', encoding="utf-8"),
+   "Invalid credential store accounts"),
+], ids=["corrupt-json", "non-dict", "undecodable", "unreadable", "accounts-not-list",
+        "account-not-object"])
+def test_a_present_malformed_pool_file_is_refused_not_read_as_empty(
+  tmp_path: Path, write: Any, reason: str,
+) -> None:
+  store = tmp_path / "muse" / "credentials.json"
+  store.parent.mkdir(parents=True)
+  write(store)
+  with pytest.raises(CredentialStoreError, match=f"^{reason}: ") as caught:
+    load_pool_accounts(store)
+  assert caught.value.path == store
+
+
+def test_an_absent_pool_file_is_an_empty_pool(tmp_path: Path) -> None:
+  assert load_pool_accounts(tmp_path / "muse" / "credentials.json") == []
+
+
+def test_a_corrupt_user_store_does_not_fall_to_the_org_credential(tmp_path: Path) -> None:
+  environ = {"USER_DATA_DIR": str(tmp_path)}
+  _write_json_store(tmp_path, "muse", "credentials.json", {"api_key": "muse-org-key"})
+  _write_store(tmp_path / "users" / "7", "muse", "credentials.json", "{not json")
+  with pytest.raises(CredentialStoreError):
+    resolve_muse_pool_candidates(user_scope=7, environ=environ)
+
+
+def test_a_corrupt_store_is_not_overwritten_by_an_upsert(tmp_path: Path) -> None:
+  store = _write_store(tmp_path, "muse", "credentials.json", "{not json")
+  with pytest.raises(CredentialStoreError):
+    upsert_pool_account(store, {"identity": "new", "api_key": "new-key"})
+  with pytest.raises(CredentialStoreError):
+    remove_pool_account(store, "new")
+  assert store.read_text(encoding="utf-8") == "{not json"
+
+
+def test_a_corrupt_org_store_is_refused_when_seeding_a_non_owner(tmp_path: Path) -> None:
+  source, target = tmp_path / "source", tmp_path / "target"
+  _write_store(source, "ollama_cloud", "credentials.json", "{not json")
+  with pytest.raises(CredentialStoreError):
+    seed_org_credential_stores([source], target, user_scope="17", environ=_OWNER_ENVIRON)
+  assert not (target / "ollama_cloud").exists()
+
+
+def test_cli_auth_list_reports_a_corrupt_store_by_path_not_as_empty(
+  tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  import io
+  from agent_gateway import cli as agent_cli
+
+  monkeypatch.setenv("USER_DATA_DIR", str(tmp_path))
+  monkeypatch.delenv("MUSE_AUTH_STORE_PATH", raising=False)
+  store = _write_store(tmp_path / "users" / "7", "muse", "credentials.json", "{not json")
+  stdout, stderr = io.StringIO(), io.StringIO()
+
+  assert agent_cli.main(["auth", "list", "muse", "--user", "7"], stdout=stdout, stderr=stderr) == 1
+
+  assert stderr.getvalue() == f"agent: Invalid credential store JSON: {store}\n"
+  assert "no enrolled accounts" not in stdout.getvalue()

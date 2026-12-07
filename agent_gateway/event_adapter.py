@@ -67,7 +67,9 @@ V1_WIRE_EVENT_TYPES: frozenset[str] = frozenset(
     "agent_completion",
     "parent_message_sent",
     "parent_message_consumed",
+    "input_requested",
     "session_recap",
+    "team_status",
   }
 )
 
@@ -96,6 +98,7 @@ V1_FIELD_PROJECTION: dict[str, frozenset[str]] = {
     "semantic_error",
     "execution_location",
     "final_tool_result_blocks",
+    "display",
   ),
   "tool_call_interrupted": _fields(
     "tool_call_id",
@@ -134,8 +137,8 @@ V1_FIELD_PROJECTION: dict[str, frozenset[str]] = {
     "request_input_tokens",
   ),
   "tool_calls_planned": _fields("turn", "calls"),
-  "soft_budget_steer": _fields("kind", "observed", "threshold"),
-  "soft_budget_final": _fields("kind", "observed", "threshold"),
+  "soft_budget_steer": _fields("kind", "observed", "threshold", "sub_agent_id"),
+  "soft_budget_final": _fields("kind", "observed", "threshold", "sub_agent_id"),
   "runtime_guard": _fields("guard", "message"),
   "todo_snapshot": _fields(
     "gateway_session_id",
@@ -156,10 +159,20 @@ V1_FIELD_PROJECTION: dict[str, frozenset[str]] = {
     "turn",
     "violations",
     "violation_count",
-    # Value-attribution findings (`cited_row_mismatch`, `cited_value_unmatched`,
-    # `stored_state_contradiction`): never a violation, shown to the analyst under
-    # the citation banner.
+    "passes_hard_integrity",
+    "hard_integrity_count",
+    "advisory_prose_count",
+    # Plane 1 value-attribution findings (`cited_row_mismatch`, scale/text gaps, arithmetic/tool
+    # mismatches) plus `derived_from_cited_*` derivation proofs.
     "content_findings",
+    # What code rewrote in the answer before it was delivered (`kind`, `original`, `rendered`,
+    # `span_start`, `span_end` in the delivered text): a date written in figures, rendered in
+    # words; a known internal name, rendered in its plain form. Absent when code rewrote nothing.
+    "renderings",
+    # Statements a hold repair rewrote (each now cites a source or is marked unsourced): the
+    # citation layer's own count, absent on a record with no repair. Projected as produced; the
+    # wire's reader parses it.
+    "repair_clauses_applied",
     "revised",
     "validator_error_code",
     "warning_codes",
@@ -167,6 +180,7 @@ V1_FIELD_PROJECTION: dict[str, frozenset[str]] = {
     "total_claims_detected",
     "total_sources_in_registry",
     "registry_scope",
+    "judge_enabled",
     "judge_called",
     "judge_path",
     "duration_ms",
@@ -193,9 +207,13 @@ V1_FIELD_PROJECTION: dict[str, frozenset[str]] = {
     "root_turn_id",
     "approval_id",
     "original_tool_call_id",
+    "registry_count",
   ),
   "stream_error": _fields("error"),
-  "error": _fields("error"),
+  # ``code`` and the fields after it type a terminal a provider failure ended
+  # (``runner_session_events.provider_failure_error``); any other terminal
+  # carries ``error`` alone.
+  "error": _fields("error", "code", "transient", "attempts", "status_code", "work_retained"),
   "tool_approval_request": _fields(
     "tool_call_id",
     "approval_id",
@@ -308,6 +326,22 @@ V1_FIELD_PROJECTION: dict[str, frozenset[str]] = {
     "text_fallback",
     "ts",
   ),
+  "team_status": _fields(
+    "team_run_id",
+    "phase",
+    "envelope_tier",
+    "playbook",
+    "round",
+    "max_rounds",
+    "turns_used",
+    "turns_budget",
+    "budget_wrap_up_requested",
+    "board_head_seq",
+    "latest_summary",
+    "open_findings",
+    "members",
+    "ts",
+  ),
   "workflow_output_attached": _fields(
     "assistant_message_seq",
     "kind",
@@ -390,6 +424,7 @@ V1_FIELD_PROJECTION: dict[str, frozenset[str]] = {
     "sent_at",
     "message",
   ),
+  "input_requested": _fields("decision_id", "tool_call_id", "request", "requested_at"),
   "parent_message_consumed": _fields(
     "task_id",
     "message_id",
@@ -421,6 +456,7 @@ CONTROL_V1_EXTENSION_EVENT_TYPES: frozenset[str] = frozenset(
     "events_dropped",
     "replay_truncated",
     "malformed_autonomous_event",
+    "event_channel_overflow_finding",
   }
 )
 CONTROL_V1_WIRE_EVENT_TYPES: frozenset[str] = V1_WIRE_EVENT_TYPES | CONTROL_V1_EXTENSION_EVENT_TYPES
@@ -430,7 +466,9 @@ CONTROL_V1_FIELD_PROJECTION: dict[str, frozenset[str]] = {
 }
 CONTROL_V1_FIELD_PROJECTION.update(
   {
-    "run_state_changed": _fields("run_id", "control_run_id", "state", "ts"),
+    # `kind` is the publisher's statement of what the run is (`ControlRunKind`): a follower needs
+    # it to know which states end the run.
+    "run_state_changed": _fields("run_id", "control_run_id", "kind", "state", "ts"),
     "events_dropped": _fields(
       "run_id",
       "control_run_id",
@@ -440,8 +478,97 @@ CONTROL_V1_FIELD_PROJECTION.update(
     ),
     "replay_truncated": _fields("run_id", "control_run_id", "dropped_before_seq"),
     "malformed_autonomous_event": _fields("run_id", "control_run_id", "raw"),
+    "event_channel_overflow_finding": _fields("run_id", "control_run_id", "finding"),
   }
 )
+
+
+PLANE1_WIRE_VIOLATION_CODES: frozenset[str] = frozenset({
+  "fabricated_index",
+  "citation_machinery",
+  "stated_arithmetic_mismatch",
+})
+PLANE1_WIRE_HARD_CONTENT_FINDING_CODES: frozenset[str] = frozenset({
+  "cited_row_scale_undeclared",
+  "cited_row_text_incomplete",
+  "cited_row_mismatch",
+  "stated_arithmetic_mismatch",
+  "unverified_not_in_tool_results",
+  "unverified_contradicted_label",
+})
+PLANE1_WIRE_DERIVATION_FINDING_CODES: frozenset[str] = frozenset({
+  "derived_from_cited_rows",
+  "derived_from_cited_operands",
+})
+PLANE1_WIRE_CONTENT_FINDING_CODES: frozenset[str] = (
+  PLANE1_WIRE_HARD_CONTENT_FINDING_CODES | PLANE1_WIRE_DERIVATION_FINDING_CODES
+)
+_DISABLED_JUDGE_NON_WARNINGS: frozenset[str] = frozenset({
+  "judge_auth_missing",
+  "capability_role_unavailable",
+})
+
+
+def _project_plane1_citation_validation(event: dict, projected: dict) -> dict:
+  """Filter advisory prose heuristics out of user-facing wire `citation_validation` payloads.
+
+  Internal `EventLog` and `citation_validation.jsonl` retain the complete `advisory_prose`
+  record. When a tiered validator record (`passes_hard_integrity` present) crosses onto the
+  client wire, only Plane 1 `HARD_INTEGRITY` violations/findings are surfaced to `Checks`
+  banners. Derivation-only `derived_from_cited_*` records are omitted on clean turns
+  (`violation_count == 0`, no hard content findings, no repair/error) so client surfaces
+  always emit their clean `Checks · N claims checked, 0 flagged` summary instead of an
+  unheaded derivations-only block that hides the `Checks` line.
+  """
+  if "passes_hard_integrity" not in event:
+    return projected
+  raw_violations = projected.get("violations")
+  hard_violations: list[dict] = []
+  if isinstance(raw_violations, list):
+    hard_violations = [
+      v for v in raw_violations
+      if isinstance(v, dict) and v.get("code") in PLANE1_WIRE_VIOLATION_CODES
+    ]
+    projected["violations"] = hard_violations
+    if "violation_count" not in projected or (
+      isinstance(projected.get("violation_count"), int)
+      and not isinstance(projected.get("violation_count"), bool)
+    ):
+      projected["violation_count"] = len(hard_violations)
+  elif "violation_count" not in projected:
+    projected["violation_count"] = 0
+  raw_findings = projected.get("content_findings")
+  if isinstance(raw_findings, list):
+    hard_findings = [
+      f for f in raw_findings
+      if isinstance(f, dict) and f.get("code") in PLANE1_WIRE_HARD_CONTENT_FINDING_CODES
+    ]
+    wire_findings = [
+      f for f in raw_findings
+      if isinstance(f, dict) and f.get("code") in PLANE1_WIRE_CONTENT_FINDING_CODES
+    ]
+    repaired_raw = projected.get("repair_clauses_applied")
+    has_repair = (
+      isinstance(repaired_raw, int)
+      and not isinstance(repaired_raw, bool)
+      and repaired_raw > 0
+    )
+    has_actionable_banner = bool(
+      hard_violations
+      or hard_findings
+      or projected.get("validator_error_code")
+      or has_repair
+    )
+    if wire_findings and has_actionable_banner:
+      projected["content_findings"] = wire_findings
+    else:
+      projected.pop("content_findings", None)
+  if event.get("judge_enabled") is False and isinstance(projected.get("warning_codes"), list):
+    projected["warning_codes"] = [
+      code for code in projected["warning_codes"]
+      if code not in _DISABLED_JUDGE_NON_WARNINGS
+    ]
+  return projected
 
 
 class SchemaAdapter(Protocol):
@@ -454,7 +581,10 @@ class V1Adapter:
     if event_type not in V1_WIRE_EVENT_TYPES:
       return None
     allowed_keys = V1_FIELD_PROJECTION.get(str(event_type), frozenset())
-    return {key: value for key, value in event.items() if key in allowed_keys}
+    projected = {key: value for key, value in event.items() if key in allowed_keys}
+    if event_type == "citation_validation":
+      return _project_plane1_citation_validation(event, projected)
+    return projected
 
 
 class ControlV1Adapter:
@@ -466,6 +596,8 @@ class ControlV1Adapter:
     projected = {key: value for key, value in event.items() if key in allowed_keys}
     if event_type == "run_state_changed" and "state" in projected:
       projected["state"] = canonical_control_run_state(projected["state"])
+    elif event_type == "citation_validation":
+      return _project_plane1_citation_validation(event, projected)
     return projected
 
 
@@ -509,6 +641,8 @@ __all__ = [
   "CONTROL_V1_FIELD_PROJECTION",
   "CONTROL_V1_WIRE_EVENT_TYPES",
   "DEFAULT_SCHEMA_VERSION",
+  "PLANE1_WIRE_CONTENT_FINDING_CODES",
+  "PLANE1_WIRE_VIOLATION_CODES",
   "SUPPORTED_SCHEMA_VERSIONS",
   "ControlV1Adapter",
   "SchemaAdapter",

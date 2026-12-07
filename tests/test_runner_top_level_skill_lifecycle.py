@@ -1,10 +1,13 @@
 import asyncio
+import fcntl
 import logging
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 import json
 import os
+import shutil
 import stat
 from pathlib import Path
+import threading
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -22,7 +25,9 @@ from agent_gateway.runner_session_events import (  # noqa: E402
   build_skill_run_started_event,
 )
 from agent_gateway.operation_catalog import SemanticScope  # noqa: E402
+from agent_gateway.desk_marker import DESK_MARKER_NAME  # noqa: E402
 from agent_gateway.run_control import run_control_root  # noqa: E402
+from agent_gateway.session import GatewaySession  # noqa: E402
 from agent_gateway.skill_lifecycle import (  # noqa: E402
   TopLevelServerTerminalCause,
   TopLevelSkillAdmission,
@@ -34,9 +39,15 @@ from agent_gateway.skill_lifecycle import (  # noqa: E402
 from agent_gateway.skill_completion_wal import (  # noqa: E402
   SkillCompletionEffectConflict,
   SkillCompletionWal,
+  SkillCompletionWalBlocked,
   SkillCompletionWalCorruptError,
+  SkillCompletionWorkspaceChanged,
   TopLevelSkillCompletionEffectPlan,
   apply_completion_effect,
+  build_wal_record,
+  envelope_digest,
+  validate_effect_payload,
+  validate_wal_record,
 )
 from test_session_log_runner import (  # noqa: E402
   _ScriptedProvider,
@@ -238,6 +249,37 @@ def _policy(
   )
 
 
+def _schema_1_effect(
+  effect: dict[str, Any],
+  root: Path,
+) -> dict[str, Any]:
+  """The effect as a gateway before the desk marker stored it.
+
+  Bound to ``root``'s dev/ino/uid, which no current plan produces.
+  """
+
+  root_stat = root.stat()
+  legacy = {key: value for key, value in effect.items() if key != "desk"}
+  legacy["schema_version"] = 1
+  legacy["workspace_identity"] = {
+    "dev": root_stat.st_dev,
+    "ino": root_stat.st_ino,
+    "uid": root_stat.st_uid,
+  }
+  return legacy
+
+
+def _tree(root: Path) -> dict[str, bytes | None]:
+  """Every entry under ``root`` with each file's bytes: what a write would change."""
+
+  return {
+    path.relative_to(root).as_posix(): (
+      path.read_bytes() if path.is_file() else None
+    )
+    for path in sorted(root.rglob("*"))
+  }
+
+
 def _runner(
   *,
   log: AgentSessionLog,
@@ -248,6 +290,7 @@ def _runner(
   policy: TopLevelSkillResultPolicy | None = None,
   context_capture: Any | None = None,
   workspace_dir: Path | None = None,
+  person: str | None = None,
 ) -> AgentRunner:
   lifecycle = lifecycle or _metadata()
   policy = policy or _policy(lifecycle)
@@ -268,7 +311,20 @@ def _runner(
     top_level_skill_lifecycle=lifecycle,
     top_level_skill_result_policy=policy,
     workspace_dir=workspace_dir or log.path.parent,
-    user_id="alice",
+    # The person a runner is authenticated as is its session's storage owner.
+    gateway_session=(
+      GatewaySession(
+        session_id="sess-parent",
+        api_key_hash="test",
+        created_at=0,
+        expires_at=2**31,
+        user_id=person,
+        owner_user_id=person,
+      )
+      if person is not None
+      else None
+    ),
+    user_id=person or "alice",
     billing_mode="byok",
     rate_table_version="unknown",
   )
@@ -607,6 +663,7 @@ def test_top_level_skill_lifecycle_is_exactly_once_and_ordered(
     "user_message",
     "skill_run_started",
     "context_manifest",
+    "request_messages",
   ]
   assert provider_preparation_seen_types == [
     "attach",
@@ -1716,6 +1773,7 @@ def test_sync_result_failure_retries_exact_success_after_state_effect(
       effect=(
         TopLevelSkillCompletionEffectPlan.canonical_json_update(
           workspace_path=control,
+          person=None,
           target_path=state_path,
           update=lambda _exists, _before: {
             "state": "success",
@@ -1882,20 +1940,19 @@ def test_recovery_settles_pre_relocation_completion_intent(
     assert before is not None
     return {"run_count": before["run_count"] + 1}
 
-  effect = TopLevelSkillCompletionEffectPlan.canonical_json_update(
-    workspace_path=workspace,
-    target_path=state_path,
-    update=increment,
-  ).durable_payload()
+  effect = _schema_1_effect(
+    TopLevelSkillCompletionEffectPlan.canonical_json_update(
+      workspace_path=workspace,
+      target_path=state_path,
+      update=increment,
+      person=None,
+    ).durable_payload(),
+    workspace,
+  )
   if identity == "foreign_workspace":
     foreign = tmp_path / "foreign"
     foreign.mkdir()
-    foreign_stat = foreign.stat()
-    effect["workspace_identity"] = {
-      "dev": foreign_stat.st_dev,
-      "ino": foreign_stat.st_ino,
-      "uid": foreign_stat.st_uid,
-    }
+    effect = _schema_1_effect(effect, foreign)
   admission = runner._top_level_skill_admission
   assert admission is not None
   wal = SkillCompletionWal(log.path)
@@ -1922,15 +1979,20 @@ def test_recovery_settles_pre_relocation_completion_intent(
       runner._release_write_lease()
 
   if identity == "foreign_workspace":
+    # Refused before any target is opened: the intent stays the WAL record
+    # rather than an ambiguous tombstone that refuses every later run.
     with pytest.raises(
-      SkillCompletionEffectConflict,
+      SkillCompletionWorkspaceChanged,
       match="completion effect workspace identity changed",
     ):
       _run(recover())
     assert json.loads(relocated_state.read_text(encoding="utf-8")) == {"run_count": 3}
-    blocked = wal.load()
-    assert blocked is not None
-    assert blocked["record_type"] == "ambiguous"
+    assert wal.load() == intent
+    entries, _ = _run(log.query(order="asc"))
+    assert not any(
+      entry.event.get("guard") == "top_level_skill_completion_ambiguous"
+      for entry in entries
+    )
   else:
     _run(recover())
     settled = wal.load()
@@ -1942,6 +2004,462 @@ def test_recovery_settles_pre_relocation_completion_intent(
       entry.event.get("guard") == "top_level_skill_completion_ambiguous"
       for entry in entries
     )
+
+
+def _control_root_intent_case(
+  tmp_path: Path,
+  *,
+  person: str | None = None,
+  effect_schema: int = 2,
+) -> tuple[
+  Callable[..., AgentRunner],
+  AgentSessionLog,
+  SkillCompletionWal,
+  dict[str, Any],
+  Path,
+]:
+  """A stored intent whose effect was not applied, against the control root.
+
+  The desk is ``<tmp_path>/user-data/users/<person>``. Returns a factory for
+  the later runs that recover the intent: each run takes its own admission,
+  as a dispatch does, and is authenticated as ``person`` unless told
+  otherwise. ``effect_schema=1`` stores the effect as a gateway before the
+  desk marker did.
+  """
+
+  workspace = (
+    tmp_path / "user-data" / "users" / (person or "unowned") / "workspace"
+  )
+  workspace.mkdir(parents=True)
+  control = run_control_root(workspace)
+  state_path = control / "notes" / "default" / "skill_state.json"
+  state_path.parent.mkdir(parents=True)
+  state_path.write_text('{"run_count":3}\n', encoding="utf-8")
+  lifecycle = _metadata()
+  log = AgentSessionLog(tmp_path / "sessions" / "control-root.jsonl")
+  runs = iter(range(1, 100))
+
+  def later_run(as_person: str | None = person) -> AgentRunner:
+    fresh_lifecycle = TopLevelSkillLifecycleMetadata(
+      skill_run_id=f"later-run-{next(runs)}",
+      skill=lifecycle.skill,
+      scope=lifecycle.scope,
+      ticker=lifecycle.ticker,
+    )
+    return _runner(
+      log=log,
+      provider=_ScriptedProvider([]),
+      lifecycle=fresh_lifecycle,
+      policy=_policy(fresh_lifecycle),
+      workspace_dir=workspace,
+      person=as_person,
+    )
+
+  terminal = {
+    "type": "stream_complete",
+    "terminal_disposition": "completed",
+    **lifecycle.identity_fields(),
+  }
+  log.append_sync(_top_level_started_event(lifecycle, started_at=1.0))
+
+  def increment(_exists: bool, before: Any) -> dict[str, int]:
+    assert before is not None
+    return {"run_count": before["run_count"] + 1}
+
+  effect = TopLevelSkillCompletionEffectPlan.canonical_json_update(
+    workspace_path=control,
+    target_path=state_path,
+    update=increment,
+    person=person,
+  ).durable_payload()
+  if effect_schema == 1:
+    effect = _schema_1_effect(effect, control)
+    # A desk of that time held no marker.
+    (control / DESK_MARKER_NAME).unlink()
+  writer = TopLevelSkillAdmission.acquire(log.path)
+  try:
+    wal = SkillCompletionWal(log.path)
+    intent = wal.store({
+      "record_type": "intent",
+      "skill_run_id": lifecycle.skill_run_id,
+      "lifecycle": lifecycle.identity_fields(),
+      "result": _durable_writer_event(_result_event(lifecycle, terminal)),
+      "terminal": _durable_writer_event(terminal),
+      "effect": effect,
+      "fence": writer.fence,
+    })
+  finally:
+    # The writer stopped after persisting its intent, before the state CAS.
+    writer.release()
+  return later_run, log, wal, intent, state_path
+
+
+def _copy_desk_in_place(control: Path) -> Path:
+  """Replace ``control`` by a copy of itself, as a restart that copies desks does.
+
+  Every file is carried and the directory has a new inode. Returns the
+  directory the copy was made from.
+  """
+
+  copied_from = control.with_name("control.previous")
+  control.rename(copied_from)
+  shutil.copytree(copied_from, control)
+  return copied_from
+
+
+def _recover_once(runner: AgentRunner) -> None:
+  async def recover() -> None:
+    try:
+      await runner._acquire_writer_lease_and_recover()
+    finally:
+      runner._release_write_lease()
+
+  _run(recover())
+
+
+def test_schema_1_intent_on_a_recreated_control_root_refuses_legibly_and_is_kept(
+  tmp_path: Path,
+) -> None:
+  # A desk copy or re-placement re-creates the same person's control root
+  # with a new inode while an unapplied schema-1 intent is stored (8010,
+  # person 2). The record names no desk, so it keeps its dev/ino refusal.
+  later_run, log, wal, intent, state_path = _control_root_intent_case(
+    tmp_path,
+    person="alice",
+    effect_schema=1,
+  )
+  control = state_path.parents[2]
+  _copy_desk_in_place(control)
+  before = _tree(control)
+
+  for _attempt in range(2):
+    with pytest.raises(
+      SkillCompletionWorkspaceChanged,
+      match="completion effect workspace identity changed",
+    ) as refusal:
+      _recover_once(later_run())
+    assert refusal.value.reason == "workspace_identity_changed"
+    # The refusal names the kept intent and where an operator resolves it.
+    assert _metadata().skill_run_id in str(refusal.value)
+    assert f"--session-log {log.path}" in str(refusal.value)
+    assert wal.load() == intent
+
+  assert _tree(control) == before
+  assert json.loads(state_path.read_text(encoding="utf-8")) == {"run_count": 3}
+  entries, _ = _run(log.query(order="asc"))
+  assert not any(
+    entry.event.get("guard") == "top_level_skill_completion_ambiguous"
+    for entry in entries
+  )
+
+
+def test_schema_1_intent_still_applies_in_the_directory_it_recorded(
+  tmp_path: Path,
+) -> None:
+  later_run, _log, wal, _intent, state_path = _control_root_intent_case(
+    tmp_path,
+    person="alice",
+    effect_schema=1,
+  )
+
+  _recover_once(later_run())
+
+  settled = wal.load()
+  assert settled is not None
+  assert settled["record_type"] == "settled"
+  assert json.loads(state_path.read_text(encoding="utf-8")) == {"run_count": 4}
+
+
+def test_stored_schema_1_intent_without_an_effect_still_settles(
+  tmp_path: Path,
+) -> None:
+  # An intent in flight when the gateway is upgraded: its no-op effect was
+  # stored in schema 1 and must be matched as stored, not as a new plan.
+  later_run, log, wal, intent, state_path = _control_root_intent_case(
+    tmp_path,
+    person="alice",
+  )
+  schema_2_noop = TopLevelSkillCompletionEffectPlan.noop().durable_payload()
+  assert schema_2_noop["schema_version"] == 2
+  schema_1_noop = {
+    key: value for key, value in schema_2_noop.items() if key != "desk"
+  }
+  schema_1_noop["schema_version"] = 1
+  schema_1_noop["workspace_identity"] = None
+  stored = wal.store({**intent, "effect": schema_1_noop})
+  assert stored["effect"] == schema_1_noop
+
+  _recover_once(later_run())
+
+  settled = wal.load()
+  assert settled is not None
+  assert settled["record_type"] == "settled"
+  assert json.loads(state_path.read_text(encoding="utf-8")) == {"run_count": 3}
+  entries, _ = _run(log.query(order="asc"))
+  assert [
+    entry.event["outcome"]
+    for entry in entries
+    if entry.event.get("type") == "skill_result_captured"
+    and entry.event.get("skill_run_id") == _metadata().skill_run_id
+  ] == ["success"]
+
+
+def test_effect_payloads_of_both_schemas_round_trip_and_others_are_refused(
+  tmp_path: Path,
+) -> None:
+  control = tmp_path / "control"
+  control.mkdir()
+  schema_2 = TopLevelSkillCompletionEffectPlan.canonical_json_update(
+    workspace_path=control,
+    target_path=control / "state.json",
+    update=lambda _exists, _before: {"state": "after"},
+    person="alice",
+  ).durable_payload()
+  schema_1 = _schema_1_effect(schema_2, control)
+
+  for payload in (schema_1, schema_2):
+    assert validate_effect_payload(payload) == payload
+    assert TopLevelSkillCompletionEffectPlan.from_durable_payload(
+      payload,
+      expected_workspace=control,
+    ).durable_payload() == payload
+
+  for broken in (
+    {**schema_2, "schema_version": 3},
+    # Each schema carries exactly its own binding.
+    {**schema_2, "workspace_identity": schema_1["workspace_identity"]},
+    {**schema_1, "schema_version": 2},
+    {**schema_2, "desk": {**schema_2["desk"], "desk_id": "not-a-desk-id"}},
+    {**schema_2, "desk": {"desk_id": schema_2["desk"]["desk_id"]}},
+  ):
+    with pytest.raises(SkillCompletionWalCorruptError):
+      validate_effect_payload(broken)
+
+
+def test_intent_applies_to_a_copy_of_the_same_persons_desk(
+  tmp_path: Path,
+) -> None:
+  # The copy has a new inode and carries the desk marker with every other
+  # desk file, so the intent the previous directory stored applies to it.
+  later_run, log, wal, _intent, state_path = _control_root_intent_case(
+    tmp_path,
+    person="alice",
+  )
+  control = state_path.parents[2]
+  copied_from = _copy_desk_in_place(control)
+  assert copied_from.stat().st_ino != control.stat().st_ino
+
+  _recover_once(later_run())
+
+  settled = wal.load()
+  assert settled is not None
+  assert settled["record_type"] == "settled"
+  assert json.loads(state_path.read_text(encoding="utf-8")) == {"run_count": 4}
+  assert json.loads(
+    (copied_from / state_path.relative_to(control)).read_text(encoding="utf-8")
+  ) == {"run_count": 3}
+  entries, _ = _run(log.query(order="asc"))
+  assert [
+    entry.event["outcome"]
+    for entry in entries
+    if entry.event.get("type") == "skill_result_captured"
+    and entry.event.get("skill_run_id") == _metadata().skill_run_id
+  ] == ["success"]
+
+
+@pytest.mark.parametrize(
+  ("directory", "reason"),
+  [
+    ("without_the_marker", "desk_marker_missing"),
+    ("another_persons_desk", "desk_marker_mismatch"),
+    ("another_desk_of_the_same_person", "desk_marker_mismatch"),
+  ],
+)
+def test_intent_refuses_a_directory_that_is_not_its_desk_and_writes_nothing(
+  tmp_path: Path,
+  directory: str,
+  reason: str,
+) -> None:
+  later_run, log, wal, intent, state_path = _control_root_intent_case(
+    tmp_path,
+    person="alice",
+  )
+  control = state_path.parents[2]
+  _copy_desk_in_place(control)
+  # The target still equals the before digest: only the desk differs.
+  (control / DESK_MARKER_NAME).unlink()
+  if directory != "without_the_marker":
+    # A desk another plan minted: its own marker, for its own person.
+    TopLevelSkillCompletionEffectPlan.canonical_json_update(
+      workspace_path=control,
+      target_path=state_path,
+      update=lambda _exists, before: before,
+      person="bob" if directory == "another_persons_desk" else "alice",
+    )
+  before = _tree(control)
+
+  for _attempt in range(2):
+    with pytest.raises(SkillCompletionWorkspaceChanged) as refusal:
+      _recover_once(later_run())
+    assert refusal.value.reason == reason
+    assert wal.load() == intent
+
+  # Nothing was written: no state, no marker minted for the refused apply.
+  assert _tree(control) == before
+  assert json.loads(state_path.read_text(encoding="utf-8")) == {"run_count": 3}
+  entries, _ = _run(log.query(order="asc"))
+  assert not any(
+    entry.event.get("guard") == "top_level_skill_completion_ambiguous"
+    for entry in entries
+  )
+
+
+def test_intent_refuses_a_runner_authenticated_as_another_person(
+  tmp_path: Path,
+) -> None:
+  later_run, _log, wal, intent, state_path = _control_root_intent_case(
+    tmp_path,
+    person="alice",
+  )
+  control = state_path.parents[2]
+  before = _tree(control)
+
+  for other in ("bob", None):
+    with pytest.raises(SkillCompletionWorkspaceChanged) as refusal:
+      _recover_once(later_run(other))
+    assert refusal.value.reason == "person_mismatch"
+    assert wal.load() == intent
+  assert _tree(control) == before
+
+  _recover_once(later_run())
+  assert json.loads(state_path.read_text(encoding="utf-8")) == {"run_count": 4}
+
+
+def test_a_plan_refuses_a_desk_minted_for_another_person(
+  tmp_path: Path,
+) -> None:
+  control = tmp_path / "control"
+  control.mkdir()
+  target = control / "state.json"
+
+  def plan(person: str | None) -> dict[str, Any]:
+    return TopLevelSkillCompletionEffectPlan.canonical_json_update(
+      workspace_path=control,
+      target_path=target,
+      update=lambda _exists, _before: {"state": "after"},
+      person=person,
+    ).durable_payload()
+
+  first = plan("alice")
+  # The marker is minted once: every later plan names the same desk.
+  assert plan("alice")["desk"] == first["desk"]
+  assert first["desk"]["person"] == "alice"
+  assert first["schema_version"] == 2
+  before = _tree(control)
+  for other in ("bob", None):
+    with pytest.raises(SkillCompletionWorkspaceChanged) as refusal:
+      plan(other)
+    assert refusal.value.reason == "person_mismatch"
+  assert _tree(control) == before
+  assert not target.exists()
+
+
+def _closed_record(
+  intent: dict[str, Any],
+  fence: dict[str, Any],
+  reason: str,
+) -> dict[str, Any]:
+  return {
+    "record_type": "closed",
+    "skill_run_id": intent["skill_run_id"],
+    "result_digest": envelope_digest(intent["result"]),
+    "terminal_digest": envelope_digest(intent["terminal"]),
+    "fence": fence,
+    "reason": reason,
+  }
+
+
+def test_recovery_refuses_a_not_applied_closure_beside_a_recorded_result(
+  tmp_path: Path,
+) -> None:
+  # The run's success is already on the log; a closure saying its effect was
+  # not applied must not be settled into a completed run without that effect.
+  later_run, log, wal, intent, state_path = _control_root_intent_case(
+    tmp_path,
+    person="alice",
+  )
+  log.append_sync(intent["result"])
+  writer = TopLevelSkillAdmission.acquire(log.path)
+  try:
+    closed = wal.store(
+      _closed_record(intent, writer.fence, "operator_closed_not_applied")
+    )
+  finally:
+    writer.release()
+
+  for _attempt in range(2):
+    with pytest.raises(
+      SkillCompletionWalCorruptError,
+      match="result is already on the session log",
+    ):
+      _recover_once(later_run())
+    assert wal.load() == closed
+
+  assert json.loads(state_path.read_text(encoding="utf-8")) == {"run_count": 3}
+  entries, _ = _run(log.query(order="asc"))
+  assert not any(
+    entry.event.get("type") in {"stream_complete", "error"}
+    and entry.event.get("skill_run_id") == _metadata().skill_run_id
+    for entry in entries
+  )
+
+
+def test_a_closed_record_names_what_its_closure_proved(
+  tmp_path: Path,
+) -> None:
+  _later_run, _log, _wal, intent, _state_path = _control_root_intent_case(
+    tmp_path,
+  )
+
+  for reason in (
+    "operator_closed_not_applied",
+    "operator_closed_effect_applied",
+  ):
+    record = build_wal_record(_closed_record(intent, intent["fence"], reason))
+    assert validate_wal_record(record) == record
+  with pytest.raises(
+    SkillCompletionWalCorruptError,
+    match="closed reason is invalid",
+  ):
+    validate_wal_record(
+      build_wal_record(_closed_record(intent, intent["fence"], "closed"))
+    )
+
+
+def test_ambiguous_effect_blocks_later_runs_with_a_typed_refusal(
+  tmp_path: Path,
+) -> None:
+  later_run, log, wal, _intent, state_path = _control_root_intent_case(tmp_path)
+  # Someone else rewrote the target: neither image, so the effect is ambiguous.
+  state_path.write_text('{"run_count":9}\n', encoding="utf-8")
+
+  with pytest.raises(SkillCompletionEffectConflict, match="neither"):
+    _recover_once(later_run())
+  blocked = wal.load()
+  assert blocked is not None
+  assert blocked["record_type"] == "ambiguous"
+
+  with pytest.raises(SkillCompletionWalBlocked) as refusal:
+    _recover_once(later_run())
+  assert refusal.value.skill_run_id == _metadata().skill_run_id
+  assert refusal.value.reason == "effect_target_digest_conflict"
+  assert _metadata().skill_run_id in str(refusal.value)
+  entries, _ = _run(log.query(order="asc"))
+  assert [
+    entry.event.get("skill_run_id")
+    for entry in entries
+    if entry.event.get("guard") == "top_level_skill_completion_ambiguous"
+  ] == [_metadata().skill_run_id]
 
 
 @pytest.mark.parametrize(
@@ -2135,6 +2653,7 @@ def test_conflicting_partial_result_blocks_before_recovery_effect(
   state_path.write_bytes(b'{"state":"before"}\n')
   effect = TopLevelSkillCompletionEffectPlan.canonical_json_update(
     workspace_path=control,
+    person=None,
     target_path=state_path,
     update=lambda _exists, _before: {"state": "after"},
   )
@@ -2511,7 +3030,13 @@ def test_resume_assistant_tail_without_tool_use_builds_user_final_request(
       assert messages == resume
     else:
       assert messages[:-1] == resume
-      assert messages[-1] == {"role": "user", "content": expect_nudge}
+      assert messages[-1] == {"role": "user", "content": expect_nudge, "origin": "runner"}
+    users = [
+      entry.event for entry in log.query_sync(event_types={"user_message"}, order="asc")[0]
+    ]
+    assert [(event["content"], event["origin"]) for event in users] == (
+      [(expect_nudge, "runner")] if expect_nudge is not None else []
+    )
     caplog.clear()
     caplog.set_level(logging.ERROR, logger="hank_model_transport.providers.anthropic")
     provider = AnthropicProvider()
@@ -2774,8 +3299,7 @@ def test_admission_rejects_ancestor_rebinding_after_acquire(
 ) -> None:
   base = tmp_path / "sessions"
   log_path = base / "web" / "session.jsonl"
-  log_path.parent.mkdir(parents=True)
-  log_path.write_text("", encoding="utf-8")
+  log = AgentSessionLog(log_path)
   admission = TopLevelSkillAdmission.acquire(log_path)
 
   displaced = tmp_path / "sessions.displaced"
@@ -2796,14 +3320,145 @@ def test_admission_rejects_ancestor_rebinding_after_acquire(
       if operation == "validate":
         admission.validate_fence()
       else:
-        admission.transfer(
-          log_path=log_path,
-          write_lease_path=log_path.with_name(
-            f"{log_path.name}.write_lease"
-          ),
-        )
+        admission.transfer(session_log=log)
     assert admission.state == "held"
   finally:
+    admission.release()
+
+
+def test_session_log_rotation_under_held_admission_settles_the_skill(
+  tmp_path: Path,
+  monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  # The run's own appends cross the active-log cap: rotation moves the
+  # admitted inode into a manifest segment and binds a new active file
+  # while the top-level admission holds the lease. Settlement must commit.
+  monkeypatch.setenv("AGENT_SESSION_LOG_MAX_ACTIVE_BYTES", "1")
+  log = AgentSessionLog(path=tmp_path / "sessions" / "rotating.jsonl")
+  log.append_sync({"type": "prior_run"})
+  admitted = log.path.stat()
+  runner = _runner(log=log, provider=_ScriptedProvider([_text_turn("done")]))
+
+  _run(
+    runner.run(
+      messages=[{"role": "user", "content": "Run the skill"}],
+      system_prompt="system prompt",
+    )
+  )
+
+  active = log.path.stat()
+  assert (active.st_dev, active.st_ino) != (admitted.st_dev, admitted.st_ino)
+  assert (admitted.st_dev, admitted.st_ino) in {
+    (segment.st_dev, segment.st_ino)
+    for segment in (
+      path.stat() for path in log.segments_dir.glob("*.jsonl")
+    )
+  }
+  entries, _ = _run(log.query(order="asc"))
+  assert [entry.event["type"] for entry in entries].count(
+    "skill_result_captured"
+  ) == 1
+  assert runner.committed_top_level_skill_result_event is not None
+
+
+@pytest.mark.parametrize("custody", ["held", "transferred"])
+def test_admission_rejects_foreign_session_log_replacement(
+  tmp_path: Path,
+  custody: str,
+) -> None:
+  log = AgentSessionLog(path=tmp_path / "sessions" / "replaced.jsonl")
+  log.append_sync({"type": "private"})
+  if custody == "held":
+    admission = TopLevelSkillAdmission.acquire(log.path)
+  else:
+    runner = _runner(log=log, provider=_ScriptedProvider([]))
+    admission = runner._top_level_skill_admission
+    assert admission is not None
+    assert admission.state == "transferred"
+  log.path.rename(log.path.with_name("replaced.displaced.jsonl"))
+  log.path.write_bytes(b"")
+  log.path.chmod(0o600)
+
+  try:
+    with pytest.raises(
+      RuntimeError,
+      match="log identity changed|active identity was displaced",
+    ):
+      admission.validate_fence()
+  finally:
+    admission.release()
+
+
+def test_settlement_fence_waits_out_a_rotation_in_progress(
+  tmp_path: Path,
+  monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  # A rotating append has renamed the active inode into a segment but has
+  # not yet created the new active file when settlement checks the fence.
+  # The fence must see the rotation whole, not a missing or displaced log.
+  monkeypatch.setenv("AGENT_SESSION_LOG_MAX_ACTIVE_BYTES", "1")
+  log = AgentSessionLog(path=tmp_path / "sessions" / "mid-rotation.jsonl")
+  log.append_sync({"type": "prior_run"})
+  runner = _runner(log=log, provider=_ScriptedProvider([]))
+  admission = runner._top_level_skill_admission
+  assert admission is not None
+  in_rotation = threading.Event()
+  resume = threading.Event()
+  progressed = threading.Event()
+  append_errors: list[BaseException] = []
+  fence_errors: list[BaseException] = []
+  bind_active = log._create_or_bind_active_storage
+
+  def pause_before_new_active(*, allow_identity_change: bool = False) -> None:
+    if allow_identity_change:
+      in_rotation.set()
+      assert resume.wait(timeout=10)
+    bind_active(allow_identity_change=allow_identity_change)
+
+  def rotating_append() -> None:
+    try:
+      log.append_sync({"type": "rotating"})
+    except BaseException as exc:
+      append_errors.append(exc)
+
+  def settlement_fence() -> None:
+    try:
+      runner._require_top_level_writer_lease_fence()
+    except BaseException as exc:
+      fence_errors.append(exc)
+    finally:
+      progressed.set()
+
+  append_thread = threading.Thread(target=rotating_append)
+  fence_thread = threading.Thread(target=settlement_fence)
+  real_flock = fcntl.flock
+
+  def observed_flock(fd: Any, operation: int) -> None:
+    # The fence reaching the log's lock is progress: it now waits for the
+    # rotation, which is resumed only after this point.
+    if threading.current_thread() is fence_thread:
+      progressed.set()
+    real_flock(fd, operation)
+
+  monkeypatch.setattr(log, "_create_or_bind_active_storage", pause_before_new_active)
+  monkeypatch.setattr(fcntl, "flock", observed_flock)
+  try:
+    append_thread.start()
+    assert in_rotation.wait(timeout=10)
+    assert not log.path.exists()
+    fence_thread.start()
+    assert progressed.wait(timeout=10)
+    resume.set()
+    append_thread.join(timeout=10)
+    fence_thread.join(timeout=10)
+    assert not append_thread.is_alive()
+    assert not fence_thread.is_alive()
+
+    assert append_errors == []
+    assert fence_errors == []
+    assert len(tuple(log.segments_dir.glob("*.jsonl"))) == 1
+  finally:
+    resume.set()
     admission.release()
 
 
@@ -3040,6 +3695,7 @@ def test_completion_effect_is_cas_idempotent_and_supports_json_null(
   target.parent.mkdir(parents=True)
   plan = TopLevelSkillCompletionEffectPlan.canonical_json_update(
     workspace_path=workspace,
+    person=None,
     target_path=target,
     update=lambda _exists, _before: None,
   )
@@ -3048,11 +3704,13 @@ def test_completion_effect_is_cas_idempotent_and_supports_json_null(
   assert apply_completion_effect(
     payload,
     expected_workspace=workspace,
+    expected_person=None,
   ) == "applied"
   assert json.loads(target.read_text(encoding="utf-8")) is None
   assert apply_completion_effect(
     payload,
     expected_workspace=workspace,
+    expected_person=None,
   ) == "already_applied"
 
 
@@ -3065,6 +3723,7 @@ def test_completion_effect_rejects_cas_conflict_without_overwrite(
   target.write_text('{"version":1}\n', encoding="utf-8")
   plan = TopLevelSkillCompletionEffectPlan.canonical_json_update(
     workspace_path=workspace,
+    person=None,
     target_path=target,
     update=lambda _exists, _before: {"version": 2},
   )
@@ -3074,6 +3733,7 @@ def test_completion_effect_rejects_cas_conflict_without_overwrite(
     apply_completion_effect(
       plan.durable_payload(),
       expected_workspace=workspace,
+      expected_person=None,
     )
 
   assert json.loads(target.read_text(encoding="utf-8")) == {
@@ -3113,6 +3773,7 @@ def test_recovery_preserves_awaiting_approval_skill_without_final_settlement(
         terminal,
         effect=TopLevelSkillCompletionEffectPlan.canonical_json_update(
           workspace_path=control,
+          person=None,
           target_path=state_path,
           update=lambda _exists, _before: {"status": result["outcome"]},
         ),
@@ -3366,6 +4027,7 @@ def test_named_approval_park_completes_physical_settlement_handshake(
         terminal,
         effect=TopLevelSkillCompletionEffectPlan.canonical_json_update(
           workspace_path=control,
+          person=None,
           target_path=state_path,
           update=lambda _exists, _before: {"state": "final"},
         ),

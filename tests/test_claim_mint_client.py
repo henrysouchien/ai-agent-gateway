@@ -1,5 +1,7 @@
 import asyncio
 
+from pathlib import Path
+import ssl
 import httpx2
 import pytest
 from hank_contracts.agent_api import AGENT_API_CLAIM_AUDIENCE, AGENT_API_CLAIM_ENV_VARS
@@ -8,6 +10,7 @@ from agent_gateway.claim_mint_client import (
   GatewayClaimMintError,
   GatewayClaimMintSchemaError,
   mint_gateway_user_claim,
+  mint_gateway_user_claim_sync,
 )
 
 
@@ -277,3 +280,174 @@ def test_owned_client_has_no_timeout_cap_and_is_closed(monkeypatch: pytest.Monke
   _require(result == _claim(), "owned client must return the minted claim")
   assert len(owned_clients) == 1
   assert owned_clients[0].is_closed
+
+
+@pytest.fixture(scope="module")
+def dev_chains(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path]:
+  """Two independent localhost chains shaped like the Office dev-cert tool's: no key identifiers."""
+  from datetime import datetime, timedelta, timezone
+  from ipaddress import ip_address
+
+  from cryptography import x509
+  from cryptography.hazmat.primitives import hashes, serialization
+  from cryptography.hazmat.primitives.asymmetric import ec
+  from cryptography.x509.oid import NameOID
+
+  root = tmp_path_factory.mktemp("mint-dev-tls")
+  now = datetime.now(timezone.utc)
+  directories = (root / "original", root / "rotated")
+  for directory in directories:
+    directory.mkdir()
+    ca_key = ec.generate_private_key(ec.SECP256R1())
+    leaf_key = ec.generate_private_key(ec.SECP256R1())
+    ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, directory.name)])
+    ca = (
+      x509.CertificateBuilder()
+      .subject_name(ca_name).issuer_name(ca_name).public_key(ca_key.public_key())
+      .serial_number(x509.random_serial_number())
+      .not_valid_before(now - timedelta(days=1)).not_valid_after(now + timedelta(days=30))
+      .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+      .sign(ca_key, hashes.SHA256())
+    )
+    leaf = (
+      x509.CertificateBuilder()
+      .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "localhost")]))
+      .issuer_name(ca_name).public_key(leaf_key.public_key())
+      .serial_number(x509.random_serial_number())
+      .not_valid_before(now - timedelta(days=1)).not_valid_after(now + timedelta(days=30))
+      .add_extension(x509.SubjectAlternativeName([
+        x509.DNSName("localhost"), x509.IPAddress(ip_address("127.0.0.1")),
+      ]), critical=False)
+      .sign(ca_key, hashes.SHA256())
+    )
+    (directory / "ca.crt").write_bytes(ca.public_bytes(serialization.Encoding.PEM))
+    (directory / "localhost.crt").write_bytes(leaf.public_bytes(serialization.Encoding.PEM))
+    (directory / "localhost.key").write_bytes(leaf_key.private_bytes(
+      serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption(),
+    ))
+  return directories
+
+
+def _handshake_completes(verify: object, served: Path, *, hostname: str) -> bool:
+  """Whether a client using `verify` accepts the gateway serving `served`'s leaf, in memory."""
+  assert isinstance(verify, ssl.SSLContext)
+  server_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+  server_context.load_cert_chain(certfile=served / "localhost.crt", keyfile=served / "localhost.key")
+  client_in, client_out = ssl.MemoryBIO(), ssl.MemoryBIO()
+  server_in, server_out = ssl.MemoryBIO(), ssl.MemoryBIO()
+  client = verify.wrap_bio(client_in, client_out, server_hostname=hostname)
+  server = server_context.wrap_bio(server_in, server_out, server_side=True)
+  pending = [client, server]
+  try:
+    while pending:
+      for connection in tuple(pending):
+        try:
+          connection.do_handshake()
+          pending.remove(connection)
+        except ssl.SSLWantReadError:
+          pass
+      server_in.write(client_out.read())
+      client_in.write(server_out.read())
+  except ssl.SSLError:
+    return False
+  return True
+
+
+def _owned_verify(monkeypatch: pytest.MonkeyPatch, base_url: str, *, sync: bool) -> object:
+  """Mint with no caller client and return the trust the owned client was built with."""
+  seen: list[object] = []
+  real = httpx2.Client if sync else httpx2.AsyncClient
+
+  def make_client(**kwargs):
+    seen.append(kwargs["verify"])
+    return real(
+      transport=httpx2.MockTransport(lambda _request: httpx2.Response(200, json=_claim())),
+      **{**kwargs, "verify": True},
+    )
+
+  name = "Client" if sync else "AsyncClient"
+  monkeypatch.setattr(f"agent_gateway.claim_mint_client.httpx2.{name}", make_client)
+  if sync:
+    result = mint_gateway_user_claim_sync(base_url=base_url, api_key=_API_KEY)
+  else:
+    result = asyncio.run(mint_gateway_user_claim(base_url=base_url, api_key=_API_KEY))
+  assert result == _claim()
+  assert len(seen) == 1
+  return seen[0]
+
+
+def _home_with(monkeypatch: pytest.MonkeyPatch, home: Path, chain: Path) -> None:
+  certs = home / ".office-addin-dev-certs"
+  certs.mkdir()
+  (certs / "ca.crt").write_bytes((chain / "ca.crt").read_bytes())
+  monkeypatch.setattr(Path, "home", classmethod(lambda _cls: home))
+
+
+@pytest.mark.parametrize("sync", [True, False])
+def test_a_loopback_mint_accepts_the_gateway_the_home_dev_ca_issued_and_no_other(
+  tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dev_chains: tuple[Path, Path], sync: bool,
+) -> None:
+  original, rotated = dev_chains
+  _home_with(monkeypatch, tmp_path, original)
+  monkeypatch.delenv("HANK_CA_BUNDLE", raising=False)
+
+  verify = _owned_verify(monkeypatch, "https://localhost:8010", sync=sync)
+
+  assert _handshake_completes(verify, original, hostname="localhost")
+  assert not _handshake_completes(verify, rotated, hostname="localhost")
+  assert not _handshake_completes(verify, original, hostname="gateway.example.test")
+
+
+@pytest.mark.parametrize("sync", [True, False])
+def test_a_configured_ca_bundle_decides_the_mint_trust_over_the_home_dev_certs(
+  tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dev_chains: tuple[Path, Path], sync: bool,
+) -> None:
+  # An isolated instance serves its snapshot chain and exports its CA; the home
+  # certs have been rotated since.
+  snapshot, rotated = dev_chains
+  _home_with(monkeypatch, tmp_path, rotated)
+  monkeypatch.setenv("HANK_CA_BUNDLE", str(snapshot / "ca.crt"))
+
+  verify = _owned_verify(monkeypatch, "https://127.0.0.1:8144", sync=sync)
+
+  assert _handshake_completes(verify, snapshot, hostname="127.0.0.1")
+  assert not _handshake_completes(verify, rotated, hostname="127.0.0.1")
+
+
+def test_a_remote_mint_with_no_bundle_uses_the_system_trust(
+  tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dev_chains: tuple[Path, Path],
+) -> None:
+  _home_with(monkeypatch, tmp_path, dev_chains[0])
+  monkeypatch.delenv("HANK_CA_BUNDLE", raising=False)
+
+  assert _owned_verify(monkeypatch, _BASE_URL, sync=True) is True
+
+
+@pytest.mark.parametrize("sync", [True, False])
+@pytest.mark.parametrize("content", [None, b"not a certificate"])
+def test_an_unloadable_ca_bundle_is_a_mint_error_that_names_no_path(
+  tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sync: bool, content: bytes | None,
+) -> None:
+  bundle = tmp_path / "synthetic-private-bundle.pem"
+  if content is not None:
+    bundle.write_bytes(content)
+  monkeypatch.setenv("HANK_CA_BUNDLE", str(bundle))
+  # A mint that ignored the bundle would be answered with a claim here, over no socket.
+  for name, real in (("Client", httpx2.Client), ("AsyncClient", httpx2.AsyncClient)):
+    def make_client(real=real, **kwargs):
+      return real(
+        transport=httpx2.MockTransport(lambda _request: httpx2.Response(200, json=_claim())),
+        **{**kwargs, "verify": True},
+      )
+    monkeypatch.setattr(f"agent_gateway.claim_mint_client.httpx2.{name}", make_client)
+
+  with pytest.raises(GatewayClaimMintError) as raised:
+    if sync:
+      mint_gateway_user_claim_sync(base_url="https://localhost:8010", api_key=_API_KEY)
+    else:
+      asyncio.run(mint_gateway_user_claim(base_url="https://localhost:8010", api_key=_API_KEY))
+
+  _assert_redacted(raised.value)
+  rendered = f"{raised.value!s} {raised.value!r}"
+  assert str(tmp_path) not in rendered and bundle.name not in rendered
+  assert raised.value.__cause__ is None and raised.value.__suppress_context__

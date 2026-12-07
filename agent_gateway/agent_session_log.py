@@ -856,6 +856,29 @@ class AgentSessionLog:
       if not future.done()
     )
 
+  def bound_active_identity(self) -> tuple[int, int]:
+    """Return the safe active inode this log is bound to, under its own rule.
+
+    Rotation, by this writer or a peer, moves the bound inode into a
+    manifest segment and binds the new active file; any other replacement,
+    or an unsafe active file, raises AgentSessionLogStorageSecurityError.
+    The read holds the append mutex every rotating append holds, so it never
+    sees a rotation half done (old inode renamed away, new one not created).
+    A writer-lease holder fences the log file against this binding, not
+    against the inode it first saw.
+    """
+
+    with self._open_append_mutex_file() as mutex_file:
+      fcntl.flock(mutex_file.fileno(), fcntl.LOCK_EX)
+      try:
+        opened = self._open_active_file()
+        assert opened is not None
+        handle, info, _created = opened
+        handle.close()
+        return (info.st_dev, info.st_ino)
+      finally:
+        fcntl.flock(mutex_file.fileno(), fcntl.LOCK_UN)
+
   def _open_writer_lease_file(self) -> Any:
     """Open this log's exact writer-lease inode beneath its bound parent."""
 
@@ -1336,6 +1359,13 @@ class AgentSessionLog:
         fcntl.flock(mutex_file.fileno(), fcntl.LOCK_UN)
 
   def _append_sync(self, event: dict[str, Any]) -> LogEntry:
+    """Append durably, rolling back only a verified complete, exact tail.
+
+    Extra bytes or an altered span prevent rollback: truncation or shifting
+    could destroy another writer's bytes. Integrity errors then leave the
+    file unchanged and report whether this entry remains durable.
+    """
+
     event_payload = sanitize_tool_event(event, sink="session_log")
     event_payload["event_schema_version"] = EVENT_SCHEMA_VERSION
     idempotent = _canonical_idempotent_event(event_payload)
@@ -1415,11 +1445,41 @@ class AgentSessionLog:
           handle.write(payload)
           handle.flush()
           os.fsync(handle.fileno())
-          self._require_exact_append_growth(
-            handle,
-            size_before=file_size,
-            written=len(payload),
-          )
+          try:
+            self._require_exact_append_growth(
+              handle,
+              size_before=file_size,
+              written=len(payload),
+            )
+          except AgentSessionLogCurrentIntegrityError as exc:
+            # Roll back only when the file ENDS with exactly this append's
+            # bytes, wherever they landed (another writer may have appended
+            # before them): truncating that tail removes only our bytes. Any
+            # other bytes may belong to a writer that did not take our mutex;
+            # never shift or remove them.
+            handle.seek(0, os.SEEK_END)
+            found_size = handle.tell()
+            tail_start = found_size - len(payload)
+            if tail_start >= file_size:
+              handle.seek(tail_start)
+              if handle.read(len(payload)) == payload:
+                handle.truncate(tail_start)
+                handle.flush()
+                os.fsync(handle.fileno())
+                raise
+            handle.seek(file_size)
+            found = handle.read(len(payload))
+            if found == payload:
+              raise AgentSessionLogCurrentIntegrityError(
+                f"session-log entry at seq {seq} IS durable; the file holds "
+                "bytes this append did not write; do not retry this entry; "
+                "file left unchanged"
+              ) from exc
+            raise AgentSessionLogCurrentIntegrityError(
+              f"session-log append at seq {seq} found size {found_size}, "
+              f"expected {file_size + len(payload)}; its own span is "
+              "incomplete or changed; file left unchanged"
+            ) from exc
         self._update_manifest_latest_seq_locked(seq)
       finally:
         fcntl.flock(mutex_file.fileno(), fcntl.LOCK_UN)
@@ -1632,13 +1692,22 @@ class AgentSessionLog:
             continue
           if entry is None:
             continue
-          # The torn line consumed an unknown number of sequences: the first
-          # accepted entry after it only has to advance, once.
+          # Bound the missing records by the torn bytes and the smallest
+          # envelope our writer emits (positive seq, float timestamp, empty event).
           unbridged = (
             quarantined
             if quarantined is not None and quarantined.before_seq is None
             else None
           )
+          if unbridged is not None and previous_seq is not None:
+            minimum_record_bytes = len(self._encode_entry(
+              LogEntry(seq=1, timestamp=0.0, event={})
+            ))
+            if entry.seq > previous_seq + unbridged.length // minimum_record_bytes + 1:
+              raise AgentSessionLogCurrentIntegrityError(
+                f"durable session-log sequence jump from {previous_seq} to "
+                f"{entry.seq} exceeds torn line's {unbridged.length} bytes"
+              )
           if entry.seq <= 0 or (
             previous_seq is not None
             and (

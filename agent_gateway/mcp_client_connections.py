@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import copy
 import errno
+import json
 import logging
 import os
 import threading
@@ -17,11 +19,12 @@ from typing import Any, Callable, Literal, Mapping, MutableMapping, Protocol, Se
 from anyio import EndOfStream
 import httpx2
 import psutil
+from fastmcp.tools.base import _default_title as fastmcp_default_title
 from mcp.types import PaginatedRequestParams
 
 from .claim_mint_client import mint_gateway_user_claim
 from .claim_signing_authority import UserClaimHttpAuth, agent_api_claim_http_headers
-from .mcp_client_config import expand_http_template, iter_exception_tree
+from .mcp_client_config import expand_http_template, iter_exception_tree, narrow_handed_dotenvs
 from .mcp_client_oauth_storage import oauth_token_cache_path
 from .mcp_client_errors import McpStdioStartupBoundError, StdioStartupOutcome
 
@@ -97,6 +100,101 @@ def is_loopback_connection_refused(exc: BaseException) -> bool:
   return False
 
 
+def is_unwritten_request_failure(exc: BaseException) -> bool:
+  """Whether an HTTP transport failure ended before any request byte was written.
+
+  httpcore raises ``ConnectError`` and ``ConnectTimeout`` only while opening the
+  connection (TCP connect, TLS handshake; ``AsyncConnectionPool``'s
+  ``_connect``) and ``PoolTimeout`` only while waiting for a pooled connection;
+  the request is written after both (``AsyncHTTP11Connection._send_request_headers``,
+  whose failures are ``WriteError``). httpx2's transport maps them to its own
+  classes. A refused connect (``is_loopback_connection_refused``) is the same
+  fact from a transport that raises the OS error unmapped.
+  """
+
+  return isinstance(
+    exc, (httpx2.ConnectError, httpx2.ConnectTimeout, httpx2.PoolTimeout),
+  ) or is_loopback_connection_refused(exc)
+
+
+@dataclass
+class ToolCallSendObservation:
+  """What the HTTP transport saw of one tool-call attempt's ``tools/call`` request.
+
+  ``unwritten``: a request ended before any byte of it was written
+  (``is_unwritten_request_failure``). ``maybe_written``: a request got a
+  response, or failed or was cancelled after it may have been written. Only an
+  attempt with an unwritten request and none possibly written was never sent.
+  An attempt the transport did not see (stdio, a proxy mount) proves nothing.
+  """
+
+  unwritten: bool = False
+  maybe_written: bool = False
+
+  @property
+  def never_sent(self) -> bool:
+    return self.unwritten and not self.maybe_written
+
+
+_TOOL_CALL_SEND_OBSERVATION: contextvars.ContextVar[ToolCallSendObservation | None] = (
+  contextvars.ContextVar("mcp_tool_call_send_observation", default=None)
+)
+
+
+def tool_call_context(observation: ToolCallSendObservation) -> contextvars.Context:
+  """A copy of the current context in which one attempt's request is observed.
+
+  The SDK carries the sender's context to the task that posts the request
+  (``mcp.shared._context_streams``), so the transport reads it there.
+  """
+
+  context = contextvars.copy_context()
+  context.run(_TOOL_CALL_SEND_OBSERVATION.set, observation)
+  return context
+
+
+def _is_tool_call_request(request: httpx2.Request) -> bool:
+  if request.method != "POST":
+    return False
+  try:
+    payload = json.loads(request.content)
+  except (httpx2.RequestNotRead, ValueError):
+    return False
+  return isinstance(payload, dict) and payload.get("method") == "tools/call"
+
+
+class _ToolCallSendObservingTransport(httpx2.AsyncBaseTransport):
+  """Record on the calling attempt's observation whether its request was written."""
+
+  def __init__(self, inner: httpx2.AsyncBaseTransport) -> None:
+    self._inner = inner
+
+  async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
+    observation = _TOOL_CALL_SEND_OBSERVATION.get()
+    if observation is None or not _is_tool_call_request(request):
+      return await self._inner.handle_async_request(request)
+    try:
+      response = await self._inner.handle_async_request(request)
+    except BaseException as exc:
+      if isinstance(exc, Exception) and is_unwritten_request_failure(exc):
+        observation.unwritten = True
+      else:
+        observation.maybe_written = True
+      raise
+    observation.maybe_written = True
+    return response
+
+  async def __aenter__(self) -> _ToolCallSendObservingTransport:
+    await self._inner.__aenter__()
+    return self
+
+  async def __aexit__(self, *exc_info: Any) -> None:
+    await self._inner.__aexit__(*exc_info)
+
+  async def aclose(self) -> None:
+    await self._inner.aclose()
+
+
 log = logging.getLogger("agent_gateway.mcp_client")
 
 
@@ -158,6 +256,9 @@ class McpListedTool(Protocol):
 
   @property
   def description(self) -> str | None: ...
+
+  @property
+  def title(self) -> str | None: ...
 
   @property
   def input_schema(self) -> Mapping[str, object] | None: ...
@@ -646,12 +747,12 @@ async def connect_stdio(
       deployment_environ=runtime.environ,
       projected_env=projected,
     )
-    env = runtime.build_mcp_env(
+    env = narrow_handed_dotenvs(runtime.build_mcp_env(
       env_raw if isinstance(env_raw, dict) else None,
       environ=scoped_env,
       base_environ=runtime.environ,
       absent=absent_env,
-    )
+    ), config, server=name, launcher_environ=runtime.environ)
     runtime.preflight_stdio_executable(command, args, env)
     spawn_id = uuid.uuid4().hex
     env[STDIO_SPAWN_MARKER_ENV] = spawn_id
@@ -692,7 +793,7 @@ async def connect_stdio(
       allowed_tools=runtime.parse_allowed_tools(config.get("allowed_tools")),
       stdio_child=child,
     )
-    await manager._verify_stdio_session_stable(session, stdio_child=child)
+    await manager._verify_stdio_session_stable(session, name=name, stdio_child=child)
     state.config = {k: v for k, v in config.items() if k != "_projected_env"}
     state.stdio_eof = read_stream.eof
     state.stdio_receive_done = read_stream.receive_done
@@ -763,6 +864,12 @@ async def connect_streamable_http(
       timeout=runtime.httpx_module.Timeout(timeout_seconds, read=None),
       auth=auth,
     )
+    if isinstance(http_client, httpx2.AsyncClient):
+      # The transport is the one place a tool call's request is seen failing
+      # before it was written. httpx2 has no public wrapper that keeps the
+      # client's env-proxy mounts (``transport=`` drops them), so the default
+      # transport is wrapped in place; proxied requests stay unobserved.
+      http_client._transport = _ToolCallSendObservingTransport(http_client._transport)
     await http_client.__aenter__()
     exit_contexts.append(http_client)
 
@@ -941,6 +1048,41 @@ async def _bounded_startup_step(
   )
 
 
+# A section-reading tool's producer declares, in its MCP metadata, the heading the filing prints for
+# each section key it accepts. It rides in `tool_metadata`, never on a tool definition: a definition is
+# what the model is sent, and this is only the analyst's card text.
+SECTION_HEADERS_META_KEY = "hank/section-headers"
+
+
+def _metadata_with_parsed_section_headers(
+  server: str,
+  tool: McpListedTool,
+  runtime: McpConnectionRuntime,
+) -> Mapping[str, Any] | None:
+  """A tool's metadata with its section-heading declaration parsed once, here.
+
+  A present declaration that is not a mapping of non-empty text keys to non-empty text headings
+  is refused at admission rather than silently dropped as absent.
+  """
+  meta = tool.meta
+  if not meta or SECTION_HEADERS_META_KEY not in meta:
+    return meta
+  declared = meta[SECTION_HEADERS_META_KEY]
+  rest = {key: value for key, value in meta.items() if key != SECTION_HEADERS_META_KEY}
+  if not isinstance(declared, Mapping) or not all(
+    isinstance(key, str) and key.strip() and isinstance(heading, str) and heading.strip()
+    for key, heading in declared.items()
+  ):
+    raise ValueError(
+      f"Malformed section headers for MCP tool {server}/{tool.name}: "
+      f"{SECTION_HEADERS_META_KEY} must map non-empty strings to non-empty strings"
+    )
+  return {
+    **rest,
+    SECTION_HEADERS_META_KEY: {key.strip(): heading.strip() for key, heading in declared.items()},
+  }
+
+
 async def initialize_session_state(
   manager: Any,
   *,
@@ -983,9 +1125,12 @@ async def initialize_session_state(
       f"{_LIST_TOOLS_PAGE_CEILING} pages"
     )
 
-  # Carry audience metadata with the candidate until its catalog is accepted.
-  # It must never enter Anthropic/OpenAI tool definitions.
-  tool_metadata = {str(tool.name): tool.meta for tool in tools}
+  # Carry audience metadata for every advertised tool until the catalog is accepted.
+  # It must never enter Anthropic/OpenAI tool definitions; section headers are scoped
+  # to accepted route owners in McpClientManager.get_tool_section_headers().
+  tool_metadata = {
+    str(tool.name): _metadata_with_parsed_section_headers(name, tool, runtime) for tool in tools
+  }
 
   advertised_names = {str(tool.name) for tool in tools}
   if allowed_tools is not None:
@@ -1023,13 +1168,17 @@ async def initialize_session_state(
         disposition = served_disposition
     code_dispositions[tool.name] = disposition
     input_schema = tool.input_schema or {"type": "object", "properties": {}}
-    tool_definitions.append(
-      {
-        "name": tool.name,
-        "description": tool.description or "",
-        "input_schema": copy.deepcopy(input_schema),
-      }
-    )
+    definition: dict[str, Any] = {
+      "name": tool.name,
+      "description": tool.description or "",
+      "input_schema": copy.deepcopy(input_schema),
+    }
+    # FastMCP advertises `_default_title(name)` as `Tool.title` when the producer declared none, so the
+    # wire cannot tell an untitled tool from a declared one except by that exact recasing, which the
+    # PANE-TOOL-TITLES ruling says is not a label. This boundary is the only place that sees both.
+    if tool.title is not None and tool.title != fastmcp_default_title(tool.name):
+      definition["title"] = tool.title
+    tool_definitions.append(definition)
 
   return runtime.server_state_factory(
     name=name,
@@ -1048,6 +1197,8 @@ async def verify_stdio_session_stable(
   manager: Any,
   session: McpConnectionSession,
   runtime: McpConnectionRuntime,
+  *,
+  name: str,
   stdio_child: StdioChildProgress | None = None,
 ) -> None:
   delay = runtime.stdio_connect_stabilize_delay()
@@ -1057,6 +1208,7 @@ async def verify_stdio_session_stable(
     manager,
     "stability check",
     session.list_tools(params=PaginatedRequestParams()),
+    name=name,
     stdio_child=stdio_child,
   )
 
@@ -1080,5 +1232,8 @@ __all__ = [
   "StdioChildProgress",
   "LOOPBACK_REFUSAL_RETRY_DELAYS_SECONDS",
   "is_loopback_connection_refused",
+  "is_unwritten_request_failure",
+  "ToolCallSendObservation",
+  "tool_call_context",
   "verify_stdio_session_stable",
 ]

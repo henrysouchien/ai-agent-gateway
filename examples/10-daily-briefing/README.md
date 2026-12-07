@@ -53,7 +53,8 @@ curl -N http://127.0.0.1:8010/api/chat \
 
 ## What It Shows
 
-- A complete project config loaded by `agent run`
+- A complete project config loaded by `agent run`, including the zero-argument
+  `daily_briefing_tools:create_tool_answerer` factory declared by `tool_answerer`
 - MCP filesystem wiring through `agent.yaml`
 - A callable markdown skill with persisted state enabled
 - A 5-minute path for adapting the project to real RSS or notification MCP servers

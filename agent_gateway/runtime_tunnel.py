@@ -41,6 +41,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 import itertools
 import json
+import re
 from typing import Any
 
 Headers = list[tuple[str, str]]
@@ -78,8 +79,54 @@ class TunnelClosed(ConnectionError):
   """The socket ended; in-flight requests on it fail."""
 
 
+class TunnelNotSent(TunnelClosed):
+  """A request refused before its frame was written: no byte reached the runtime."""
+
+
 class TunnelFrameError(TunnelClosed):
   """A received frame breaks the frame grammar; the peer's bytes are not trusted."""
+
+
+_HEX64 = re.compile(r"[0-9a-f]{64}")
+
+
+def _strict_frame(text: str | bytes, version_key: str, other: str) -> Any:
+  if isinstance(text, bytes):
+    try:
+      text = text.decode("utf-8")
+    except UnicodeDecodeError:
+      raise TunnelFrameError("attach frame is not utf-8") from None
+  try:
+    frame = json.loads(text)
+  except ValueError:
+    raise TunnelFrameError("attach frame is not JSON") from None
+  if not isinstance(frame, dict) or set(frame) != {version_key, other}:
+    raise TunnelFrameError("attach frame has the wrong keys")
+  if type(frame[version_key]) is not int or frame[version_key] != 1:
+    raise TunnelFrameError("attach frame has the wrong version")
+  return frame[other]
+
+
+def attach_hello_frame(nonce: str | None) -> str:
+  return json.dumps({"attach_hello": 1, "nonce": nonce})
+
+
+def parse_attach_hello(text: str | bytes) -> str | None:
+  nonce = _strict_frame(text, "attach_hello", "nonce")
+  if nonce is not None and not (isinstance(nonce, str) and _HEX64.fullmatch(nonce)):
+    raise TunnelFrameError("attach nonce must be 64 lowercase hex characters")
+  return nonce
+
+
+def attach_proof_frame(proof: str) -> str:
+  return json.dumps({"attach_proof": 1, "proof": proof})
+
+
+def parse_attach_proof(text: str | bytes) -> str:
+  proof = _strict_frame(text, "attach_proof", "proof")
+  if not (isinstance(proof, str) and _HEX64.fullmatch(proof)):
+    raise TunnelFrameError("attach proof must be 64 lowercase hex characters")
+  return proof
 
 
 Handler = Callable[[TunnelRequest], Awaitable[TunnelResponse]]
@@ -162,7 +209,8 @@ class TunnelEndpoint:
 
   async def _send(self, frame: dict[str, Any]) -> None:
     if self._closed is not None:
-      raise TunnelClosed(str(self._closed))
+      # Checked before any byte of this frame: for a request frame, nothing reached the peer.
+      raise TunnelNotSent(str(self._closed))
     text = json.dumps(frame, separators=(",", ":"))
     # A message is abandoned or sent whole, never part-sent: cancellation
     # before its first frame drops it, but a caller cancelled mid-message
@@ -363,7 +411,11 @@ class TunnelEndpoint:
   def close(self, reason: BaseException | None = None) -> None:
     """Fail every in-flight request; the socket is gone."""
     self._closed = reason or TunnelClosed("tunnel closed")
-    error = self._closed if isinstance(self._closed, TunnelClosed) else TunnelClosed(str(self._closed))
+    # An in-flight request was sent: it never gets "not sent", whatever reason closed the socket.
+    error = (
+      self._closed if isinstance(self._closed, TunnelClosed) and not isinstance(self._closed, TunnelNotSent)
+      else TunnelClosed(str(self._closed))
+    )
     for pending in self._pending.values():
       if not pending.head.done():
         pending.head.set_exception(error)

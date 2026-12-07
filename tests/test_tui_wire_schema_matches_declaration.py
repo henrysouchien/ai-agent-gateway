@@ -32,6 +32,6 @@ def test_tui_wire_schema_matches_gateway_declaration():
       )
     )
     raise AssertionError(
-      f"{diff}\nwire.generated.ts drifted from V1_WIRE_EVENT_TYPES/V1_FIELD_PROJECTION; "
+      f"{diff}\nwire.generated.ts drifted from V1_WIRE_EVENT_TYPES/V1_FIELD_PROJECTION/LOCAL_RUNNER_RECORD_FIELDS; "
       "run: npm --prefix packages/agent-gateway-tui run gen:wire"
     )

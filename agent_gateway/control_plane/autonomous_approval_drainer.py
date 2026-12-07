@@ -105,12 +105,14 @@ class AutonomousApprovalDeliveryCoordinator:
     *,
     store: Any,
     registry: AutonomousRegistry,
+    app_state: Any = None,
     shutdown_timeout_seconds: float = (
       AUTONOMOUS_APPROVAL_DRAIN_SHUTDOWN_SECONDS
     ),
   ) -> None:
     self._store = store
     self._registry = registry
+    self._app_state = app_state
     self._shutdown_timeout_seconds = float(
       shutdown_timeout_seconds
     )
@@ -368,7 +370,7 @@ class AutonomousApprovalDeliveryCoordinator:
       raise PermanentAutonomousApprovalDeliveryError(
         "autonomous approval pending row has no task authority"
       )
-    record = self._registry._tasks.get(task_id)
+    record = self._registry.run_for_task(task_id)
     if type(record) is not AutonomousTask:
       raise PermanentAutonomousApprovalDeliveryError(
         "autonomous approval owner task is unavailable"
@@ -404,7 +406,6 @@ class AutonomousApprovalDeliveryCoordinator:
       type(approval_id) is not str
       or not approval_id
       or type(tool_call_id) is not str
-      or not tool_call_id
       or type(nonce) is not str
       or not nonce
       or type(approved) is not bool
@@ -437,7 +438,15 @@ class AutonomousApprovalDeliveryCoordinator:
       )
     except (RuntimeError, ValueError) as exc:
       raise PermanentAutonomousApprovalDeliveryError(str(exc)) from exc
-    await deliver_autonomous_approval_outbox(
+    owner_user_id = str(record.owner_user_id or "").strip()
+    if approved:
+      locator = await self._store.locate_request(
+        approval_id=approval_id,
+        tenant_storage_id=owner_user_id,
+      )
+      if locator is not None and locator.continuation_refusal is not None:
+        return
+    delivered = await deliver_autonomous_approval_outbox(
       registry=self._registry,
       store=self._store,
       record=record,
@@ -447,9 +456,12 @@ class AutonomousApprovalDeliveryCoordinator:
       tool_call_id=tool_call_id,
       nonce=nonce,
       approved=approved,
-      user_id=str(record.owner_user_id or "").strip(),
+      user_id=owner_user_id,
       channel=request_record.channel,
+      app_state=self._app_state,
     )
+    if delivered is not None and delivered.status == "commercial_reauthorization_refused":
+      return
 
   async def _record_failure(
     self,

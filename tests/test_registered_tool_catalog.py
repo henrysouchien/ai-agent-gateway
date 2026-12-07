@@ -1162,7 +1162,7 @@ def test_collision_preserving_records_describe_the_published_surface_when_regist
   assert "user_id" not in records[0].definition["input_schema"]["properties"]
 
 
-def test_collision_preserving_records_keep_the_unregistered_loser_copy() -> None:
+def test_collision_preserving_records_keep_both_copies_of_a_withheld_name() -> None:
   manager = McpClientManager(
     config_path=None,
     allowed_servers={"first-mcp", "second-mcp"},
@@ -1184,9 +1184,8 @@ def test_collision_preserving_records_keep_the_unregistered_loser_copy() -> None
   assert [(record.server_id, record.name) for record in records] == [
     ("first-mcp", "shared_tool"), ("second-mcp", "shared_tool"),
   ]
-  assert [record.server_id for record in manager.get_server_tool_definition_records(
-    {"first-mcp", "second-mcp"}
-  )] == ["first-mcp"]
+  # The name two servers offer is withheld from the served catalog (f1bdd4325b).
+  assert list(manager.get_server_tool_definition_records({"first-mcp", "second-mcp"})) == []
 
 
 def test_unregistered_live_route_is_refused_without_taking_down_the_manager() -> None:
@@ -1217,6 +1216,8 @@ def test_unregistered_live_route_is_refused_without_taking_down_the_manager() ->
     for record in manager.get_server_tool_definition_records({"corpus-mcp", "edgar-mcp"})
   ] == ["filings_read"]
   assert manager.get_server_catalog()["edgar-mcp"]["tools"] == []
+  assert manager.resolve_tool_name("edgar-mcp", "get_restatements") is None
+  assert manager.resolve_tool_name("corpus-mcp", "filings_read") == "filings_read"
   result, error = asyncio.run(manager.call_tool("get_restatements", {}))
   assert result is None
   assert error is not None

@@ -190,6 +190,45 @@ def _log_with_a_long_last_line(tmp_path: Path) -> AgentSessionLog:
   return log
 
 
+def test_append_growth_failure_rolls_back_only_a_verified_exact_tail(
+  monkeypatch: pytest.MonkeyPatch,
+  tmp_path: Path,
+) -> None:
+  log = _log_with_a_long_last_line(tmp_path)
+  before = log.path.read_bytes()
+
+  def reject_growth(*_args: object, **_kwargs: object) -> None:
+    raise session_log_module.AgentSessionLogCurrentIntegrityError("growth rejected")
+
+  monkeypatch.setattr(log, "_require_exact_append_growth", reject_growth)
+  with pytest.raises(session_log_module.AgentSessionLogCurrentIntegrityError):
+    _append_once(log, "append_sync")
+  assert log.path.read_bytes() == before
+
+
+def test_exact_tail_rollback_keeps_bytes_another_writer_put_before_this_append(
+  monkeypatch: pytest.MonkeyPatch,
+  tmp_path: Path,
+) -> None:
+  # An unlocked writer appends between this append's size capture and its write: this append's
+  # bytes still end the file, so only they are rolled back, and the other writer's bytes stay.
+  log = session_log_module.AgentSessionLog(tmp_path / "interleaved.jsonl")
+  log.append_sync({"type": "attach"})
+  before = log.path.read_bytes()
+  encode = log._encode_entry
+
+  def insert_before_own_write(entry: session_log_module.LogEntry) -> bytes:
+    payload = encode(entry)
+    with log.path.open("ab") as handle:
+      handle.write(b"foreign\n")
+    return payload
+
+  monkeypatch.setattr(log, "_encode_entry", insert_before_own_write)
+  with pytest.raises(session_log_module.AgentSessionLogCurrentIntegrityError):
+    log.append_sync({"type": "assistant_message", "text": "new"})
+  assert log.path.read_bytes() == before + b"foreign\n"
+
+
 @pytest.mark.parametrize("append", ("append_sync", "terminal_pair"))
 @pytest.mark.parametrize(
   "interference",
@@ -202,13 +241,31 @@ def test_append_fails_closed_unless_the_file_grew_by_exactly_the_bytes_written(
   interference: str,
 ) -> None:
   log = _log_with_a_long_last_line(tmp_path)
+  before = log.path.read_bytes()
+  encoded: list[bytes] = []
+  encode_entry = log._encode_entry
+
+  def capture_entry(entry: session_log_module.LogEntry) -> bytes:
+    payload = encode_entry(entry)
+    encoded.append(payload)
+    return payload
+
+  monkeypatch.setattr(log, "_encode_entry", capture_entry)
   _arm_growth_interference(monkeypatch, log, interference)
 
   with pytest.raises(
     session_log_module.AgentSessionLogCurrentIntegrityError,
-    match="grew the active file by",
-  ):
+  ) as raised:
     _append_once(log, append)
+  if append == "append_sync" and interference != "misplaced_write":
+    if interference == "unlocked_writer_appends":
+      assert log.path.read_bytes() == before + encoded[0] + b"{}\n"
+      assert "IS durable" in str(raised.value)
+      assert "do not retry" in str(raised.value)
+    else:
+      assert log.path.read_bytes() == before + encoded[0][:-1]
+      assert "incomplete or changed" in str(raised.value)
+    assert "file left unchanged" in str(raised.value)
 
 
 @pytest.mark.parametrize(
@@ -329,6 +386,31 @@ def test_strict_scan_rejects_a_second_torn_line(
     {"type": "detach", "reason": "completed"},
   )
   assert detach.seq == recap.seq + 1
+
+
+@pytest.mark.parametrize(
+  "read",
+  ("query_sync", "query_async", "latest_sync", "latest_async"),
+)
+def test_short_torn_line_cannot_hide_a_large_sequence_gap(
+  tmp_path: Path,
+  read: str,
+) -> None:
+  log = AgentSessionLog(tmp_path / "short-torn.jsonl")
+  log.path.write_bytes(_record(1) + _record(2) + b"garbag\n" + _record(1000))
+
+  with pytest.raises(
+    session_log_module.AgentSessionLogCurrentIntegrityError
+  ) as failure:
+    if read == "query_sync":
+      log.query_current_strict_sync()
+    elif read == "query_async":
+      _run(log.query_current_strict())
+    elif read == "latest_sync":
+      log.latest_seq_current_strict_sync()
+    else:
+      _run(log.latest_seq_current_strict())
+  assert all(value in str(failure.value) for value in ("2", "1000", "7"))
 
 
 @pytest.mark.parametrize(

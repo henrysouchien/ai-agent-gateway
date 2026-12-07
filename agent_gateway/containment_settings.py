@@ -92,12 +92,21 @@ class ContainmentSettings:
     """B3. The soft ladder's steer threshold, in provider requests, for the
     root writer session; ``None`` leaves writer sessions without a ladder."""
   )
-  child_soft_turn_budget = _Setting[int](
-    """B3. The ladder's steer threshold for delegated (``sub_agent``) and
-    ``autonomous`` runs. omp ``task.softRequestBudget`` (200)."""
+  autonomous_soft_turn_budget = _Setting[int | None](
+    """B3. The soft ladder's steer threshold, in provider requests, for
+    top-level ``autonomous`` runs; ``None`` disables the ladder."""
   )
-  fork_soft_turn_budget = _Setting[int](
-    """B3. The ladder's steer threshold for learning forks."""
+  child_soft_turn_budget = _Setting[int | None](
+    """B3. The ladder's steer threshold for delegated (``sub_agent``) runs;
+    ``None`` disables the ladder. omp ``task.softRequestBudget`` (200)."""
+  )
+  fork_soft_turn_budget = _Setting[int | None](
+    """B3. The ladder's steer threshold for learning forks; ``None`` disables
+    the ladder."""
+  )
+  advisor_soft_call_budget = _Setting[int | None](
+    """Soft call budget for ``consult_advisor`` per session; ``None`` leaves
+    advisor calls unbounded."""
   )
   soft_budget_final_factor = _Setting[float](
     """B3. The forced-final turn opens at this multiple of the threshold. omp
@@ -147,6 +156,30 @@ class ContainmentSettings:
   tool_result_aging_step_replies = _Setting[int](
     """L4. The aging boundary advances once per this many replies, so the
     provider prefix cache breaks at most that often."""
+  )
+  team_max_active_members = _Setting[int](
+    """Adaptive Teams concurrency bound: active specialists running at once
+    before additional spawns queue."""
+  )
+  team_max_total_spawns = _Setting[int | None](
+    """Adaptive Teams total spawn bound for one team run; ``None`` leaves
+    total spawns unbounded."""
+  )
+  team_member_soft_turn_budget = _Setting[int | None](
+    """Adaptive Teams per-member soft turn budget; ``None`` leaves individual
+    members without a soft turn threshold."""
+  )
+  team_soft_turn_budget = _Setting[int | None](
+    """Adaptive Teams aggregate soft turn budget across the team; ``None``
+    leaves aggregate turns without a hard stop."""
+  )
+  team_max_handoff_rounds = _Setting[int | None](
+    """Adaptive Teams soft handoff-round threshold before transitioning to
+    synthesis; ``None`` disables the round threshold."""
+  )
+  team_stall_timeout_seconds = _Setting[float](
+    """Adaptive Teams watchdog wall-clock silence threshold in seconds;
+    ``0`` disables silence pings."""
   )
 
   def soft_turn_threshold(self, kind: str) -> int | None:

@@ -23,16 +23,22 @@ def notification_delivery_set(
   )
 
 
-def build_notification_reminder(notification_queue: Any, *, max_count: int) -> str:
-  """Return the resident child-result trust policy and queued notifications."""
-  notifications = (
-    notification_queue.peek(max_count=max_count)
-    if notification_queue.pending_count > 0
-    else []
-  )
-  parts = [
+def build_child_trust_policy() -> str:
+  """The standing child-result trust policy: the same bytes on every request."""
+  return "\n".join((
     '<untrusted-child-results trust="untrusted-data">',
     f"  <handling-policy>{UNTRUSTED_CHILD_RESULTS_POLICY}</handling-policy>",
+    "</untrusted-child-results>",
+  ))
+
+
+def build_notification_reminder(notification_queue: Any, *, max_count: int) -> str:
+  """Return the queued notifications as untrusted data; "" when none is queued."""
+  if notification_queue.pending_count <= 0:
+    return ""
+  notifications = notification_queue.peek(max_count=max_count)
+  parts = [
+    '<untrusted-child-results trust="untrusted-data">',
     *(notification.format_xml() for notification in notifications),
   ]
   remaining = notification_queue.pending_count - len(notifications)

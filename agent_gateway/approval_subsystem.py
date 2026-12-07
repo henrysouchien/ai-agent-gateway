@@ -31,6 +31,8 @@ from .approval_resolver import resolve_policy
 from .approval_store import ApprovalRequestStore, SQLiteApprovalStore, resolve_approval_db_path
 from .audit_resolver import resolve_audit_writer
 from .audit_writer import AuditWriter
+from .person_connections import ConnectionRecordStore
+from .single_user_policy import PasskeyRpConfig, resolve_passkey_rp_config
 from .tool_redaction import get_audit_hmac_key_id, get_audit_hmac_secret
 from .approval_remote import (
   ApprovalStoreAuditEmitter,
@@ -85,6 +87,7 @@ def build_runtime_approval_subsystem(
   audit_hmac_secret: bytes | None = None,
   audit_hmac_key_id: str | None = None,
   tool_input_redactor: Callable[..., dict[str, Any]] | None = None,
+  take_custody: bool = True,
 ) -> ApprovalSubsystem[ApprovalRequestStore]:
   """Compose the process entry; placed processes never open a local ledger."""
   configuration = load_placed_approval_configuration(os.environ)
@@ -93,27 +96,31 @@ def build_runtime_approval_subsystem(
       audit_hmac_secret=audit_hmac_secret,
       audit_hmac_key_id=audit_hmac_key_id,
       tool_input_redactor=tool_input_redactor,
+      take_custody=take_custody,
     )
   from .approval_remote_store import RemoteApprovalRequestStore, RuntimeExecutionAuditEmitter
   from .claim_signing_authority import GatewayClaimSigningAuthority
 
   base_url = str(configuration.approvals_egress_url)
+  delegation = configuration.credentials.approval_claim_signing
+  authority = GatewayClaimSigningAuthority(delegation.key)
+
+  def mint_claim() -> dict[str, str]:
+    return authority.sign_user_claim(
+      user_id=delegation.user_id,
+      user_email=delegation.user_email,
+    )
+
+  # One rule for both transports: every approval call carries the placement's
+  # signed claim, and the edge refuses one that does not.
   if configuration.transport == "agentcore":
     client = BoundApprovalRemoteClient(
-      sync_transport=BlockingApprovalsEgressTransport(base_url),
-      async_transport=AsyncApprovalsEgressTransport(base_url),
+      sync_transport=BlockingApprovalsEgressTransport(base_url, mint_claim=mint_claim),
+      async_transport=AsyncApprovalsEgressTransport(base_url, mint_claim=mint_claim),
     )
   else:
-    delegation = configuration.credentials.approval_claim_signing
-    authority = GatewayClaimSigningAuthority(delegation.key)
     client = BoundApprovalRemoteClient(
-      sync_transport=BlockingApprovalsEgressTransport(
-        base_url,
-        mint_claim=lambda: authority.sign_user_claim(
-          user_id=delegation.user_id,
-          user_email=delegation.user_email,
-        ),
-      ),
+      sync_transport=BlockingApprovalsEgressTransport(base_url, mint_claim=mint_claim),
     )
   emitter = RuntimeExecutionAuditEmitter(client)
   store = RemoteApprovalRequestStore(client, audit_emitter=emitter)
@@ -135,6 +142,9 @@ def build_approval_subsystem(
   notification_sender: Any | None,
   notification_destination_resolver: Any | None,
   tool_input_redactor: Callable[..., dict[str, Any]] | None = None,
+  connection_record: ConnectionRecordStore | None = None,
+  take_custody: bool = True,
+  passkey_rp_config: PasskeyRpConfig | None = None,
 ) -> ApprovalSubsystem[SQLiteApprovalStore]:
   audit_emitter = ApprovalAuditEmitter(
     writer=audit_writer,
@@ -147,6 +157,9 @@ def build_approval_subsystem(
     audit_emitter=audit_emitter,
     notification_destination_resolver=notification_destination_resolver,
     notification_sender=notification_sender,
+    connection_record=connection_record,
+    take_custody=take_custody,
+    passkey_rp_config=passkey_rp_config,
   )
   return ApprovalSubsystem(
     audit_writer=audit_writer,
@@ -161,17 +174,20 @@ def build_approval_subsystem_from_environment(
   audit_hmac_secret: bytes | None = None,
   audit_hmac_key_id: str | None = None,
   tool_input_redactor: Callable[..., dict[str, Any]] | None = None,
+  take_custody: bool = True,
 ) -> ApprovalSubsystem[SQLiteApprovalStore]:
   """Compose this process's own approvals from its environment."""
-
+  resolved_secret = get_audit_hmac_secret() if audit_hmac_secret is None else audit_hmac_secret
   return build_approval_subsystem(
     db_path=resolve_approval_db_path(),
+    take_custody=take_custody,
     audit_writer=resolve_audit_writer(),
-    audit_hmac_secret=get_audit_hmac_secret() if audit_hmac_secret is None else audit_hmac_secret,
+    audit_hmac_secret=resolved_secret,
     audit_hmac_key_id=get_audit_hmac_key_id() if audit_hmac_key_id is None else audit_hmac_key_id,
     notification_sender=build_env_telegram_approval_notification_sender(),
     notification_destination_resolver=build_env_approval_notification_destination_resolver(),
     tool_input_redactor=tool_input_redactor,
+    passkey_rp_config=resolve_passkey_rp_config(os.environ, audit_hmac_secret=resolved_secret),
   )
 
 

@@ -1,10 +1,10 @@
 [build-system]
-requires = ["setuptools>=68", "wheel"]
+requires = ["setuptools==84.0.0", "wheel==0.48.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "ai-agent-gateway"
-version = "0.32.1"
+version = "0.33.0"
 description = "Generic AI agent gateway with MCP tool support and streaming"
 readme = "README.md"
 license = "MIT"
@@ -18,7 +18,7 @@ dependencies = [
   "mcp>=2,<3",
   "fastmcp>=4,<5",
   "hank-model-authority>=1.7.37,<2",
-  "hank-model-transport>=1.2.2,<2",
+  "hank-model-transport>=1.2.11,<2",
   "agent-workflow-contracts>=1.3.0,<2",
   "hank-contracts>=1.8.3,<2",
   "httpx>=0.28.1",
@@ -52,6 +52,7 @@ agent_gateway = [
   "contracts/commercial-authority-v1/*.json",
   "contracts/commercial-usage-v3/*.json",
   "contracts/completion-record-v1/*.json",
+  "contracts/passkey-digests-v1/*.json",
   "contracts/ui-blocks-v1/**/*.json",
   "contracts/canvas-kit-v1/**/*.json",
   "contracts/canvas-kit-v1/**/*.d.ts",

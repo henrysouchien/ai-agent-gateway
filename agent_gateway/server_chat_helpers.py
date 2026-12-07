@@ -5,7 +5,7 @@ import inspect
 import logging
 import time
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, AsyncIterator, Awaitable, Callable, Dict, Literal, Optional, Protocol, runtime_checkable
@@ -44,23 +44,39 @@ from model_authority.registry import ProductModelRegistry
 from model_authority.selection import ProductModelSelectionPolicy, TierDefault, capture_selection_snapshot
 from .model_preferences import ModelPreferenceStore
 from .event_adapter import adapt_event
-from .event_log import EventLog, log_has_terminal
+from .event_log import EventLog, TERMINAL_EVENT_TYPES, UserEventBus, log_has_terminal
 from .events import DEFAULT_SCHEMA_VERSION, SUPPORTED_SCHEMA_VERSIONS
 from .product_config import gateway_product_id
 from .runner_introspection import exception_traceback_already_logged
-from .runner_background_lifecycle import StrictBackgroundTaskDrainUnavailable
+from .runner_background_lifecycle import (
+  RosterAmbiguous,
+  RunnerBackgroundLifecycleMixin,
+  SessionBackgroundRuntime,
+  StrictBackgroundTaskDrainUnavailable,
+  ensure_session_background_runtime,
+  get_session_background_runtime,
+)
+from .task_registry import TaskEntry, TaskRegistry, TaskState
 from .session import (
   GatewaySession,
   SessionStore,
   SessionStream,
+  SlotAttached,
+  SlotBusy,
+  SlotLost,
+  SlotRefused,
+  SlotReservedOutcome,
+  SlotReserveOutcome,
   StreamSubscriber,
+  TurnKind,
   bind_session_capability_selections,
+  session_owner_user_id,
 )
+from .single_user_policy import pin_approval_settings, tenant_approval_settings
 from .session_recap import emit_recap_then_terminal
 from .selected_content import SelectedContentAdmission
 from . import server_chat_stream_core as _chat_stream_core
 from . import server_chat_transcripts as _chat_transcripts
-from .tool_dispatcher import ApprovalDecision, ApprovalRequest
 from .tool_dispatcher_approval_lifecycle import ApprovalPark
 from .tool_redaction import get_audit_hmac_secret, redact_tool_input as default_redact_tool_input
 from .ui_blocks_run import (
@@ -86,7 +102,6 @@ from .server_models import (
   GatewayServerConfig,
   MaterializedCredential,
   PreparedChatTurn,
-  RequestApproval,
   ServiceAuthConfigResolver,
   _ACTIVE_TURN_GRACE_SECONDS,
   _ACTIVE_TURN_SETTLE_WAIT_SECONDS,
@@ -98,6 +113,8 @@ from .server_models import (
   _resolve_chat_profile_name,
   log,
 )
+from .channel_profile_policy import require_profile_permitted_on_channel
+from .named_refusal import NamedRefusal
 
 def _drain_result_queue(queue: Optional[asyncio.Queue]) -> None:
   if queue is None:
@@ -143,13 +160,34 @@ def _write_transcript(
   *,
   user_id: str | None = None,
   channel: str | None = None,
-) -> None:
+) -> bool:
   return _chat_transcripts._write_transcript(
     transcript_dir,
     session_id,
     entry,
     user_id=user_id,
     channel=channel,
+    write_chat_log_meta=_maybe_write_chat_log_meta,
+    warn=log.warning,
+  )
+
+
+async def _write_transcript_async(
+  transcript_dir: Optional[Path],
+  session_id: str,
+  entry: Dict[str, Any],
+  *,
+  user_id: str | None = None,
+  channel: str | None = None,
+  write_transcript: Callable[..., Any] | None = None,
+) -> bool:
+  return await _chat_transcripts._write_transcript_async(
+    transcript_dir,
+    session_id,
+    entry,
+    user_id=user_id,
+    channel=channel,
+    write_transcript=write_transcript,
     write_chat_log_meta=_maybe_write_chat_log_meta,
     warn=log.warning,
   )
@@ -164,7 +202,7 @@ def _write_turn_transcript_entry(
   session_id: str,
   user_id: str | None,
   channel: str | None,
-) -> None:
+) -> bool:
   return _chat_transcripts._write_turn_transcript_entry(
     active_turn,
     seq,
@@ -174,6 +212,53 @@ def _write_turn_transcript_entry(
     user_id=user_id,
     channel=channel,
     write_transcript=_write_transcript,
+  )
+
+
+async def _write_turn_transcript_entries_async(
+  active_turn: SessionStream,
+  seq_events: Sequence[tuple[int, Dict[str, Any]]],
+  *,
+  transcript_dir: Optional[Path],
+  session_id: str,
+  user_id: str | None,
+  channel: str | None,
+  write_transcript: Callable[..., Any] | None = None,
+) -> bool:
+  return await _chat_transcripts._write_turn_transcript_entries_async(
+    active_turn,
+    seq_events,
+    transcript_dir=transcript_dir,
+    session_id=session_id,
+    user_id=user_id,
+    channel=channel,
+    write_transcript=write_transcript,
+    write_chat_log_meta=_maybe_write_chat_log_meta,
+    warn=log.warning,
+  )
+
+
+async def _catch_up_turn_transcript_async(
+  active_turn: SessionStream,
+  event_log: EventLog,
+  *,
+  transcript_dir: Optional[Path],
+  session_id: str,
+  user_id: str | None,
+  channel: str | None,
+  write_transcript: Callable[..., Any] | None = None,
+) -> bool:
+  return await _chat_transcripts._catch_up_turn_transcript_async(
+    active_turn,
+    event_log,
+    transcript_dir=transcript_dir,
+    session_id=session_id,
+    user_id=user_id,
+    channel=channel,
+    event_for_wire_fn=_event_for_wire,
+    write_transcript=write_transcript,
+    write_chat_log_meta=_maybe_write_chat_log_meta,
+    warn=log.warning,
   )
 
 
@@ -253,13 +338,22 @@ async def _maybe_await(callback: Optional[Callable[..., Any]]) -> None:
     await result
 
 
-def _cancel_active_turn_cleanup_handle(active_turn: SessionStream) -> None:
+def _close_turn_stream(active_turn: SessionStream) -> None:
+  """Close a turn's stream on slot finish: terminal if missing, close log, release lease."""
+
   _chat_stream_core.cancel_client_disconnect(active_turn)
-  cleanup_handle = active_turn.cleanup_handle
-  if cleanup_handle is None:
-    return
-  cleanup_handle.cancel()
-  active_turn.cleanup_handle = None
+  event_log = active_turn.event_log
+  if not log_has_terminal(event_log):
+    if not any(entry.event.get("type") == "interrupted" for entry in event_log.entries):
+      event_log.append({"type": "interrupted", "reason": "turn_cancelled"})
+    event_log.append({
+      "type": "stream_complete",
+      "terminal_disposition": "interrupted",
+      "reason": "turn_cancelled",
+    })
+  if not event_log.closed:
+    event_log.close()
+  _release_turn_research_file_activity(active_turn, None)
 
 
 def _bind_turn_research_file_activity(active_turn: SessionStream, runner: Any) -> None:
@@ -297,106 +391,312 @@ def _release_turn_research_file_activity(active_turn: SessionStream, runner: Any
     activity_lease.release()
 
 
-def _clear_active_turn(session: GatewaySession, active_turn: SessionStream) -> None:
-  if session.active_turn is not active_turn:
-    return
-  _cancel_active_turn_cleanup_handle(active_turn)
-  event_log = active_turn.event_log
-  if not log_has_terminal(event_log):
-    if not any(entry.event.get("type") == "interrupted" for entry in event_log.entries):
-      event_log.append({"type": "interrupted", "reason": "turn_cancelled"})
-    event_log.append({
-      "type": "stream_complete",
-      "terminal_disposition": "interrupted",
-      "reason": "turn_cancelled",
-    })
-  event_log.close()
-  _release_turn_research_file_activity(active_turn, None)
-  session.active_turn = None
-  session.stream_active = False
-  session.last_completed_turn = active_turn
+def finish_attached_turn(session: GatewaySession, active_turn: SessionStream) -> None:
+  """Finish an attached turn through the session's slot if it is still attached."""
+
+  slot = session.slot
+  if isinstance(slot, SlotAttached) and slot.turn is active_turn:
+    session.finish_turn(slot.claim, close_stream=_close_turn_stream)
 
 
-def active_turn_is_running(active_turn: SessionStream | None) -> bool:
-  return active_turn is not None and active_turn.is_running
+async def reserve_turn_with_settle_wait(
+  session: GatewaySession,
+  *,
+  kind: TurnKind = "chat",
+  timeout: float | None = _ACTIVE_TURN_SETTLE_WAIT_SECONDS,
+) -> SlotReserveOutcome:
+  """Reserve the turn slot, awaiting ``vacated`` when settling (or any busy phase if unbounded)."""
+
+  while True:
+    outcome = session.reserve_turn(kind)
+    if isinstance(outcome, (SlotReservedOutcome, SlotRefused)):
+      return outcome
+    if timeout is not None and outcome.phase != "settling":
+      return outcome
+    try:
+      if timeout is None:
+        await outcome.vacated.wait()
+      else:
+        await asyncio.wait_for(outcome.vacated.wait(), timeout=timeout)
+    except asyncio.TimeoutError:
+      return outcome
+    if timeout is not None:
+      return session.reserve_turn(kind)
 
 
-async def _await_settling_active_turn(session: GatewaySession) -> bool:
-  """Wait out a turn that has already published its terminal event.
+def bind_commercial_work_start_to_request(
+  request: ChatRequest,
+  commercial_work_start: Any | None,
+) -> None:
+  """Bind a consumed commercial work-start context onto a prepared ChatRequest."""
 
-  Once the analyst has seen the terminal event the turn is over as far as
-  the conversation is concerned; what remains — fanout stop, event-log
-  close, lease release, ``stream_active`` reset — is teardown the next turn
-  must merely follow, not be refused by. Heavy tool-laden turns took long
-  enough over that window that the follow-up an analyst typed right after
-  ``done`` was answered with "a turn is already running" and thrown away
-  (R1-08, 2026-09-17).
-
-  Returns whether the previous turn settled inside the window.
-  """
-
-  active_turn = session.active_turn
-  if active_turn is None or not log_has_terminal(active_turn.event_log):
-    return True
-  if active_turn.settled.is_set():
-    return True
-  try:
-    await asyncio.wait_for(
-      active_turn.settled.wait(),
-      timeout=_ACTIVE_TURN_SETTLE_WAIT_SECONDS,
+  request._bind_commercial_work_start(commercial_work_start)
+  if commercial_work_start is not None and request.capability_execution_resolver is not None:
+    request._capability_execution_resolver = replace(
+      request.capability_execution_resolver,
+      commercial_work_authorization=commercial_work_start.authorization,
     )
-  except asyncio.TimeoutError:
-    return False
+    if request.capability_execution is not None:
+      request._capability_execution = replace(
+        request.capability_execution,
+        resolver=request.capability_execution_resolver,
+      )
+
+
+# How long a stop waits for the turn's disconnect hook, which by default is the
+# runner closing its provider client (itself bounded at 2 s by `force_close`).
+# Past it the stop goes on to the runner's own end and the hook is cancelled.
+_STOP_DISCONNECT_HOOK_SECONDS = 5.0
+
+
+@runtime_checkable
+class _StoppableRunner(Protocol):
+  def request_stop(self) -> None: ...
+
+
+def _request_runner_stop(runner: Any) -> None:
+  """Mark a turn's runner stopped in this loop step; a runner without the mark is left to its cancel."""
+  if isinstance(runner, _StoppableRunner):
+    runner.request_stop()
+
+
+async def _await_stop_teardown(task: asyncio.Future[Any], *, timeout: float | None = None) -> bool:
+  """Wait for one part of a stop to end; False when ``timeout`` passed first.
+
+  A cancel of the waiter while it waits is the same stop asked again (a second
+  `/chat/cancel`, the cancel request's own connection dropping, the session
+  expiring behind it). It must not abandon the stop half way, with the runner
+  uncancelled or its records unwritten, so the wait resumes.
+  """
+  loop = asyncio.get_running_loop()
+  deadline = None if timeout is None else loop.time() + timeout
+  while not task.done():
+    remaining = None if deadline is None else deadline - loop.time()
+    if remaining is not None and remaining <= 0:
+      return False
+    try:
+      await asyncio.wait({task}, timeout=remaining)
+    except asyncio.CancelledError:
+      continue
   return True
 
 
-async def _await_dispatched_turn(turn: SessionStream, dispatch_task: asyncio.Task[Any]) -> None:
-  """Wait until the dispatched turn holds the session, or its dispatch failed.
-
-  A reader is bound to the turn it dispatched, never to whatever
-  ``session.active_turn`` holds a tick later: the previous turn keeps that slot
-  through its own teardown — a deferred citation-validation drain holds it for
-  up to twelve seconds after the analyst has already seen ``stream_complete`` —
-  and a reader that samples the slot early found no turn of its own, streamed
-  nothing and wrote nothing to the session log while the run it had started
-  executed and was billed (four dark turns, 2026-09-18 chain acceptance).
-
-  A dispatch that ends before attaching ended in a refusal, and that refusal is
-  the caller's to raise as its status code.
-  """
-
-  attached = asyncio.ensure_future(turn.attached.wait())
-  try:
-    await asyncio.wait({attached, dispatch_task}, return_when=asyncio.FIRST_COMPLETED)
-  finally:
-    attached.cancel()
-  if turn.attached.is_set():
-    return
-  await dispatch_task
-
-
-def _schedule_active_turn_clear(session: GatewaySession, active_turn: SessionStream) -> None:
-  if session.active_turn is not active_turn:
-    return
-  _cancel_active_turn_cleanup_handle(active_turn)
-  loop = asyncio.get_running_loop()
-  active_turn.cleanup_handle = loop.call_later(_ACTIVE_TURN_GRACE_SECONDS, _clear_active_turn, session, active_turn)
+def chat_turn_end_state(active_turn: SessionStream) -> str:
+  """How the turn's own log says it ended (`_chat_turn_state_from_events`)."""
+  return _chat_turn_state_from_events([dict(entry.event) for entry in active_turn.event_log.entries])
 
 
 async def _cancel_active_turn_runner(active_turn: SessionStream) -> None:
-  _cancel_active_turn_cleanup_handle(active_turn)
+  _chat_stream_core.cancel_client_disconnect(active_turn)
   task = active_turn.runner_task
   if task is not None and not task.done():
+    # The stop is marked here, in the step that learns of it: the dispatch task
+    # only resumes a loop pass later, and a planned tool or the next model
+    # request must not start in between.
+    _request_runner_stop(active_turn.runtime_owner)
     task.cancel("caller_aborted")
     await asyncio.gather(task, return_exceptions=True)
 
 
+async def shutdown_session_background_tasks(
+  session: GatewaySession,
+  *,
+  app_state: Any = None,
+  was_cancelled: bool = True,
+) -> None:
+  """Cancel and drain all session-owned background children and linked batches (HI-12 Rule 5)."""
+  bg_runtime = get_session_background_runtime(session)
+  seen_runners: set[int] = set()
+  if bg_runtime is not None:
+    if bg_runtime.current_runner is not None:
+      seen_runners.add(id(bg_runtime.current_runner))
+    await bg_runtime.shutdown(was_cancelled=was_cancelled)
+
+  for turn in (session.active_turn, session.last_replayable_turn):
+    owner = getattr(turn, "runtime_owner", None) if turn is not None else None
+    if owner is None or id(owner) in seen_runners:
+      continue
+    seen_runners.add(id(owner))
+    if isinstance(owner, RunnerBackgroundLifecycleMixin):
+      await owner._shutdown_background_tasks(was_cancelled)
+    else:
+      shutdown_fn = getattr(owner, "_shutdown_background_tasks", None)
+      if callable(shutdown_fn):
+        maybe_awaitable = shutdown_fn(was_cancelled)
+        if inspect.isawaitable(maybe_awaitable):
+          await maybe_awaitable
+
+  if session.admitted_batches:
+    batch_reg = getattr(app_state, "batch_task_registry", None) if app_state is not None else None
+    tasks_map = getattr(batch_reg, "_tasks", None)
+    for key in list(session.admitted_batches):
+      if isinstance(tasks_map, dict):
+        batch_task = tasks_map.get(key)
+        if batch_task is not None and not batch_task.done():
+          batch_task.cancel()
+      session.admitted_batches.discard(key)
+
+
+def list_session_running_background_work(
+  session: GatewaySession,
+  *,
+  app_state: Any = None,
+) -> list[dict[str, Any]]:
+  """Return this session's still-running background children and linked batches (HI-12 Rule 3)."""
+  items: list[dict[str, Any]] = []
+  seen_ids: set[str] = set()
+  bg_runtime = get_session_background_runtime(session)
+  if bg_runtime is not None:
+    for item in bg_runtime.running_work_items():
+      seen_ids.add(str(item["id"]))
+      items.append(item)
+
+  active_owner = getattr(session.active_turn, "runtime_owner", None) if session.active_turn is not None else None
+  owner_reg = getattr(active_owner, "_task_registry", None)
+  if isinstance(owner_reg, TaskRegistry) and (bg_runtime is None or owner_reg is not bg_runtime.task_registry):
+    for entry in owner_reg.list_tasks():
+      if entry.task_id in seen_ids or entry.task_type == "pipeline_stage":
+        continue
+      is_initializing = (
+        entry.state == TaskState.PENDING
+        and entry.initialization_task is not None
+        and not entry.initialization_task.done()
+      )
+      is_running = (
+        entry.state == TaskState.RUNNING
+        and entry.termination_intent is None
+        and entry.interruption_reason is None
+      )
+      if not (is_initializing or is_running):
+        continue
+      seen_ids.add(entry.task_id)
+      label = str(
+        entry.agent_name
+        or entry.spawn_task
+        or entry.metadata.get("description")
+        or entry.task_id
+      )
+      started = float(entry.started_at)
+      items.append({
+        "id": entry.task_id,
+        "kind": str(entry.task_type or "background_agent"),
+        "label": label,
+        "started": started,
+        "started_at": started,
+      })
+
+  if session.admitted_batches:
+    batch_reg = getattr(app_state, "batch_task_registry", None) if app_state is not None else None
+    for owner_uid, batch_id in sorted(session.admitted_batches):
+      if batch_reg is not None and not batch_reg.has_admitted_batch(
+        owner_user_id=owner_uid,
+        batch_id=batch_id,
+      ):
+        continue
+      item_id = f"batch_{batch_id}"
+      if item_id in seen_ids:
+        continue
+      seen_ids.add(item_id)
+      started = float(session.created_at)
+      items.append({
+        "id": item_id,
+        "kind": "batch",
+        "label": f"batch {batch_id}",
+        "started": started,
+        "started_at": started,
+      })
+  return items
+
+
+def _ensure_session_background_event_hook(
+  session: GatewaySession,
+  bg_runtime: SessionBackgroundRuntime,
+  *,
+  transcript_dir: Path | None,
+  user_event_bus_getter: Callable[[], Any] | None = None,
+) -> None:
+  if getattr(bg_runtime, "_session_event_hook_installed", False):
+    if user_event_bus_getter is not None:
+      setattr(bg_runtime, "_user_event_bus_getter", user_event_bus_getter)
+    if transcript_dir is not None:
+      setattr(bg_runtime, "_transcript_dir", transcript_dir)
+    return
+  setattr(bg_runtime, "_session_event_hook_installed", True)
+  setattr(bg_runtime, "_user_event_bus_getter", user_event_bus_getter)
+  setattr(bg_runtime, "_transcript_dir", transcript_dir)
+
+  def _on_background_transition(
+    entry: TaskEntry,
+    _old_state: TaskState,
+    new_state: TaskState,
+  ) -> None:
+    if entry.task_type == "pipeline_stage":
+      return
+    if new_state not in {
+      TaskState.COMPLETED,
+      TaskState.FAILED,
+      TaskState.KILLED,
+      TaskState.INTERRUPTED,
+      TaskState.PARKED,
+    }:
+      return
+    event_payload: dict[str, Any] = {
+      "type": "task_completed",
+      "task_id": entry.task_id,
+      "task_type": entry.task_type,
+      "final_state": new_state.value,
+      "completed_at": float(entry.completed_at or time.time()),
+      "result": entry.result,
+      "error": entry.error,
+    }
+    if entry.agent_name:
+      event_payload["agent_name"] = entry.agent_name
+    session.event_history.append(dict(event_payload))
+    active = session.active_turn
+    if active is not None and not active.event_log.closed:
+      active.event_log.append(dict(event_payload))
+      return
+
+    # Idle session (no foreground turn running): publish to session event bus
+    # and persist off-loop to the session transcript.
+    try:
+      loop = asyncio.get_running_loop()
+    except RuntimeError:
+      return
+    bus_getter = getattr(bg_runtime, "_user_event_bus_getter", None)
+    bus = bus_getter() if callable(bus_getter) else None
+    owner_uid = session_owner_user_id(session, required=False)
+    if isinstance(bus, UserEventBus) and owner_uid:
+      bus_event = dict(event_payload)
+      bus_event.setdefault("run_id", session.session_id)
+      loop.create_task(
+        bus.publish(
+          user_id=owner_uid,
+          control_run_id=session.session_id,
+          event=bus_event,
+        )
+      )
+    t_dir = getattr(bg_runtime, "_transcript_dir", None)
+    if t_dir is not None:
+      loop.create_task(
+        _write_transcript_async(
+          t_dir,
+          session.session_id,
+          dict(event_payload),
+          user_id=session.user_id,
+          channel=session.channel,
+        )
+      )
+
+  bg_runtime.add_transition_callback(_on_background_transition)
+
+
 async def _cleanup_active_turn_on_expiry(session: GatewaySession) -> None:
   active_turn = session.active_turn
-  if active_turn is None:
-    return
-  await _cancel_active_turn_runner(active_turn)
-  _clear_active_turn(session, active_turn)
+  if active_turn is not None:
+    await _cancel_active_turn_runner(active_turn)
+    finish_attached_turn(session, active_turn)
+  await shutdown_session_background_tasks(session, was_cancelled=True)
 
 
 class ResearchFileSessionDrainUnavailable(RuntimeError):
@@ -449,7 +749,7 @@ async def quiesce_research_file_sessions(
 
   for session, active_turn in targets:
     await _cancel_active_turn_runner(active_turn)
-    _cancel_active_turn_cleanup_handle(active_turn)
+    _chat_stream_core.cancel_client_disconnect(active_turn)
     strict_drain = getattr(
       active_turn.runtime_owner,
       "cancel_and_require_background_tasks_drained",
@@ -462,7 +762,7 @@ async def quiesce_research_file_sessions(
         raise ResearchFileSessionDrainUnavailable(
           "document_erase_incomplete"
         ) from exc
-    _clear_active_turn(session, active_turn)
+    finish_attached_turn(session, active_turn)
 
 
 def _session_storage_user_id(session: GatewaySession) -> str:
@@ -552,6 +852,44 @@ async def _stream_subscriber_sse(
   done_marker: object = _STREAM_SUBSCRIBER_DONE,
   cleanup_stream_subscriber: Callable[[SessionStream, str], Any] = _cleanup_stream_subscriber,
 ) -> AsyncIterator[bytes]:
+  staged_entries: list[tuple[int, Dict[str, Any]]] = []
+
+  def _stage_turn_transcript_entry(
+    _turn: SessionStream,
+    seq: int,
+    event: Dict[str, Any],
+    **_kwargs: Any,
+  ) -> bool:
+    if seq not in active_turn.transcript_written_seqs:
+      staged_entries.append((int(seq), event))
+    return True
+
+  async def _flush_staged_transcript(*, force: bool = False) -> None:
+    if not write_transcript or not staged_entries:
+      return
+    has_terminal = any(
+      ev.get("type") in TERMINAL_EVENT_TYPES for _, ev in staged_entries
+    )
+    if not force and not has_terminal and len(staged_entries) < 64 and not subscriber.queue.empty():
+      return
+    batch = list(staged_entries)
+    staged_entries.clear()
+    flush_task = asyncio.create_task(
+      _write_turn_transcript_entries_async(
+        active_turn,
+        batch,
+        transcript_dir=transcript_dir,
+        session_id=session.session_id,
+        user_id=session.user_id,
+        channel=channel,
+      )
+    )
+    try:
+      await asyncio.shield(flush_task)
+    except asyncio.CancelledError:
+      await asyncio.gather(flush_task, return_exceptions=True)
+      raise
+
   inner_stream = _chat_stream_core.stream_subscriber_sse(
     session=session,
     active_turn=active_turn,
@@ -566,7 +904,7 @@ async def _stream_subscriber_sse(
     wait_for_fn=asyncio.wait_for,
     timeout_error=asyncio.TimeoutError,
     event_for_wire_fn=_event_for_wire,
-    write_turn_transcript_entry_fn=_write_turn_transcript_entry,
+    write_turn_transcript_entry_fn=_stage_turn_transcript_entry,
     adapt_event_fn=adapt_event,
     stream_envelope_fn=_stream_envelope,
     json_dumps_fn=_json_dumps,
@@ -574,74 +912,19 @@ async def _stream_subscriber_sse(
   )
   try:
     async for chunk in inner_stream:
+      await _flush_staged_transcript(force=False)
       yield chunk
   finally:
     aclose = getattr(inner_stream, "aclose", None)
     if aclose is not None:
       await aclose()
+    await _flush_staged_transcript(force=True)
 
 
-def _legacy_request_approval(session: GatewaySession, event_log: EventLog) -> RequestApproval:
-  async def request_approval(payload: ApprovalRequest) -> ApprovalDecision:
-    approval_queue: asyncio.Queue = asyncio.Queue(maxsize=1)
-    requested_at = time.time()
-    session.pending_tools[payload.tool_call_id] = {
-      "nonce": payload.nonce,
-      "requested_at": int(requested_at),
-      "status": "approval_pending",
-      "tool_name": payload.tool_name,
-      "resolved_qualifier": payload.resolved_qualifier,
-    }
-    session.approval_queues[payload.tool_call_id] = approval_queue
-
-    event_log.append(
-      {
-        "type": "tool_approval_request",
-        "tool_call_id": payload.tool_call_id,
-        "approval_id": payload.approval_id,
-        "ts": requested_at,
-        "nonce": payload.nonce,
-        "tool_name": payload.tool_name,
-        "tool_input": _redact_tool_input_for_event(payload.tool_name, payload.tool_input),
-        "resolved_qualifier": payload.resolved_qualifier,
-        "reason": payload.reason,
-        "allow_persistent_approval": payload.allow_persistent_approval,
-      }
-    )
-
-    try:
-      approval = await approval_queue.get()
-    finally:
-      session.pending_tools.pop(payload.tool_call_id, None)
-      session.approval_queues.pop(payload.tool_call_id, None)
-
-    return ApprovalDecision(
-      approved=bool(approval.get("approved")),
-      allow_tool_type=bool(approval.get("allow_tool_type")),
-      reason=approval.get("reason"),
-    )
-
-  return request_approval
+from .events import CHAT_TURN_STATES, ChatTurnState
 
 
-def _make_request_approval(
-  session: GatewaySession,
-  event_log: EventLog,
-  *,
-  store: Any | None = None,
-  policy: Any | None = None,
-) -> RequestApproval:
-  resolved_store = store or getattr(session, "approval_store", None)
-  resolved_policy = policy or getattr(session, "approval_policy", None)
-  if resolved_store is None or resolved_policy is None:
-    return _legacy_request_approval(session, event_log)
-  # Dispatcher-owned lifecycle is used when ToolDispatcher receives the same
-  # store/policy bundle. Keep this callback as the legacy pending-tools
-  # transport for older callers that have not been constructor-injected yet.
-  return _legacy_request_approval(session, event_log)
-
-
-def _chat_turn_state_from_events(events: list[dict[str, Any]]) -> str:
+def _chat_turn_state_from_events(events: list[dict[str, Any]]) -> ChatTurnState:
   for event in events:
     event_type = event.get("type")
     if event_type == "error":
@@ -663,6 +946,7 @@ def _chat_run_state_event(session_id: str, state: str) -> dict[str, Any]:
     "type": "run_state_changed",
     "run_id": session_id,
     "control_run_id": session_id,
+    "kind": "chat",
     "state": state,
     "ts": int(time.time()),
   }
@@ -1180,7 +1464,7 @@ def _materialize_credential(
     raise RuntimeError(
       f"service credential materializer is missing for provider {handle.provider}"
     )
-  materialized = service_auth_config_resolver(handle, user_scope=session.risk_user_id)
+  materialized = service_auth_config_resolver(handle, user_scope=session.risk_user_id or None)
   if not isinstance(materialized, MaterializedCredential):
     raise RuntimeError(
       "service credential materializer must return MaterializedCredential"
@@ -1335,6 +1619,44 @@ def bind_init_capability_selections(
   )
 
 
+def _is_agent_initiated_turn_inputs(inputs: ChatTurnInputs) -> bool:
+  request_metadata = dict(inputs.metadata or {})
+  raw_user_msgs = [
+    msg
+    for msg in inputs.messages
+    if getattr(msg, "role", None) == "user" or (isinstance(msg, Mapping) and msg.get("role") == "user")
+  ]
+  return bool(
+    request_metadata.get("agent_initiated") is True
+    or request_metadata.get("origin") == "runner"
+    or (
+      raw_user_msgs
+      and all(
+        (getattr(msg, "origin", None) if not isinstance(msg, Mapping) else msg.get("origin")) == "runner"
+        for msg in raw_user_msgs
+      )
+    )
+  )
+
+
+def _require_turn_not_suppressed_by_user_stop(
+  session: GatewaySession,
+  inputs: ChatTurnInputs,
+) -> None:
+  """HI-12 Rule 4: refuse agent-initiated turns after user stop until a user turn finishes naturally."""
+  bg_runtime = get_session_background_runtime(session)
+  if bg_runtime is None or not bg_runtime.agent_initiated_turns_suppressed:
+    return
+  if _is_agent_initiated_turn_inputs(inputs):
+    raise HTTPException(
+      status_code=409,
+      detail={
+        "code": "agent_initiated_turns_suppressed",
+        "message": "Agent-initiated turns are suppressed after user stop until the next user message completes.",
+      },
+    )
+
+
 def prepare_session_driver_turn(
   session: GatewaySession,
   inputs: ChatTurnInputs,
@@ -1350,6 +1672,8 @@ def prepare_session_driver_turn(
   commercial gate's verified metered V4 for this request; a metered-pending
   session binds nothing else.
   """
+
+  _require_turn_not_suppressed_by_user_stop(session, inputs)
 
   pending_provider = session.metered_pending_provider
   if pending_provider is not None and (
@@ -1396,6 +1720,7 @@ def prepare_session_driver_turn(
     investment_artifact_selection=inputs.investment_artifact_selection,
   )
   request._claims_turn = inputs.claims_turn
+  request._tool_surface = inputs.tool_surface
 
   raw_channel = context.get("channel")
   claimed_channel = (
@@ -1404,28 +1729,16 @@ def prepare_session_driver_turn(
     else None
   )
   channel = session.channel or claimed_channel
-  # Auth partition (ruled 2026-10-08, Reading A): a session authenticated on a
-  # channel (e.g. the Discord bot's community grant) may only run the profiles
-  # that channel was admitted to, so a channel credential cannot select a
-  # profile with broader tool authority than the channel was granted.
-  channel_profile_allowlist = getattr(
-    build_chat_runtime,
-    "_gateway_channel_profile_allowlist",
-    None,
-  )
-  if channel_profile_allowlist is not None and session.channel is not None:
-    allowed_profiles = channel_profile_allowlist.get(session.channel)
-    if (
-      allowed_profiles is not None
-      and context["profile"] not in set(allowed_profiles)
-    ):
-      raise HTTPException(
-        status_code=403,
-        detail=(
-          f"Profile '{context['profile']}' is not permitted on "
-          f"channel '{session.channel}'"
-        ),
-      )
+  # The channel's profile allowlist (`channel_profile_policy`): the Discord
+  # bot's community grant cannot select a profile with broader tool authority.
+  try:
+    require_profile_permitted_on_channel(
+      getattr(build_chat_runtime, "_gateway_channel_profile_allowlist", None),
+      channel=session.channel,
+      profile=context["profile"],
+    )
+  except NamedRefusal as exc:
+    raise HTTPException(status_code=exc.http_status, detail=str(exc)) from exc
 
   capability_execution_resolver = _capability_execution_resolver_for_session(
     session=session,
@@ -1537,6 +1850,27 @@ def prepare_session_driver_turn(
   )
 
 
+_TURN_ALREADY_RUNNING_MESSAGE = "A turn is already running; subscribe via /chat/subscribe"
+
+
+def turn_already_running_payload(session_id: str) -> dict[str, Any]:
+  """The refusal of a second turn on a session: it names the session and the call that ends its turn."""
+  return {
+    "error": "turn_already_running",
+    "message": _TURN_ALREADY_RUNNING_MESSAGE,
+    "session_id": session_id,
+    "next_call": {"method": "POST", "path": "/chat/cancel", "body": {"session_id": session_id}},
+  }
+
+
+class TurnAlreadyRunningError(HTTPException):
+  """A session admits one active turn; the app answers this with `turn_already_running_payload`."""
+
+  def __init__(self, session_id: str) -> None:
+    super().__init__(status_code=409, detail=_TURN_ALREADY_RUNNING_MESSAGE)
+    self.session_id = session_id
+
+
 async def _dispatch_chat_turn(
   session: GatewaySession,
   inputs: ChatTurnInputs,
@@ -1548,32 +1882,51 @@ async def _dispatch_chat_turn(
   publish_lifecycle_events: bool = False,
   prepared_turn: PreparedChatTurn | None = None,
   required_event_delivery: bool = False,
+  start_signal: asyncio.Event | None = None,
+  on_started: Callable[[], Awaitable[None]] | None = None,
 ) -> ChatTurnResult:
   """Run one chat turn outside the ASGI response lifecycle.
 
-  The caller owns ``turn`` — the stream object this turn's events flow
-  through — from before the dispatch, so a reader binds to the turn it
-  dispatched instead of to whatever ``session.active_turn`` happens to hold.
+  When ``start_signal`` is provided, the caller owns the turn slot reservation,
+  synchronous attach, and done-callback ``finish_turn``; this task waits on
+  ``start_signal`` before executing its first step. When omitted (direct helper
+  callers), this coroutine reserves, attaches, and finishes the slot itself.
   """
   event_log = turn.event_log
+  self_managed_claim = None
   try:
-    return await _dispatch_chat_turn_body(
-      session,
-      inputs,
-      turn=turn,
-      on_event=on_event,
-      build_chat_runtime=build_chat_runtime,
-      transcript_dir=transcript_dir,
-      publish_lifecycle_events=publish_lifecycle_events,
-      prepared_turn=prepared_turn,
-      required_event_delivery=required_event_delivery,
+    if start_signal is not None:
+      await start_signal.wait()
+    else:
+      reserve_outcome = await reserve_turn_with_settle_wait(session, kind="chat")
+      if isinstance(reserve_outcome, SlotRefused):
+        raise HTTPException(
+          status_code=401,
+          detail="Session expired before turn could attach",
+        )
+      if isinstance(reserve_outcome, SlotBusy):
+        raise TurnAlreadyRunningError(session.session_id)
+      self_managed_claim = reserve_outcome.claim
+    approval_settings = await tenant_approval_settings(
+      session.approval_store, session_owner_user_id(session), entry="chat turn",
     )
+    with pin_approval_settings(approval_settings):
+      return await _dispatch_chat_turn_body(
+        session,
+        inputs,
+        turn=turn,
+        on_event=on_event,
+        build_chat_runtime=build_chat_runtime,
+        transcript_dir=transcript_dir,
+        publish_lifecycle_events=publish_lifecycle_events,
+        prepared_turn=prepared_turn,
+        required_event_delivery=required_event_delivery,
+        self_managed_claim=self_managed_claim,
+        on_started=on_started,
+      )
   finally:
-    if (
-      inputs.commercial_dispatch_owner is not None
-      and session._commercial_dispatch_owner is inputs.commercial_dispatch_owner
-    ):
-      session._commercial_dispatch_owner = None
+    if self_managed_claim is not None:
+      session.finish_turn(self_managed_claim, close_stream=_close_turn_stream)
     if getattr(event_log, "defer_terminal_close", False):
       event_log.close()
 
@@ -1589,39 +1942,10 @@ async def _dispatch_chat_turn_body(
   publish_lifecycle_events: bool = False,
   prepared_turn: PreparedChatTurn | None = None,
   required_event_delivery: bool = False,
+  self_managed_claim: Any | None = None,
+  on_started: Callable[[], Awaitable[None]] | None = None,
 ) -> ChatTurnResult:
   event_log = turn.event_log
-  # The commercial work start was consumed (once, irrevocably) under this
-  # owner token; only the request that consumed it may attach its turn, so a
-  # paid authorization is spent on exactly one turn.
-  if (
-    inputs.commercial_dispatch_owner is not None
-    and session._commercial_dispatch_owner is not inputs.commercial_dispatch_owner
-  ):
-    raise HTTPException(
-      status_code=409,
-      detail=(
-        "Commercial dispatch ownership was lost; re-send the turn with a "
-        "fresh commercial work authorization"
-      ),
-    )
-  if not await _await_settling_active_turn(session):
-    raise HTTPException(
-      status_code=409,
-      detail=(
-        "The previous turn published its terminal event but has not "
-        f"released the session within {_ACTIVE_TURN_SETTLE_WAIT_SECONDS:g}s"
-      ),
-    )
-  # One session admits one active turn: its transcript, runner and event log
-  # take one writer, and a second concurrent turn would interleave writes.
-  if active_turn_is_running(session.active_turn):
-    raise HTTPException(status_code=409, detail="A turn is already running; subscribe via /chat/subscribe")
-  if session.active_turn is not None:
-    _clear_active_turn(session, session.active_turn)
-  if session.stream_active:
-    raise HTTPException(status_code=409, detail="A turn is already running; subscribe via /chat/subscribe")
-
   prepared = prepared_turn or await asyncio.to_thread(
     prepare_session_driver_turn,
     session,
@@ -1634,17 +1958,14 @@ async def _dispatch_chat_turn_body(
   request_id = request.request_id or str(uuid.uuid4())
   context = dict(request.context or {})
   request_metadata = dict(request.metadata or {})
-  request._bind_commercial_work_start(inputs.commercial_work_start)
-  if inputs.commercial_work_start is not None and request.capability_execution_resolver is not None:
-    request._capability_execution_resolver = replace(
-      request.capability_execution_resolver,
-      commercial_work_authorization=inputs.commercial_work_start.authorization,
-    )
-    if request.capability_execution is not None:
-      request._capability_execution = replace(
-        request.capability_execution,
-        resolver=request.capability_execution_resolver,
-      )
+  if inputs.commercial_work_start is not None:
+    bind_commercial_work_start_to_request(request, inputs.commercial_work_start)
+  # HI-12 Rule 4: after a user stop, agent-initiated continuation turns are
+  # suppressed until a subsequent user-initiated turn completes naturally.
+  bg_runtime = ensure_session_background_runtime(session)
+  is_agent_initiated_turn = _is_agent_initiated_turn_inputs(inputs)
+  if prepared_turn is not None:
+    _require_turn_not_suppressed_by_user_stop(session, inputs)
   ui_blocks_run = UiBlocksRunContext(
     capability=request.ui_blocks_contract,
     turn_key=uuid.uuid4().hex,
@@ -1657,24 +1978,22 @@ async def _dispatch_chat_turn_body(
   log = getattr(build_chat_runtime, "_gateway_log", logging.getLogger("agent_gateway.server"))
   auth_manager = getattr(build_chat_runtime, "_gateway_auth_manager", None)
 
-  if inputs.commercial_dispatch_owner is not None:
-    if session._commercial_dispatch_owner is not inputs.commercial_dispatch_owner:
-      raise HTTPException(
-        status_code=409,
-        detail=(
-          "Commercial dispatch ownership was lost; re-send the turn with a "
-          "fresh commercial work authorization"
-        ),
-      )
-    session._commercial_dispatch_owner = None
-  session.stream_active = True
   sid = session.session_id
   active_turn = turn
   active_turn.session = session
-  active_turn.runner_task = asyncio.current_task()
-  session.active_turn = active_turn
-  session.last_completed_turn = None
-  active_turn.attached.set()
+  if active_turn.runner_task is None:
+    active_turn.runner_task = asyncio.current_task()
+  if self_managed_claim is not None:
+    attached = session.attach_turn(self_managed_claim, active_turn)
+    if isinstance(attached, SlotLost):
+      if attached.reason == "session_retired":
+        raise HTTPException(
+          status_code=401,
+          detail="Session expired before turn could attach",
+        )
+      raise TurnAlreadyRunningError(session.session_id)
+  if on_started is not None:
+    await on_started()
 
   previous_on_event = getattr(event_log, "_on_event", None)
   previous_session_id = getattr(event_log, "_session_id", "")
@@ -1731,14 +2050,49 @@ async def _dispatch_chat_turn_body(
   selected_content_activity_lease = selected_content_admission.activity_lease
   selected_content_activity_transferred = False
 
-  async def _safe_fire_disconnect(cause: str) -> None:
+  async def _stop_runner(cause: str) -> None:
+    """Stop this turn's runner: mark, cancel, then tear down.
+
+    The order is the invariant (docs/queue/pane-stop-dispatches-planned-tool-after-stopped.md,
+    *Stop order*). Nothing awaited here stands between the stop and the
+    runner's cancel except one loop pass, which lets a tool call in flight take
+    the abort event itself. The disconnect hook (by default the runner's own
+    provider-client close) is teardown and runs after the cancel: awaited
+    first, it held the cancel for as long as the close took while the model
+    call in flight ran on. The runner's own unwinding is awaited in full: it
+    writes the usage row, the interrupted record and the outcome of a tool
+    call in flight, and none of it waits on the model.
+    """
+    _request_runner_stop(runner)
+    bg_runtime.cancel_foreground_child_subtrees()
     if runtime is None:
       return
     _chat_stream_core.settle_pending_client_tools(session, cause)
-    try:
-      await runtime.on_disconnect()
-    except Exception as exc:
-      log.warning("on_disconnect failed for %s: %s", sid, exc)
+    if runner_task is not None and not runner_task.done():
+      try:
+        await asyncio.sleep(0)
+      except asyncio.CancelledError:
+        pass
+      # The cause travels with the cancel, so the runner's interrupted record
+      # names a caller's stop `caller_aborted` rather than a shutdown.
+      runner_task.cancel(cause)
+    hook = asyncio.ensure_future(runtime.on_disconnect())
+    # Read the hook's ending wherever it ends, so a late failure is not left unretrieved.
+    hook.add_done_callback(lambda ended: ended.cancelled() or ended.exception())
+    if not await _await_stop_teardown(hook, timeout=_STOP_DISCONNECT_HOOK_SECONDS):
+      hook.cancel()
+      log.warning(
+        "on_disconnect for %s still running after %gs; the stop does not wait for it",
+        sid,
+        _STOP_DISCONNECT_HOOK_SECONDS,
+      )
+    elif not hook.cancelled() and hook.exception() is not None:
+      log.warning("on_disconnect failed for %s: %s", sid, hook.exception())
+    if runner_task is not None:
+      await _await_stop_teardown(runner_task)
+      # Read the runner's ending (a park it re-raised), as the gather here did.
+      if not runner_task.cancelled():
+        runner_task.exception()
 
   started_at = float(session.created_at)
 
@@ -1750,19 +2104,28 @@ async def _dispatch_chat_turn_body(
       started_at=started_at,
     )
 
+  bearer_keeper_cm = (
+    auth_manager.keep_session_bearer_bound(session)
+    if auth_manager is not None and hasattr(auth_manager, "keep_session_bearer_bound")
+    else None
+  )
+  if bearer_keeper_cm is not None:
+    await bearer_keeper_cm.__aenter__()
+
   try:
     messages = [_model_to_dict(message) for message in inputs.messages]
     last_user = next((message["content"] for message in reversed(messages) if message.get("role") == "user"), "")
     if not session.initial_message and last_user:
       session.initial_message = str(last_user)
-    log.info("Chat request | session=%s | msgs=%d | user=%s", sid, len(messages), last_user[:200])
+    # Session and count only: chat text never reaches logs at any level.
+    log.info("Chat request | session=%s | msgs=%d", sid, len(messages))
     event = {"type": "chat_request", "messages": messages, "context": context}
     if request_metadata:
       event["metadata"] = request_metadata
     pid = gateway_product_id()
     if pid is not None:
       event["product_id"] = pid
-    _write_transcript(
+    await _write_transcript_async(
       transcript_dir=transcript_dir,
       session_id=sid,
       entry=event,
@@ -1822,6 +2185,16 @@ async def _dispatch_chat_turn_body(
             ]
       runner = _build_runner_with_started_at(runtime.build_runner, event_log, sid, started_at)
       active_turn.runtime_owner = runner
+      if isinstance(getattr(runner, "_task_registry", None), TaskRegistry) and callable(
+        getattr(runner, "interrupt_background_task", None)
+      ):
+        bg_runtime.attach_runner(runner)
+        _ensure_session_background_event_hook(
+          session,
+          bg_runtime,
+          transcript_dir=transcript_dir,
+          user_event_bus_getter=getattr(build_chat_runtime, "_gateway_user_event_bus_getter", None),
+        )
       bind_selected_content = getattr(runner, "bind_selected_content", None)
       if selected_content_admission.bindings and not callable(bind_selected_content):
         raise RuntimeError(
@@ -1858,6 +2231,22 @@ async def _dispatch_chat_turn_body(
         )
       bind_selected_content_activity(selected_content_activity_lease)
       selected_content_activity_transferred = True
+
+    choice_card_record = (
+      inputs.metadata.get("choice_card_decision_record")
+      if isinstance(inputs.metadata, Mapping)
+      else None
+    )
+    if isinstance(choice_card_record, dict):
+      choice_card_event = {
+        "type": "choice_card_recorded",
+        "session_id": sid,
+        "request_id": inputs.request_id,
+        "decision": choice_card_record,
+      }
+      session_log_handle = getattr(session, "agent_session_log", None)
+      if session_log_handle is not None:
+        await session_log_handle.append(choice_card_event)
 
     bind_analyst_content = getattr(runner, "bind_analyst_content", None)
     if callable(bind_analyst_content) and any(
@@ -1927,10 +2316,10 @@ async def _dispatch_chat_turn_body(
     runner_task = asyncio.create_task(run_agent())
     # shield: a client-disconnect cancel of the enclosing dispatch_task must NOT
     # auto-propagate into runner_task here. The `except asyncio.CancelledError` block
-    # below fires the cooperative disconnect (sets the tool abort_event and yields)
-    # BEFORE cancelling runner_task, so an in-flight tool call gets the cooperative
-    # abort handshake. Plain `await runner_task` cancels runner_task first, pre-empting
-    # that handshake — the PR4 (47b91a31) regression this restores.
+    # below stops the runner through `_stop_runner`, which sets the tool abort_event
+    # and yields BEFORE cancelling runner_task, so an in-flight tool call gets the
+    # cooperative abort handshake. Plain `await runner_task` cancels runner_task first,
+    # pre-empting that handshake — the PR4 (47b91a31) regression this restores.
     if required_event_delivery:
       done, _pending = await asyncio.wait(
         (runner_task, fanout_failure),
@@ -1938,16 +2327,13 @@ async def _dispatch_chat_turn_body(
       )
       if fanout_failure in done:
         delivery_error = fanout_failure.result()
-        await _safe_fire_disconnect("event_delivery_failed")
-        runner_task.cancel()
-        await asyncio.gather(runner_task, return_exceptions=True)
+        await _stop_runner("event_delivery_failed")
         raise RuntimeError(
           "required chat turn event delivery failed"
         ) from delivery_error
       await runner_task
     else:
       await asyncio.shield(runner_task)
-    session.stream_active = False
     if publish_lifecycle_events:
       events = [dict(entry.event) for entry in event_log.entries]
       if _latest_chat_run_state(session, sid) != "cancelled":
@@ -1956,16 +2342,22 @@ async def _dispatch_chat_turn_body(
     cause = str(exc) or (
       "pane_disconnected" if not active_turn.subscribers else "turn_cancelled"
     )
-    await _safe_fire_disconnect(cause)
-    if runner_task is not None:
-      runner_task.cancel()
-    await asyncio.gather(
-      *(task for task in (runner_task,) if task is not None),
-      return_exceptions=True,
+    stop_started = time.monotonic()
+    await _stop_runner(cause)
+    # The record says what happened. A turn whose own log ends completed (it
+    # finished before the stop took effect) is completed, with its answer; any
+    # other turn the stop ended is cancelled, as before.
+    has_terminal = log_has_terminal(event_log)
+    turn_state = (
+      _chat_turn_state_from_events([dict(entry.event) for entry in event_log.entries])
+      if has_terminal
+      else "interrupted"
     )
-    if publish_lifecycle_events and _latest_chat_run_state(session, sid) != "cancelled":
-      _record_event(_chat_run_state_event(sid, "cancelled"), sid)
-    if not log_has_terminal(event_log):
+    if publish_lifecycle_events:
+      run_state = "completed" if turn_state == "completed" else "cancelled"
+      if _latest_chat_run_state(session, sid) != run_state:
+        _record_event(_chat_run_state_event(sid, run_state), sid)
+    if not has_terminal:
       if not any(entry.event.get("type") == "interrupted" for entry in event_log.entries):
         event_log.append({"type": "interrupted", "reason": cause})
       _emit_terminal({
@@ -1973,15 +2365,23 @@ async def _dispatch_chat_turn_body(
         "terminal_disposition": "interrupted",
         "reason": cause,
       })
+    log.info(
+      "Chat turn stopped | session=%s | cause=%s | %.2fs from the stop to the runner's end | turn_state=%s",
+      sid,
+      cause,
+      time.monotonic() - stop_started,
+      turn_state,
+    )
     raise
   except Exception as exc:
-    session.stream_active = False
     if publish_lifecycle_events:
       _emit_terminal({"type": "error", "error": str(exc)})
       _record_event(_chat_run_state_event(sid, "failed"), sid)
     _emit_terminal({"type": "error", "error": "stream failed"})
     raise
   finally:
+    if bearer_keeper_cm is not None:
+      await bearer_keeper_cm.__aexit__(None, None, None)
     if runner_task is None or runner_task.done():
       _release_turn_research_file_activity(active_turn, runner)
       release_selected_content_activity = getattr(
@@ -2000,26 +2400,30 @@ async def _dispatch_chat_turn_body(
     # The log's close owns the transcript tail: a client that stopped reading at
     # the terminal never sent the entries after it (the turn's trailing
     # citation_validation record), and no subscriber may be attached at all.
-    for entry in event_log.entries:
-      _write_turn_transcript_entry(
+    # Run the catch-up in a single worker-thread batch under the per-session
+    # lock so a large turn (tens of thousands of delta entries) never blocks
+    # the HTTP event loop.
+    catch_up_task = asyncio.create_task(
+      _catch_up_turn_transcript_async(
         active_turn,
-        entry.seq,
-        _event_for_wire(entry, event_log),
+        event_log,
         transcript_dir=transcript_dir,
         session_id=sid,
         user_id=session.user_id,
         channel=channel,
       )
+    )
+    try:
+      await asyncio.shield(catch_up_task)
+    except asyncio.CancelledError:
+      await asyncio.gather(catch_up_task, return_exceptions=True)
+      raise
     await _stop_fanout_worker()
     setattr(event_log, "_on_event", previous_on_event)
     setattr(event_log, "_session_id", previous_session_id)
     session.pending_tools.clear()
     session.approval_queues.clear()
     _drain_result_queue(session.result_queue)
-    session.stream_active = False
-    if session.active_turn is active_turn:
-      _schedule_active_turn_clear(session, active_turn)
-    active_turn.settled.set()
 
   if required_event_delivery and fanout_failure.done():
     raise RuntimeError(
@@ -2027,10 +2431,13 @@ async def _dispatch_chat_turn_body(
     ) from fanout_failure.result()
 
   events = [dict(entry.event) for entry in event_log.entries]
+  end_state = _chat_turn_state_from_events(events)
+  if end_state == "completed" and not is_agent_initiated_turn:
+    bg_runtime.agent_initiated_turns_suppressed = False
   return ChatTurnResult(
     session_id=sid,
     request_id=request_id,
-    state=_chat_turn_state_from_events(events),
+    state=end_state,
     events=events,
   )
 
@@ -2040,6 +2447,7 @@ def _init_approval_subsystem(app: FastAPI, config: GatewayServerConfig) -> None:
     audit_hmac_secret=config.audit_hmac_secret_resolver(),
     audit_hmac_key_id=config.audit_hmac_key_id_resolver(),
     tool_input_redactor=config.tool_input_redactor,
+    take_custody=False,
   )
   app.state.gateway_approval_audit_writer = subsystem.audit_writer
   app.state.gateway_approval_audit_emitter = subsystem.audit_emitter

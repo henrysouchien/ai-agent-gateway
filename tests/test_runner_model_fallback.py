@@ -16,7 +16,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 from uuid import uuid4
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import pytest
 
@@ -691,6 +691,36 @@ def test_outage_after_the_retry_budget_hops_and_spends_no_extra_primary_attempt(
   assert not _of_type(events, "error")
 
 
+@pytest.mark.parametrize("has_sibling", [False, True])
+def test_transport_credential_failure_spends_retry_budget_before_outage_hop(
+  monkeypatch: pytest.MonkeyPatch, has_sibling: bool,
+) -> None:
+  classify = _ScriptedProvider.classify_credential_failure
+
+  def transport_failure(self, exc):
+    if isinstance(exc, _Outage):
+      return ProviderCredentialFailure(provider=self.name, kind="transport")
+    return classify(self, exc)
+
+  monkeypatch.setattr(_ScriptedProvider, "classify_credential_failure", transport_failure)
+  world = _World()
+  world.down = {"anthropic"}
+  if has_sibling:
+    world.siblings = {_TOKEN_A: _TOKEN_B, _TOKEN_B: _TOKEN_A}
+  turn = _Turn(_resolver(world))
+
+  events = turn.run()
+
+  primary = [call for call in world.calls if call[0] == "anthropic"]
+  assert len(primary) == 1 + _FAST_RETRIES
+  assert {token for _, _, token in primary} == ({_TOKEN_A, _TOKEN_B} if has_sibling else {_TOKEN_A})
+  assert world.calls[-1] == ("codex", "gpt-sol-test", _CODEX_KEY)
+  [hop] = _of_type(events, "model_fallback")
+  assert hop["reason"] == "provider_outage"
+  assert hop["to"]["model_key"] == SOL
+  assert not _of_type(events, "error")
+
+
 def test_outage_with_no_chain_takes_todays_failure_path() -> None:
   world = _World()
   world.down = {"anthropic"}
@@ -711,6 +741,25 @@ def test_outage_with_no_chain_takes_todays_failure_path() -> None:
   assert exhausted["skipped"] == []
   assert events.index(exhausted) < events.index(error)
   assert turn.runner.capability_execution is turn.primary
+
+
+def test_a_failed_turns_events_are_ones_an_autonomous_child_can_send_its_parent() -> None:
+  """An autonomous child sends each event to its parent over a channel that admits exact JSON
+  values only (`snapshot_autonomous_event`); the exhausted notice's failure text is the plain
+  text of the turn's error, so the failed turn ends on its error event."""
+  from agent_gateway.autonomous_event_channel import snapshot_autonomous_event
+
+  world = _World()
+  world.down = {"anthropic"}
+  turn = _Turn(_resolver(world, chain=()))
+
+  events = turn.run()
+
+  [exhausted] = _of_type(events, "model_fallback")
+  [error] = _of_type(events, "error")
+  assert type(exhausted["primary_failure"]["detail"]) is str
+  assert exhausted["primary_failure"]["detail"] == error["error"]
+  assert [snapshot_autonomous_event(event).event_type for event in events][-1] == "error"
 
 
 @pytest.fixture
@@ -1899,9 +1948,11 @@ def test_credential_rotation_and_model_fallback_hops_do_not_compound_retry_backo
   assert turn.runner.capability_execution.bind.model_key == GROK
 
 
+@pytest.mark.parametrize("resume_as", ["parent_decided", "sub_agent_dispatcher"])
 def test_park_under_fallback_relaunch_executes_approved_call_and_rotated_generation_refuses(
   tmp_path: Path,
   monkeypatch: pytest.MonkeyPatch,
+  resume_as: str,
 ) -> None:
   from agent_gateway.admission import capture_job_context
   from agent_gateway.agent_session_log import AgentSessionLog
@@ -1911,6 +1962,9 @@ def test_park_under_fallback_relaunch_executes_approved_call_and_rotated_generat
   from agent_gateway.context_builder import SessionContextBuilder
   from agent_gateway.sub_agent import ApprovedCallRef
   from gateway_test_support.approval_policy_test_support import FixedOutcomeApprovalPolicy
+  from agent_gateway.control_plane.autonomous_approval_delivery import (
+    decided_approval_continuation,
+  )
 
   async def _case() -> None:
     monkeypatch.setenv("USER_DATA_DIR", str(tmp_path / "user-data"))
@@ -1939,7 +1993,13 @@ def test_park_under_fallback_relaunch_executes_approved_call_and_rotated_generat
       executions.append(dict(tool_input))
       return {"placed": True}, None
 
-    def _build_runner(resolver: CapabilityExecutionResolver, *, token: str = _TOKEN_A) -> tuple[AgentRunner, EventLog]:
+    def _build_runner(
+      resolver: CapabilityExecutionResolver,
+      *,
+      token: str = _TOKEN_A,
+      log: AgentSessionLog | None = None,
+    ) -> tuple[AgentRunner, EventLog]:
+      active_log = log if log is not None else session_log
       snapshot = capture_selection_snapshot(resolver.selection_policy)
       provenance = default_root_provenance(resolver.selection_policy)
       primary = resolver.resolve("session.driver", selection_snapshot=snapshot)
@@ -1954,7 +2014,7 @@ def test_park_under_fallback_relaunch_executes_approved_call_and_rotated_generat
         expires_at=9999999999,
         auth_config={"provider": "anthropic", "auth_mode": "oauth", "auth_token": token},
       )
-      session.agent_session_log = session_log
+      session.agent_session_log = active_log
       ctx = replace(
         root_context(
           session,
@@ -1990,7 +2050,7 @@ def test_park_under_fallback_relaunch_executes_approved_call_and_rotated_generat
         dispatcher=dispatcher,
         session_id="sess-fallback",
         gateway_session=session,
-        agent_session_log=session_log,
+        agent_session_log=active_log,
         capability_execution=primary,
         get_tool_definitions=lambda: [
           {"name": "code_execute", "description": "", "input_schema": {"type": "object", "properties": {}}},
@@ -2008,38 +2068,105 @@ def test_park_under_fallback_relaunch_executes_approved_call_and_rotated_generat
     assert events_1[-1]["terminal_disposition"] == "awaiting_approval"
     assert executions == []
 
-    request = await store.get_by_tool_call_id("call-fallback-1")
+    request = await store.get(events_1[-1]["approval_id"])
     assert request is not None
+    assert request.tool_call_id == "call-fallback-1"
     located_1 = await store._locate_request_for_decision(
       tenant_storage_id="test-actor", approval_id=request.approval_id,
     )
     assert located_1 is not None and located_1[2] is not None
     binding, _ = await store._read_executable_binding_for_executor(
+      approval_id=request.approval_id,
       job_id="sess-fallback",
       tool_call_id="call-fallback-1",
       nonce=located_1[2],
       tenant_storage_id="test-actor",
     )
     assert binding.credential_generation_ref is None
-    await store.transition_state(
+    from agent_gateway.approval_policy import ApprovalVote
+    await store.record_vote(
       request.approval_id,
-      "approved",
-      expected_state_version=request.state_version,
-      decider_id="test-actor",
-      decider_role="owner",
+      ApprovalVote(
+        vote_id=f"vote-{request.approval_id}",
+        approval_id=request.approval_id,
+        decider_id="test-actor",
+        decider_role="owner",
+        decision="approved",
+        decision_reason=None,
+        decided_at=request.requested_at,
+        caller_kind="human",
+        decider_signed_in=True,
+      ),
     )
 
-    # Fresh resolver (as on a relaunched subprocess): no in-memory _fallback_progress.
-    resumed_messages = await SessionContextBuilder(agent_session_log=session_log).build()
-    runner_2, ev_log_2 = _build_runner(_resolver(world))
-    runner_2.bind_resume_approved_call(
-      ApprovedCallRef(
+    # Relaunch as production does: a fresh resolver (no in-memory
+    # _fallback_progress), a successor of its own session log, and the signed
+    # continuation of ``ToolDispatcher.parent_decided_executor`` pointing at
+    # the parked source log.
+    async def _bind_signed_executor(
+      runner: AgentRunner, *, approval_id: str, tool_call_id: str, source_log_path: Path,
+    ) -> None:
+      located = await store._locate_request_for_decision(
+        tenant_storage_id="test-actor",
+        approval_id=approval_id,
+      )
+      assert located is not None and located[2] is not None
+      signed_binding, decision = await store._read_executable_binding_for_executor(
+        approval_id=approval_id,
         job_id="sess-fallback",
-        tool_call_id="call-fallback-1",
-        nonce=binding.nonce,
+        tool_call_id=tool_call_id,
+        nonce=located[2],
+        tenant_storage_id="test-actor",
+      )
+      decided = decided_approval_continuation(
+        parked={"session_log_path": str(source_log_path), "pack_cursor": None},
+        binding=signed_binding,
+        decision=decision,
+      )
+      assert not isinstance(decided, str)
+      runner.bind_resume_approved_call(
+        ApprovedCallRef(
+          approval_id=approval_id,
+          job_id="sess-fallback",
+          tool_call_id=tool_call_id,
+          nonce=signed_binding.nonce,
+        ),
+        cast(ToolDispatcher, runner._dispatcher).parent_decided_executor(
+          decided.signed, claim_token=decided.claim_token,
+        ),
+      )
+
+    resumed_messages = await SessionContextBuilder(agent_session_log=session_log).build()
+    child_log_1 = AgentSessionLog(AgentSessionLog.path_for_session(
+      tmp_path / "logs",
+      AgentSessionRef(
+        user_id="test-actor",
+        agent_id="fallback-successor",
+        agent_session_id=resolve_agent_session_id("test-actor", "fallback-successor"),
       ),
-      runner_2._dispatcher,
+    ))
+    sub_agent_resume = resume_as == "sub_agent_dispatcher"
+    # A resumed sub-agent continues in its own journal, under its own dispatcher.
+    runner_2, ev_log_2 = (
+      _build_runner(_resolver(world))
+      if sub_agent_resume
+      else _build_runner(_resolver(world), log=child_log_1)
     )
+    if sub_agent_resume:
+      runner_2.bind_resume_approved_call(
+        ApprovedCallRef(
+          approval_id=request.approval_id,
+          job_id="sess-fallback",
+          tool_call_id="call-fallback-1",
+          nonce=binding.nonce,
+        ),
+        cast(ToolDispatcher, runner_2._dispatcher),
+      )
+    else:
+      await _bind_signed_executor(
+        runner_2, approval_id=request.approval_id, tool_call_id="call-fallback-1",
+        source_log_path=log_path,
+      )
     await runner_2.run(messages=[], resume_initial_messages=resumed_messages)
     events_2 = [entry.event for entry in ev_log_2.entries]
     tool_complete = [e for e in events_2 if e.get("type") == "tool_call_complete"]
@@ -2052,6 +2179,47 @@ def test_park_under_fallback_relaunch_executes_approved_call_and_rotated_generat
       ("codex", _UPSTREAM[SOL], _CODEX_KEY),
       ("codex", _UPSTREAM[SOL], _CODEX_KEY),
     ]
+    if sub_agent_resume:
+      return
+
+
+    # A signed source pointer alone is not a park: even another park with the
+    # same provider tool id cannot supply this approval's fallback bind.
+    for duplicate in (False, True):
+      missing_log = AgentSessionLog(AgentSessionLog.path_for_session(
+        tmp_path / "logs",
+        AgentSessionRef(
+          user_id="test-actor",
+          agent_id=f"unrestorable-{duplicate}",
+          agent_session_id=resolve_agent_session_id(
+            "test-actor", f"unrestorable-{duplicate}",
+          ),
+        ),
+      ))
+      ask = {
+        "type": "stream_complete",
+        "terminal_disposition": "awaiting_approval",
+        "approval_id": request.approval_id if duplicate else "different-approval",
+        "tool_call_id": "call-fallback-1",
+        "capability_bind": runner_2.capability_execution.bind.to_json(),
+      }
+      await missing_log.append(ask)
+      if duplicate:
+        await missing_log.append(ask)
+      refused_runner, refused_events = _build_runner(_resolver(world), log=child_log_1)
+      await _bind_signed_executor(
+        refused_runner, approval_id=request.approval_id,
+        tool_call_id="call-fallback-1", source_log_path=missing_log.path,
+      )
+      await refused_runner.run(messages=[], resume_initial_messages=resumed_messages)
+      refused_calls = [
+        entry.event for entry in refused_events.entries
+        if entry.event.get("type") == "tool_call_complete"
+      ]
+      assert len(refused_calls) == 1
+      assert refused_calls[0]["is_error"] is True
+      assert refused_calls[0]["error"]["code"] == "not_restorable"
+      assert executions == [{}]
 
     # Part 2: a genuinely rotated Anthropic generation still refuses.
     world.limited_models.clear()
@@ -2069,27 +2237,36 @@ def test_park_under_fallback_relaunch_executes_approved_call_and_rotated_generat
     )
     session_log = AgentSessionLog(log_path_rot)
     executions.clear()
-    runner_3, _ = _build_runner(_resolver(world))
+    runner_3, ev_log_3 = _build_runner(_resolver(world))
     await runner_3.run(messages=[{"role": "user", "content": "run anthropic ask"}])
-    request_rot = await store.get_by_tool_call_id("call-anthropic-1")
+    request_rot = await store.get(ev_log_3.entries[-1].event["approval_id"])
     assert request_rot is not None
+    assert request_rot.tool_call_id == "call-anthropic-1"
     located_rot = await store._locate_request_for_decision(
       tenant_storage_id="test-actor", approval_id=request_rot.approval_id,
     )
     assert located_rot is not None and located_rot[2] is not None
     binding_rot, _ = await store._read_executable_binding_for_executor(
+      approval_id=request_rot.approval_id,
       job_id="sess-fallback",
       tool_call_id="call-anthropic-1",
       nonce=located_rot[2],
       tenant_storage_id="test-actor",
     )
     assert binding_rot.credential_generation_ref is not None
-    await store.transition_state(
+    await store.record_vote(
       request_rot.approval_id,
-      "approved",
-      expected_state_version=request_rot.state_version,
-      decider_id="test-actor",
-      decider_role="owner",
+      ApprovalVote(
+        vote_id=f"vote-{request_rot.approval_id}",
+        approval_id=request_rot.approval_id,
+        decider_id="test-actor",
+        decider_role="owner",
+        decision="approved",
+        decision_reason=None,
+        decided_at=request_rot.requested_at,
+        caller_kind="human",
+        decider_signed_in=True,
+      ),
     )
     # Genuine rotation: retire _TOKEN_A and replace the pool with _TOKEN_B.
     monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", _TOKEN_B)
@@ -2117,14 +2294,18 @@ def test_park_under_fallback_relaunch_executes_approved_call_and_rotated_generat
         else orig_mat(handle)
       ),
     )
-    runner_4, ev_log_4 = _build_runner(resolver_rot, token=_TOKEN_B)
-    runner_4.bind_resume_approved_call(
-      ApprovedCallRef(
-        job_id="sess-fallback",
-        tool_call_id="call-anthropic-1",
-        nonce=binding_rot.nonce,
+    child_log_2 = AgentSessionLog(AgentSessionLog.path_for_session(
+      tmp_path / "logs",
+      AgentSessionRef(
+        user_id="test-actor",
+        agent_id="rot-successor",
+        agent_session_id=resolve_agent_session_id("test-actor", "rot-successor"),
       ),
-      runner_4._dispatcher,
+    ))
+    runner_4, ev_log_4 = _build_runner(resolver_rot, token=_TOKEN_B, log=child_log_2)
+    await _bind_signed_executor(
+      runner_4, approval_id=request_rot.approval_id, tool_call_id="call-anthropic-1",
+      source_log_path=log_path_rot,
     )
     await runner_4.run(messages=[], resume_initial_messages=resumed_rot_messages)
     events_4 = [entry.event for entry in ev_log_4.entries]

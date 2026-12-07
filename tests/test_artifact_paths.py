@@ -238,3 +238,11 @@ def test_non_fixed_point_ticker_spellings_are_rejected(
       skill="sniff-test",
       artifact_id="2026-07-09T233509.044-run-a",
     )
+
+
+def test_user_desk_root_refuses_nested_users_directory(tmp_path: Path) -> None:
+  already_scoped = tmp_path / "data" / "users" / "2"
+  with pytest.raises(ArtifactPathError, match="already scoped under users/"):
+    user_desk_root(already_scoped, "2")
+  with pytest.raises(ArtifactPathError, match="already scoped under users/"):
+    user_desk_root(already_scoped, "7")

@@ -24,7 +24,9 @@ from agent_workflow_contracts import (
 
 from .runner_background_tasks import (
   _BACKGROUND_RESULT_ACK_RESULT_KEY,
+  _completion_commit_pending,
   REQUIRED_SKILL_LIFECYCLE_METADATA_KEY,
+  agent_completion_notification as _agent_completion_notification,
   background_asyncio_tasks as _background_asyncio_tasks,
   background_elapsed_seconds as _background_elapsed_seconds,
   background_task_payload as _background_task_payload,
@@ -32,6 +34,7 @@ from .runner_background_tasks import (
   background_result_task as _background_result_task,
   background_task_started_result as _background_task_started_result,
   background_timeout_value as _background_timeout_value,
+  bounded_background_error as _bounded_background_error,
   call_before_background_task_start_hook as _call_before_background_task_start_hook,
   drain_cancelled_background_tasks as _drain_cancelled_background_tasks,
   drain_still_pending_background_tasks as _drain_still_pending_background_tasks,
@@ -88,15 +91,20 @@ from .sub_agent_result_evidence import (
 )
 from .sub_agent_skill_state import (
   latest_successful_declared_terminal_tool_result,
+  result_response_text as _result_response_text,
   terminal_result_doors,
 )
 from .tool_result_compaction import model_tool_result_max_chars
+from .tool_result_spill import SpillSink
 from .task_registry import (
   InterruptionReason,
   NotificationQueue,
+  RegistryOwner,
   RequiredSkillResultMarkerValidationError,
   ResumeSuccessorConflictError,
+  RosterAmbiguous,
   TaskEntry,
+  TaskNotification,
   TaskRegistry,
   TaskState,
   TerminationIntent,
@@ -156,13 +164,26 @@ RequiredSkillResultProjector = Callable[
 
 log = logging.getLogger("agent_gateway.runner")
 
+
+class _SkillResultSettlementOverran(asyncio.TimeoutError):
+  """A required skill result still settling past the completion wait.
+
+  Its settlement task carries on; the holder of a committed completion
+  finishes the commit when that task ends.
+  """
+
+  def __init__(self, settlement_task: asyncio.Task[bool], timeout: float) -> None:
+    super().__init__(f"required skill result settlement exceeded {timeout:.3f}s")
+    self.settlement_task = settlement_task
+
+
 # Resource containment, not a request deadline. `_shutdown_background_tasks`
 # runs on runner teardown: grace-wait and kill-drain are the only bounds on how
 # long a still-pending background task (a child process or coroutine) may hold
 # the shutdown open before it is killed and reconciled, so a wedged task cannot
 # hang the runner. Same family as `force_close` and the child-silence watchdog
 # in the containment owner; they refuse no work and bound no result.
-_BACKGROUND_COMPLETION_PERSIST_TIMEOUT_SECONDS = 5.0
+_BACKGROUND_COMPLETION_PERSIST_TIMEOUT_SECONDS = 15.0
 _BACKGROUND_CANCEL_DRAIN_TIMEOUT_SECONDS = 5.0
 _BACKGROUND_GRACE_WAIT_TIMEOUT_SECONDS = 30.0
 _BACKGROUND_KILL_DRAIN_TIMEOUT_SECONDS = 5.0
@@ -374,8 +395,8 @@ class RunnerBackgroundLifecycleMixin:
     _sid: str
     _task_registry: TaskRegistry
     _containment: ContainmentSettings
+    _spill_dir_provider: SpillSink | None
     _workspace_dir: str | None
-
     def _append(self, event: Dict[str, Any]) -> Any | None: ...
 
     async def _append_durable_event(
@@ -1339,9 +1360,9 @@ class RunnerBackgroundLifecycleMixin:
             break
       raise
     if settlement_task not in done:
-      timeout = self._background_completion_persist_timeout()
-      raise asyncio.TimeoutError(
-        f"required skill result settlement exceeded {timeout:.3f}s"
+      raise _SkillResultSettlementOverran(
+        settlement_task,
+        self._background_completion_persist_timeout(),
       )
     settled = settlement_task.result()
     bg_task.required_skill_result_settled = settled
@@ -2009,7 +2030,17 @@ class RunnerBackgroundLifecycleMixin:
         reason=str(parked_result.execution.terminal_reason),
       )
       return
-    await self._ensure_required_skill_result_settled(bg_task)
+    try:
+      await self._ensure_required_skill_result_settled(bg_task)
+    except _SkillResultSettlementOverran as overran:
+      self._commit_completion_when_settled(
+        bg_task,
+        overran.settlement_task,
+        final_state=final_state,
+        result=result,
+        error=error,
+      )
+      raise
     if bg_task is not self._admitted_self_task:
       # A run's own job settles here; only a child is a parent's obligation.
       await self._ensure_agent_completion_published(bg_task)
@@ -2019,6 +2050,61 @@ class RunnerBackgroundLifecycleMixin:
       result=result,
       error=error,
     )
+
+  def _commit_completion_when_settled(
+    self,
+    bg_task: TaskEntry,
+    settlement_task: asyncio.Task[bool],
+    *,
+    final_state: TaskState,
+    result: dict[str, Any] | None,
+    error: dict[str, Any] | None,
+  ) -> None:
+    # The durable completion is committed; only the skill result's settlement
+    # outlasted the wait (R34 f0097: 1.8-2.1 MB child results took 6.3-9.3 s).
+    # The finalizer detaches and the settlement's own end commits the terminal
+    # state and tells the parent, so the child never stays RUNNING.
+    log.warning(
+      "[%s] skill result settlement for %s outlasted the completion wait; "
+      "the completion commits when it settles",
+      self._sid,
+      bg_task.task_id,
+    )
+    bg_task.completion_finalizer_detached = True
+
+    async def _commit() -> None:
+      try:
+        await self._commit_detached_background_completion(
+          bg_task,
+          final_state=final_state,
+          result=result,
+          error=error,
+        )
+      except asyncio.CancelledError:
+        raise
+      except BaseException:
+        # Same terminal as a failed detached reconciliation: the durable
+        # completion stands, the entry stays detached (read as completion
+        # pending), and the poisoned lease holds the writer for the rebuild
+        # that replays it.
+        self._writer_lease_poisoned = True
+        log.exception(
+          "[%s] failed to commit background completion for %s after its "
+          "skill result settled",
+          self._sid,
+          bg_task.task_id,
+        )
+
+    def _commit_after_settlement(settled: asyncio.Task[bool]) -> None:
+      if not settled.cancelled() and settled.exception() is None:
+        bg_task.required_skill_result_settled = settled.result()
+      late_commit = asyncio.create_task(
+        _commit(),
+        name=f"{bg_task.task_id}:commit-after-settlement",
+      )
+      self._track_background_initialization(late_commit)
+
+    settlement_task.add_done_callback(_commit_after_settlement)
 
   def _interrupt_uncertain_background_completion(
     self,
@@ -2261,6 +2347,7 @@ class RunnerBackgroundLifecycleMixin:
           runner_id=self._runner_id,
         )
         final_narrative = narrative.final_narrative
+      raw_sink = getattr(self, "_spill_dir_provider", None)
       result = task_result_from_execution(
         events,
         logical_task=admitted.logical_task,
@@ -2284,6 +2371,7 @@ class RunnerBackgroundLifecycleMixin:
         ),
         prior_evidence=prior_evidence,
         admitted_task=admitted,
+        spill_sink=raw_sink if isinstance(raw_sink, SpillSink) else None,
       )
     entry.task_result = result
     await self._finalize_background_agent(
@@ -3425,7 +3513,11 @@ class RunnerBackgroundLifecycleMixin:
     ``parent_interrupted``. The returned bool acknowledges the request, not
     settlement; await the child's worker before resuming its durable transcript.
     """
-    return self._task_registry.interrupt(task_id, reason=reason)
+    _resolved, requested = self._task_registry.interrupt_by_id_or_name(
+      task_id,
+      reason=reason,
+    )
+    return requested
 
   async def get_background_result(
     self,
@@ -3458,7 +3550,11 @@ class RunnerBackgroundLifecycleMixin:
         "tasks": [
           {
             "task_id": entry.task_id,
-            "status": entry.state.value,
+            "status": (
+              "completing"
+              if _completion_commit_pending(entry)
+              else entry.state.value
+            ),
             "retrieval": (
               entry.notification_delivery_state
               if not entry.reconstructed_from_log
@@ -3519,6 +3615,7 @@ class RunnerBackgroundLifecycleMixin:
         }
       serialized_result = page_state["serialized_result"]
       offset = int(page_state.get("next_offset", 0))
+      task_status = page_state.get("task_status")
     else:
       self._background_result_page_state = None
       result = self._background_task_payload(bg_task)
@@ -3551,11 +3648,12 @@ class RunnerBackgroundLifecycleMixin:
           }
         return response, None
       offset = 0
+      task_status = result.get("status")
 
     end = min(len(serialized_result), offset + page_chars)
-    complete = end >= len(serialized_result)
+    last_page = end >= len(serialized_result)
     next_cursor: str | None = None
-    if complete:
+    if last_page:
       self._background_result_page_state = None
     else:
       next_cursor = secrets.token_urlsafe(24)
@@ -3565,24 +3663,30 @@ class RunnerBackgroundLifecycleMixin:
         "next_offset": end,
         "serialized_result": serialized_result,
         "notification_generation": bg_task.notification_generation,
+        "task_status": task_status,
       }
+    # ``status`` is the task's own, as in an unpaged result: a page that named
+    # itself there, with ``complete: false`` beside it, was read as a task
+    # still running.
     response = {
       "task_id": task_id,
-      "status": "result_page",
+      "status": task_status,
+      "paged": True,
       "encoding": "json",
       "cursor_offset": offset,
       "next_cursor": next_cursor,
-      "complete": complete,
+      "last_page": last_page,
       "total_chars": len(serialized_result),
       "content": serialized_result[offset:end],
       "message": (
-        "Concatenate content pages in cursor_offset order and parse the "
-        "complete JSON text. Pass next_cursor back unchanged with this exact "
-        "task_id; omit cursor to restart from page one."
+        "This result is too large for one reply and comes in pages; status is "
+        "the task's own. Concatenate content pages in cursor_offset order and "
+        "parse the complete JSON text. Pass next_cursor back unchanged with "
+        "this exact task_id; omit cursor to restart from page one."
       ),
     }
     if (
-      complete
+      last_page
       and bg_task.notification_delivery_state in {
         "payload_omitted",
         "queue_omitted",
@@ -3947,6 +4051,9 @@ class RunnerBackgroundLifecycleMixin:
         ),
       )
 
+    for child_reg in list(self._task_registry._child_registries.values()):
+      child_reg.cancel_subtree(termination_intent=termination_intent)
+
     running_entries = self._task_registry.list_tasks(state=TaskState.RUNNING)
     if not running_entries:
       return
@@ -3992,3 +4099,306 @@ class RunnerBackgroundLifecycleMixin:
         running_entries,
         default_intent=termination_intent,
       )
+
+
+class _SessionNotificationListener:
+  """Single session-scoped notification listener shared across turns (HI-12)."""
+
+  def __init__(self, runtime: "SessionBackgroundRuntime") -> None:
+    self._runtime = runtime
+
+  def on_transition(
+    self,
+    entry: TaskEntry,
+    old_state: TaskState,
+    new_state: TaskState,
+  ) -> None:
+    runtime = self._runtime
+    runner = runtime.current_runner
+    notifications_enabled = (
+      getattr(runner, "_background_notifications_enabled", True)
+      if runner is not None
+      else True
+    )
+    if (
+      notifications_enabled
+      and not _workflow_owns_terminal_notification(entry)
+      and entry.task_type != "pipeline_stage"
+      and new_state in (
+        TaskState.COMPLETED,
+        TaskState.FAILED,
+        TaskState.KILLED,
+        TaskState.INTERRUPTED,
+        TaskState.PARKED,
+      )
+    ):
+      if entry.completion_envelope is not None:
+        notification = _agent_completion_notification(
+          entry,
+          entry.completion_envelope,
+          timestamp=time.time(),
+        )
+        if runtime.notification_queue.push(notification):
+          entry.notification_delivery_state = "queued"
+        else:
+          entry.notification_delivery_state = "queue_omitted"
+      else:
+        event_name = new_state.value
+        payload: dict[str, Any] = entry.result or entry.error or {}
+        if new_state == TaskState.FAILED and isinstance(entry.error, dict):
+          payload = _bounded_background_error(entry.error)
+        elif (
+          new_state in (TaskState.INTERRUPTED, TaskState.PARKED)
+          and isinstance(runner, RunnerBackgroundLifecycleMixin)
+        ):
+          payload = runner._background_task_payload(entry)
+        summary = ""
+        if entry.result and isinstance(entry.result, dict):
+          summary = _result_response_text(entry.result)
+        elif entry.error and isinstance(entry.error, dict):
+          summary = str(payload.get("message", ""))
+        notification = TaskNotification(
+          task_id=entry.task_id,
+          agent_name=entry.agent_name,
+          event=event_name,
+          summary=summary,
+          timestamp=time.time(),
+          payload=payload,
+          notification_generation=entry.notification_generation,
+        )
+        _, omission_reason = notification.inline_payload()
+        if runtime.notification_queue.push(notification):
+          entry.notification_delivery_state = (
+            "queued" if omission_reason is None else "payload_omitted"
+          )
+        else:
+          entry.notification_delivery_state = "queue_omitted"
+
+    for callback in list(runtime._transition_callbacks):
+      try:
+        callback(entry, old_state, new_state)
+      except Exception:
+        log.warning(
+          "session background transition callback failed for %s",
+          runtime.session_id,
+          exc_info=True,
+        )
+
+
+class SessionBackgroundRuntime:
+  """Session-anchored background task registry, notification queue, and stop-policy state (HI-12)."""
+
+  def __init__(
+    self,
+    *,
+    session_id: str,
+    max_inflight: int = 10,
+    root_inbox_maxsize: int = 64,
+  ) -> None:
+    self.session_id = session_id
+    self.task_registry = TaskRegistry(
+      max_inflight=max_inflight,
+      id_prefix="bg",
+    )
+    self.notification_queue = NotificationQueue()
+    self.root_inbox: asyncio.Queue[Any] = asyncio.Queue(
+      maxsize=max(1, int(root_inbox_maxsize)),
+    )
+    self.sub_agent_semaphore: asyncio.Semaphore | None = None
+    self.agent_initiated_turns_suppressed: bool = False
+    self.current_runner: Any | None = None
+    self.current_spill_sink: Any | None = None
+    self._tenant_getter: Callable[[], Any] = lambda: None
+    self._transition_callbacks: list[
+      Callable[[TaskEntry, TaskState, TaskState], None]
+    ] = []
+    self._listener = _SessionNotificationListener(self)
+    self.task_registry.add_listener(self._listener)
+
+  def add_transition_callback(
+    self,
+    callback: Callable[[TaskEntry, TaskState, TaskState], None],
+  ) -> None:
+    if callback not in self._transition_callbacks:
+      self._transition_callbacks.append(callback)
+
+  def ensure_owner_bound(
+    self,
+    *,
+    tenant_getter: Callable[[], Any] | None = None,
+    spill_sink: Any = None,
+  ) -> None:
+    if tenant_getter is not None:
+      self._tenant_getter = tenant_getter
+    if spill_sink is not None:
+      self.current_spill_sink = spill_sink
+    if self.task_registry.owner is None:
+      self.task_registry.bind_owner(
+        RegistryOwner(
+          job_id=self.session_id,
+          tenant=lambda: self._tenant_getter(),
+          inbox=self.root_inbox,
+          spill_sink=lambda: (
+            self.current_spill_sink()
+            if callable(self.current_spill_sink)
+            else self.current_spill_sink
+          ),
+        )
+      )
+
+  def attach_runner(
+    self,
+    runner: Any,
+    *,
+    tenant_getter: Callable[[], Any] | None = None,
+    spill_sink: Any = None,
+  ) -> None:
+    self.ensure_owner_bound(
+      tenant_getter=tenant_getter,
+      spill_sink=(
+        spill_sink
+        if spill_sink is not None
+        else getattr(runner, "_spill_dir_provider", None)
+      ),
+    )
+    existing_reg = getattr(runner, "_task_registry", None)
+    if isinstance(existing_reg, TaskRegistry) and existing_reg is not self.task_registry:
+      for task_id, entry in existing_reg._tasks.items():
+        self.task_registry._tasks.setdefault(task_id, entry)
+      for job_id, child_reg in existing_reg._child_registries.items():
+        self.task_registry._child_registries.setdefault(job_id, child_reg)
+      runner._task_registry = self.task_registry
+
+    # Deduplicate per-turn AgentRunner._NotificationListener closures so the
+    # shared registry keeps only this runtime's listener plus explicit extras.
+    self.task_registry._listeners = [
+      listener
+      for listener in self.task_registry._listeners
+      if listener is self._listener or type(listener).__name__ != "_NotificationListener"
+    ]
+    if self._listener not in self.task_registry._listeners:
+      self.task_registry.add_listener(self._listener)
+
+    if hasattr(runner, "_notification_queue"):
+      runner._notification_queue = self.notification_queue
+    if hasattr(runner, "_message_inbox"):
+      runner._message_inbox = self.root_inbox
+    if self.sub_agent_semaphore is not None and hasattr(runner, "_sub_agent_semaphore"):
+      runner._sub_agent_semaphore = self.sub_agent_semaphore
+    elif getattr(runner, "_sub_agent_semaphore", None) is not None:
+      self.sub_agent_semaphore = runner._sub_agent_semaphore
+    self.current_runner = runner
+
+  def interrupt_by_id_or_name(
+    self,
+    target: str,
+    *,
+    reason: InterruptionReason = "user_interrupted",
+  ) -> tuple[str, bool]:
+    return self.task_registry.interrupt_by_id_or_name(target, reason=reason)
+
+  def cancel_foreground_child_subtrees(self) -> int:
+    return self.task_registry.cancel_ephemeral_child_subtrees(
+      termination_intent="cancelled",
+    )
+
+  def running_work_items(self) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for job in self.task_registry.roster():
+      entry = job.entry
+      if entry is None or entry.task_id in seen_ids:
+        continue
+      if entry.task_type == "pipeline_stage":
+        continue
+      is_initializing = (
+        entry.state == TaskState.PENDING
+        and entry.initialization_task is not None
+        and not entry.initialization_task.done()
+      )
+      is_running = (
+        entry.state == TaskState.RUNNING
+        and entry.termination_intent is None
+        and entry.interruption_reason is None
+      )
+      if not (is_initializing or is_running):
+        continue
+      seen_ids.add(entry.task_id)
+      label = str(
+        entry.agent_name
+        or entry.spawn_task
+        or entry.metadata.get("description")
+        or entry.task_id
+      )
+      started = float(entry.started_at)
+      items.append({
+        "id": entry.task_id,
+        "kind": str(entry.task_type or "background_agent"),
+        "label": label,
+        "started": started,
+        "started_at": started,
+      })
+    return items
+
+  async def shutdown(self, *, was_cancelled: bool = True) -> None:
+    termination_intent: TerminationIntent = (
+      "cancelled" if was_cancelled else "killed"
+    )
+    runner = self.current_runner
+    if runner is not None and callable(getattr(runner, "_shutdown_background_tasks", None)):
+      await runner._shutdown_background_tasks(was_cancelled)
+      return
+
+    self.task_registry.cancel_subtree(termination_intent=termination_intent)
+    live_tasks: set[asyncio.Task[Any]] = set()
+    for reg in self.task_registry._tree_registries():
+      for entry in reg.list_tasks():
+        for task in (entry.initialization_task, entry.asyncio_task):
+          if task is not None and not task.done():
+            task.cancel()
+            live_tasks.add(task)
+    if live_tasks:
+      done, _pending = await asyncio.wait(
+        live_tasks,
+        timeout=_BACKGROUND_CANCEL_DRAIN_TIMEOUT_SECONDS,
+      )
+      if done:
+        await asyncio.gather(*done, return_exceptions=True)
+
+
+def get_session_background_runtime(session: Any) -> SessionBackgroundRuntime | None:
+  runtime = getattr(session, "_background_runtime", None)
+  return runtime if isinstance(runtime, SessionBackgroundRuntime) else None
+
+
+def ensure_session_background_runtime(
+  session: Any,
+  *,
+  max_inflight: int = 10,
+  root_inbox_maxsize: int = 64,
+) -> SessionBackgroundRuntime:
+  existing = get_session_background_runtime(session)
+  if existing is not None:
+    existing.task_registry._max_inflight = max_inflight
+    return existing
+  session_id = str(getattr(session, "session_id", None) or "session")
+  runtime = SessionBackgroundRuntime(
+    session_id=session_id,
+    max_inflight=max_inflight,
+    root_inbox_maxsize=root_inbox_maxsize,
+  )
+  try:
+    setattr(session, "_background_runtime", runtime)
+  except Exception:
+    pass
+  return runtime
+
+
+__all__ = [
+  "RosterAmbiguous",
+  "RunnerBackgroundLifecycleMixin",
+  "SessionBackgroundRuntime",
+  "StrictBackgroundTaskDrainUnavailable",
+  "ensure_session_background_runtime",
+  "get_session_background_runtime",
+]

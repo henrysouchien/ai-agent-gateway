@@ -1,5 +1,8 @@
 from agent_gateway.registry_scope import RegistryScope
 from gateway_test_support.run_context_test_support import run_context_for_test
+from functools import partial
+from agent.autonomous.launch_admission import answer_tool_question
+from api.product_tool_registration import product_tool_registration_composition
 # ruff: noqa: E402
 
 from gateway_test_support.autonomous_launch_test_support import TEST_CAPABILITY_BIND
@@ -112,7 +115,7 @@ class _StubRunner:
     self.calls: list[dict[str, Any]] = []
     # sub_agent reads the child's scope from the parent's declared run_context.
     self._dispatcher = SimpleNamespace(
-      run_context=run_context_for_test(
+      run_context=run_context_for_test(profile_name="analyst",
         registry_scope=RegistryScope("run", "test-run", "/tmp/test-store"),
       ),
     )
@@ -197,7 +200,7 @@ def _make_dispatcher(event_log: EventLog | None = None) -> ToolDispatcher:
     local_tool_handlers={},
     event_log=event_log or EventLog(),
     session_id="sess-coordinator",
-    run_context=run_context_for_test(registry_scope=RegistryScope('run', 'test-run', '/tmp/test-store')),
+    run_context=run_context_for_test(profile_name="analyst", registry_scope=RegistryScope('run', 'test-run', '/tmp/test-store')),
   )
 
 
@@ -301,6 +304,7 @@ def test_make_run_agent_handler_subtracts_only_parent_exclusions() -> None:
   runner.capability_execution = resolver.resolve("session.driver")
   handler = make_run_agent_handler(
     [runner],
+    tool_answerer=partial(answer_tool_question, catalog=product_tool_registration_composition().catalog, claim_signing_authority=None, storage_root=None, commercial_work_start=None),
     parent_session=OWNER_GATEWAY_SESSION,
     skill_loader=None,
     mcp_client=_NullMcpClient(),
@@ -359,6 +363,7 @@ def test_make_run_agent_handler_uses_authenticated_worker_bind() -> None:
   runner.capability_execution = resolver.resolve("session.driver")
   handler = make_run_agent_handler(
     [runner],
+    tool_answerer=partial(answer_tool_question, catalog=product_tool_registration_composition().catalog, claim_signing_authority=None, storage_root=None, commercial_work_start=None),
     parent_session=OWNER_GATEWAY_SESSION,
     skill_loader=None,
     mcp_client=_NullMcpClient(),
@@ -379,6 +384,7 @@ def test_make_run_agent_handler_rejects_provider_selection_input() -> None:
   resolver = _CapabilityResolver()
   handler = make_run_agent_handler(
     [runner],
+    tool_answerer=partial(answer_tool_question, catalog=product_tool_registration_composition().catalog, claim_signing_authority=None, storage_root=None, commercial_work_start=None),
     skill_loader=None,
     mcp_client=_NullMcpClient(),
     local_tool_handlers={},
@@ -400,6 +406,7 @@ def test_make_run_agent_handler_rejects_model_selection_input() -> None:
   resolver = _CapabilityResolver()
   handler = make_run_agent_handler(
     [runner],
+    tool_answerer=partial(answer_tool_question, catalog=product_tool_registration_composition().catalog, claim_signing_authority=None, storage_root=None, commercial_work_start=None),
     skill_loader=None,
     mcp_client=_NullMcpClient(),
     local_tool_handlers={},

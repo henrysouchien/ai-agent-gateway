@@ -1,0 +1,7 @@
+{
+  "status": "error",
+  "error_code": "trade.cancel_carrier_not_here",
+  "message": "This is a practice order from this test installation, so there is nothing at a broker to cancel. Nothing was sent.",
+  "error": "This is a practice order from this test installation, so there is nothing at a broker to cancel. Nothing was sent.",
+  "outcome": "not_submitted"
+}

@@ -1,18 +1,29 @@
 """Derived observations travel through the real sticky kernel and bridge frames."""
 import asyncio
+import copy
 import json
+import math
+import pickle
+import statistics
+from decimal import Decimal
+from fractions import Fraction
 from typing import Any
 
+import numpy as np
+import pandas as pd
+import pydantic
 import pytest
 
 
 from test_code_execution_bridge import (
   FRED_SERIES, GET_FILINGS, _filings_extractor, _policy, _run_cell, _setup,
-  _CaptureMcp, _DISPATCH_SEMANTICS, _bind,
+  _CaptureMcp, _DISPATCH_SEMANTICS, _bind, _numeric_setup, numeric_series,
   cleanup_code_execution,
 )
 
 from agent_gateway import tool_dispatch_declarations
+from agent_gateway.code_execution import _bridge_client as client
+from agent_gateway.code_execution._frame_codec import encode_frame
 from agent_gateway.tool_dispatch_declarations import ToolDispatchSemantics
 from agent_workflow_contracts.tool_registration import RegisteredToolIdentity, VersionedPolicyRef
 
@@ -898,3 +909,287 @@ def test_selected_input_lifecycle_preserves_origin_and_independent_value(operati
       await cleanup_code_execution(session)
 
   asyncio.run(run())
+
+
+# --- Part A: a number read from a tool result remembers its row ------------
+
+_CALL = "toolu_outer_1.1"
+_ROWS = ("src_income",)
+
+
+def _income() -> Any:
+  """A wrapped tool result, as a cell receives it from `hank.call`."""
+  return client.HankBridge.carry({
+    "data": [
+      {"revenue": 3134459000, "operatingIncome": 1713567000, "margin": 0.5467,
+       "audited": True, "note": None, "zero": 0, "zerof": 0.0},
+      {"revenue": 2856128000, "operatingIncome": 1528518000, "margin": 0.5352,
+       "audited": False, "note": None, "zero": 0, "zerof": 0.0},
+    ],
+  }, _CALL, _ROWS)
+
+
+def _figure(value: Any) -> Any:
+  return client._hank_figure(value, str(value))
+
+
+def _leaf(year: int, key: str, value: Any, name: str) -> dict[str, Any]:
+  return {"name": name, "nested_call_id": _CALL, "source_refs": list(_ROWS),
+          "path": ["data", year, key], "value": value}
+
+
+def test_a_read_number_prints_compares_hashes_pickles_copies_and_encodes_as_the_plain_number() -> None:
+  row = _income()["data"][0]
+  for key, plain in (("revenue", 3134459000), ("margin", 0.5467)):
+    number = row[key]
+    assert isinstance(number, type(plain)) and type(number).__name__ == type(plain).__name__
+    assert number == plain and hash(number) == hash(plain) and {number: "k"}[plain] == "k"
+    assert (number < plain, number <= plain, number != plain) == (False, True, False)
+    assert [str(number), repr(number), f"{number}", f"{number:,.2f}", f"{number:>12}", "%s" % number, "%.3f" % number] == [
+      str(plain), repr(plain), f"{plain}", f"{plain:,.2f}", f"{plain:>12}", "%s" % plain, "%.3f" % plain,
+    ]
+    assert json.dumps({"v": number, "w": [number]}) == json.dumps({"v": plain, "w": [plain]})
+    assert encode_frame({"input": {"v": number}}) == encode_frame({"input": {"v": plain}})
+    restored = pickle.loads(pickle.dumps(number))
+    assert restored == plain and type(restored) is type(plain)
+    assert copy.copy(number) is number and copy.deepcopy(number) is number
+    assert _figure(number) is None
+  assert row["audited"] is True and type(row["audited"]) is bool
+  assert row["note"] is None
+  assert type(row["audited"] + 1) is int and _figure(row["audited"] + 1) is None
+
+
+_OPERATIONS = [
+  ("a + b", "a + b"), ("a - b", "a - b"), ("a * b", "a * b"), ("a / b", "a / b"),
+  ("a // b", "a // b"), ("a % b", "a % b"), ("-a", "-a"), ("abs(a - b)", "abs(a - b)"),
+  ("(a - b) / b", "(a - b) / b"), ("a / (a - b)", "a / (a - b)"), ("-(a - b)", "-(a - b)"),
+  ("max(a, b) / min(a, b)", "a / b"), ("sum([a, b])", "a + b"), ("a - b - (a - b)", "a - b - (a - b)"),
+]
+
+
+@pytest.mark.parametrize(("source", "expression"), _OPERATIONS)
+def test_each_operator_returns_the_plain_value_and_remembers_its_inputs(source: str, expression: str) -> None:
+  first, prior = _income()["data"]
+  a, b = first["revenue"], prior["revenue"]
+  value = eval(source, {"a": a, "b": b})
+  plain = eval(source, {"a": int(a), "b": int(b)})
+  assert value == plain and type(value).__name__ == type(plain).__name__
+  assert str(value) == str(plain)
+  figure = _figure(value)
+  assert figure["kind"] == "computed" and figure["expression"] == expression
+  assert figure["value"] == plain and figure["typed"] == []
+  assert figure["inputs"] == [
+    _leaf(0, "revenue", 3134459000, "a"), _leaf(1, "revenue", 2856128000, "b"),
+  ][:len(figure["inputs"])]
+  assert {row["name"] for row in figure["inputs"]} == {"a", "b"} & set(expression)
+
+
+def test_powers_rounding_and_typed_numbers_are_recorded_as_typed() -> None:
+  first, _prior = _income()["data"]
+  a, margin = first["operatingIncome"], first["margin"]
+  cases = [
+    (a ** 2, "a ** 2", [2]), (2 ** (margin * 10), "2 ** (a * 10)", [2, 10]),
+    (round(margin, 2), "round(a, 2)", []), (round(margin * 100), "round(a * 100)", [100]),
+    (a * 0.21 + 1e6, "a * 0.21 + 1000000.0", [0.21, 1000000.0]),
+    (100 - margin * -5, "100 - a * -5", [100, -5]), ((-a) ** 2, "(-a) ** 2", [2]),
+  ]
+  for value, expression, typed in cases:
+    figure = _figure(value)
+    assert (figure["expression"], figure["typed"]) == (expression, typed)
+    assert len(figure["inputs"]) == 1 and figure["inputs"][0]["path"][:2] == ["data", 0]
+  assert type(round(margin)).__name__ == "int" and round(margin) == 1
+
+
+def test_a_figure_from_several_results_names_each_call_and_its_rows() -> None:
+  income = _income()["data"][0]
+  prices = client.HankBridge.carry({"close": 482.5}, "toolu_outer_1.2", ("src_price",))
+  value = prices["close"] * 1000000 / income["revenue"]
+  figure = _figure(value)
+  assert figure["expression"] == "a * 1000000 / b"
+  assert [(row["name"], row["nested_call_id"], row["source_refs"]) for row in figure["inputs"]] == [
+    ("a", "toolu_outer_1.2", ["src_price"]), ("b", _CALL, ["src_income"]),
+  ]
+
+
+def test_a_number_times_or_over_a_power_of_ten_restates_its_row() -> None:
+  revenue = _income()["data"][0]["revenue"]
+  for value in (revenue / 1e6, revenue / 1000 / 1000, 100 * revenue, revenue * 1e-3):
+    assert _figure(value)["kind"] == "restatement"
+  for value in (revenue / 3, revenue * -1000, revenue / 1e6 + 1, 1000 / revenue):
+    assert _figure(value)["kind"] == "computed"
+
+
+def test_where_the_trail_ends_the_value_is_plain_and_nothing_raises() -> None:
+  first, prior = _income()["data"]
+  revenue, margin = first["revenue"], first["margin"]
+  ended = [
+    float(revenue), int(margin * 10), math.sqrt(revenue), math.log10(revenue), math.floor(margin),
+    math.fsum([margin, margin]), Decimal(revenue) / 3, Fraction(revenue) / 2, divmod(revenue, 7)[0],
+    np.float64(margin) + 1, margin * np.float64(2), np.array([revenue, prior["revenue"]]).sum(),
+    np.mean([margin, prior["margin"]]), pd.Series([revenue, prior["revenue"]]).sum(),
+    statistics.mean([margin, prior["margin"]]),
+    # A typed float on the left of a remembered int: float's own operator runs first.
+    0.5 * revenue,
+  ]
+  for value in ended:
+    assert _figure(value) is None, value
+  assert type(0.5 * revenue) is float and 0.5 * revenue == 0.5 * 3134459000
+  assert type(margin * np.float64(2)) is np.float64
+
+
+def test_an_overwritten_slot_reads_a_typed_number() -> None:
+  row = _income()["data"][0]
+  row["revenue"] = 5
+  assert _figure(row["revenue"] * 2) is None
+  row["margin"] = row["margin"] * 2
+  assert _figure(row["margin"])["expression"] == "a * 2"
+
+
+def test_division_by_zero_and_overflow_raise_exactly_what_plain_python_raises() -> None:
+  row = _income()["data"][0]
+  remembered = {"a": row["revenue"], "m": row["margin"], "z": row["zero"], "zf": row["zerof"]}
+  plain = {"a": 3134459000, "m": 0.5467, "z": 0, "zf": 0.0}
+  for source in ("a / z", "a // z", "a % z", "m / zf", "m // z", "divmod(a, z)", "z ** -1", "zf ** -1",
+                 "a / 0", "1 / z", "(m + 1) ** 5000", "a + 'x'", "'x' * m"):
+    outcomes = []
+    for names in (remembered, plain):
+      try:
+        eval(source, dict(names))
+      except Exception as exc:
+        outcomes.append((type(exc), str(exc)))
+      else:
+        outcomes.append(None)
+    assert outcomes[0] is not None and outcomes[0] == outcomes[1], source
+
+
+def test_a_nan_or_infinite_result_is_a_plain_value_and_never_a_figure() -> None:
+  margin = _income()["data"][0]["margin"]
+  infinite = margin * float("inf")
+  missing = infinite - infinite
+  assert math.isinf(infinite) and math.isnan(missing)
+  assert (str(infinite), str(missing), json.dumps([infinite, missing])) == ("inf", "nan", "[Infinity, NaN]")
+  assert _figure(infinite) is None and _figure(missing) is None
+
+
+def test_one_hundred_thousand_additions_keep_one_row_not_a_list_of_inputs() -> None:
+  first, prior = _income()["data"]
+  revenue = first["revenue"]
+  total = 0
+  for _ in range(100_000):
+    total = total + revenue
+  assert total == 100_000 * 3134459000
+  figure = _figure(total)
+  assert figure["expression"] == "sum of 100000 values of a"
+  assert figure["inputs"] == [
+    {"name": "a", "nested_call_id": _CALL, "source_refs": list(_ROWS), "path": None, "value": None},
+  ]
+  ratio = _figure(total / prior["revenue"])
+  assert ratio["expression"] == "(sum of 100000 values of a) / b"
+  assert [row["path"] for row in ratio["inputs"]] == [None, ["data", 1, "revenue"]]
+
+
+def test_the_operand_bound_holds_and_a_mixed_trail_past_it_is_described() -> None:
+  values = client.HankBridge.carry({"v": list(range(1, 41))}, _CALL, _ROWS)["v"]
+  within = sum(values[:32])
+  assert _figure(within)["expression"] == " + ".join(client._hank_name(index) for index in range(32))
+  assert len(_figure(within)["inputs"]) == 32
+  beyond = sum(values)
+  assert _figure(beyond)["expression"] == "sum of 40 values of a"
+  assert len(_figure(beyond)["inputs"]) == 1
+  mixed = values[0]
+  for value in values[1:]:
+    mixed = mixed * 1.01 - value / 3
+  described = _figure(mixed)
+  # Past the bound the trail keeps its rows and a count; the operations after
+  # that point are kept again, up to the bound.
+  assert "computation over " in described["expression"]
+  assert len(described["inputs"]) <= client._HANK_TRAIL_NODES
+  assert {row["nested_call_id"] for row in described["inputs"]} == {_CALL}
+
+
+def test_pydantic_numpy_and_pandas_take_a_remembering_number_as_the_plain_one() -> None:
+  first, prior = _income()["data"]
+  revenue, margin = first["revenue"], first["margin"]
+
+  class Line(pydantic.BaseModel):
+    revenue: int
+    margin: float
+
+  class StrictLine(pydantic.BaseModel):
+    model_config = pydantic.ConfigDict(strict=True)
+    revenue: int
+    margin: float
+
+  for model in (Line, StrictLine):
+    line = model(revenue=revenue, margin=margin)
+    plain = model(revenue=3134459000, margin=0.5467)
+    assert line == plain and line.model_dump() == plain.model_dump()
+    assert line.model_dump_json() == plain.model_dump_json()
+    # Whether a validated field still remembers its row.
+    assert (type(line.revenue), type(line.margin)) == (int, float), model
+    assert _figure(line.margin * 2) is None
+  array = np.array([revenue, prior["revenue"]])
+  assert array.dtype == np.int64 and type(array[0]) is np.int64
+  assert np.array([margin, prior["margin"]]).dtype == np.float64
+  frame = pd.DataFrame(list(_income()["data"]))
+  assert str(frame["revenue"].dtype) == "int64" and str(frame["margin"].dtype) == "float64"
+  assert frame["revenue"].sum() == 3134459000 + 2856128000
+  assert _figure(frame["margin"].iloc[0]) is None
+
+
+def test_a_remembered_number_passed_as_a_tool_argument_arrives_as_the_plain_json_number(
+  numeric_series: None,
+) -> None:
+  async def run() -> None:
+    session, _bundle, mcp, dispatcher = _numeric_setup()
+    try:
+      result, error = await _run_cell(dispatcher, f'''
+        cpi = hank.call({FRED_SERIES!r}, series_id="CPIAUCSL")
+        limit = cpi["observations"][0]["value"] // 50
+        hank.call({GET_FILINGS!r}, cik="0000320193", limit=limit, ratio=limit / 4)
+        print(type(limit).__name__, limit)
+      ''')
+      assert error is None, error
+      assert result["return_code"] == 0, result["stderr"]
+      assert result["stdout"] == "int 2\n"
+      name, arguments = mcp.calls[-1]
+      assert name == GET_FILINGS and arguments == {"cik": "0000320193", "limit": 2, "ratio": 0.5}
+      assert type(arguments["limit"]) is int and type(arguments["ratio"]) is float
+    finally:
+      await cleanup_code_execution(session)
+
+  asyncio.run(run())
+
+
+def _written_figures(text: str) -> list[tuple[str, str]]:
+  client._HANK_FIGURES.written(text)
+  figures, _more = client._HANK_FIGURES.end()
+  return [(figure["text"], figure["expression"]) for figure in figures]
+
+
+def test_percent_formatting_notes_each_number_it_formats_and_returns_the_operator_text() -> None:
+  first, prior = _income()["data"]
+  a, b, margin = first["revenue"], prior["revenue"], first["margin"]
+  cases = [
+    ("%.2f%%", (a / b - 1) * 100, "9.75%", [("9.75", "(a / b - 1) * 100")]),
+    ("%5d|%e|%-8.3g|%+.1f", (a // 1000, margin / 3, margin * 7, -margin),
+     "3134459|1.822333e-01|3.83    |-0.5",
+     [("3134459", "a // 1000"), ("1.822333e-01", "a / 3"), ("3.83", "a * 7"), ("-0.5", "-a")]),
+    ("%(m).1f and %(n)d", {"m": margin * 100, "n": a - b}, "54.7 and 278331000",
+     [("54.7", "a * 100"), ("278331000", "a - b")]),
+    ("%*.*f", (8, 3, a / b), "   1.097", [("1.097", "a / b")]),
+    ("%s / %r", (a / b, b / a), f"{3134459000 / 2856128000} / {2856128000 / 3134459000!r}",
+     [(str(3134459000 / 2856128000), "a / b"), (repr(2856128000 / 3134459000), "a / b")]),
+    ("%.1f", margin, "0.5", []),
+  ]
+  for template, values, text, figures in cases:
+    client._HANK_FIGURES.begin()
+    assert client._hank_percent(template, values) == template % values == text
+    assert _written_figures(text) == figures, template
+  client._HANK_FIGURES.begin()
+  with pytest.raises(TypeError) as raised:
+    client._hank_percent("%d %d", (a / b,))
+  with pytest.raises(TypeError) as plain:
+    "%d %d" % (1.5,)
+  assert str(raised.value) == str(plain.value)
+  assert client._HANK_FIGURES.end() == ([], 0)

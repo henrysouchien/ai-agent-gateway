@@ -1,9 +1,7 @@
-import asyncio
 import os
-import time
 from pathlib import Path
 
-from agent_gateway import AgentRunner, ApprovalDecision, AuthManager, ChatRuntime, GatewayServerConfig, GatewaySession, McpClientManager, ToolDispatcher, ToolResult, create_gateway_app
+from agent_gateway import AgentRunner, AuthManager, ChatRuntime, GatewayServerConfig, GatewaySession, McpClientManager, ToolDispatcher, ToolResult, create_gateway_app
 from hank_model_transport.providers import AnthropicProvider
 from model_authority.binding import CredentialHandle
 from model_authority.current import INITIAL_MODEL_REGISTRY, INITIAL_MODEL_SELECTION_POLICY, RATE_TABLES
@@ -83,43 +81,6 @@ def write_note_tool_def() -> dict[str, object]:
   }
 
 
-def make_request_approval(session, event_log):
-  async def request_approval(payload):
-    approval_queue = asyncio.Queue(maxsize=1)
-    session.pending_tools[payload.tool_call_id] = {
-      "nonce": payload.nonce,
-      "requested_at": int(time.time()),
-      "status": "approval_pending",
-      "tool_name": payload.tool_name,
-      "resolved_qualifier": payload.resolved_qualifier,
-    }
-    session.approval_queues[payload.tool_call_id] = approval_queue
-
-    event_log.append(
-      {
-        "type": "tool_approval_request",
-        "tool_call_id": payload.tool_call_id,
-        "nonce": payload.nonce,
-        "tool_name": payload.tool_name,
-        "tool_input": payload.tool_input,
-        "resolved_qualifier": payload.resolved_qualifier,
-      }
-    )
-
-    try:
-      approval = await approval_queue.get()
-    finally:
-      session.pending_tools.pop(payload.tool_call_id, None)
-      session.approval_queues.pop(payload.tool_call_id, None)
-
-    return ApprovalDecision(
-      approved=bool(approval.get("approved")),
-      allow_tool_type=bool(approval.get("allow_tool_type")),
-    )
-
-  return request_approval
-
-
 provider = AnthropicProvider()
 rate_table = RATE_TABLES["anthropic"]
 mcp_client = McpClientManager(config_path=None)
@@ -170,7 +131,7 @@ async def build_chat_runtime(
       mcp_client=mcp_client,
       local_tool_handlers=LOCAL_HANDLERS,
       needs_approval=lambda tool_name, _tool_input, _qualifier: tool_name == "write_note",
-      request_approval=make_request_approval(session, event_log),
+      approval_route=session.approval_route,
       event_log=event_log,
       session_id=session_id,
       run_context=RunContext(

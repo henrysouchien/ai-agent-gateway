@@ -133,7 +133,7 @@ def test_model_writer_with_artifact_only_contract_compiles_proposal_authority() 
   } == {"artifact.propose/v1", "corpus.read/v1"}
 
 
-def test_semantic_route_compiles_exact_read_only_tool_grant(owner_session_host_policy) -> None:
+def test_semantic_route_compiles_declared_tools_without_a_workspace_effect_ceiling(owner_session_host_policy) -> None:
   owner_session_host_policy.get_read_capability = lambda name, _server: (
     "web.read/v1" if name == "web_search" else None
   )
@@ -153,10 +153,11 @@ def test_semantic_route_compiles_exact_read_only_tool_grant(owner_session_host_p
   )
 
   assert isinstance(authority, ResolvedAuthority)
-  assert granted_tool_ids(authority) == frozenset({"file_read", "web_search"})
-  assert [item.effect for item in authority.grant.tools] == ["read", "read"]
+  assert granted_tool_ids(authority) == frozenset({"file_read", "web_search", "write_record"})
+  assert [item.effect for item in authority.grant.tools] == ["read", "read", "write"]
   assert derive_dispatcher_allowlist(authority) == {
     "web": frozenset({"web_search"}),
+    "records": frozenset({"write_record"}),
   }
   # Granular, not one coarse row: the workspace corpus and the open web are
   # separate declared domains bound to separate routes (B-8).
@@ -480,3 +481,27 @@ def test_essential_route_ids_follow_the_callers_exposed_names() -> None:
 
   assert isinstance(authority, ResolvedAuthority)
   assert granted_tool_ids(authority) == frozenset({"file_read", "write_record"})
+
+
+@pytest.mark.parametrize(
+  ("effect", "granted"),
+  [("portfolio_config", True), ("irreversible", False)],
+)
+def test_child_grants_portfolio_configuration_but_not_money_tools(
+  owner_session_host_policy, effect, granted,
+) -> None:
+  owner_session_host_policy.get_tool_class = lambda _server, _tool: effect
+  operation = _operation().model_copy(update={"required_capabilities": ()})
+  authority = admit_operation_tools(
+    operation,
+    grant_id="grant:portfolio",
+    operation_tool_ids=("write_record",),
+    definitions=({"name": "write_record"},),
+    local_tool_handlers={},
+    mcp_client=_Mcp(),
+  )
+
+  assert isinstance(authority, ResolvedAuthority)
+  assert ("write_record" in granted_tool_ids(authority)) is granted
+  if granted:
+    assert authority.grant.tools[0].effect == "write"

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import html
+import inspect
 import json
 import os
 import tempfile
@@ -13,7 +15,12 @@ from typing import AbstractSet, Any, Callable, Dict, List, Optional
 from agent_workflow_contracts.models import AdmittedTenant
 from ..agent_telemetry import make_prepare_env_with_agent_telemetry
 from ..runner import ToolResultContext
-from ..secret_boundary import SecretBoundary, sanitization_failure_tool_input, sanitize_boundary_value
+from ..secret_boundary import (
+  SecretBoundary,
+  sanitization_failure_tool_input,
+  sanitize_boundary_value,
+  sanitize_tool_event,
+)
 from ..session import GatewaySession, session_owner_user_id
 from ..task_registry import TASK_NOTIFICATION_INLINE_PAYLOAD_MAX_BYTES, TaskState
 from ..tool_dispatch_classification import (
@@ -21,6 +28,10 @@ from ..tool_dispatch_classification import (
 )
 from ..tool_dispatcher import ApprovalKeyQualifier, LocalToolHandler
 from ..tool_policy_registry import PreparedToolCall, ToolInputPreparationError
+from ..tool_result_compaction import (
+  project_tool_call_complete_for_stream,
+  truncate_model_tool_result_content,
+)
 from ._backends import DockerBackend, ExecutionBackend
 from ._backends._kernel import KernelBackend, KernelState
 from ._config import CodeExecutionConfig
@@ -32,7 +43,11 @@ from ._helpers import (
 )
 from ._hooks import strip_code_execute_base64_content, strip_code_execute_base64_hook
 from ._provenance import AGENT_CODE_EXECUTE_WORK_DIR_ENV, collect_native_computations
-from ._tool_defs import CODE_EXECUTE_TOOL_NAME, make_code_execute_tool_def
+from ._tool_defs import (
+  CODE_EXECUTE_TOOL_NAME,
+  CODE_JOB_COMPLETE_EVENT_TYPE,
+  make_code_execute_tool_def,
+)
 
 
 @dataclass
@@ -109,12 +124,49 @@ def _code_job_model_result(runner: Any, task_id: str, result: Dict[str, Any]) ->
       json.dumps(runner._annotate_result(result, tool_name="code_execute"), default=str),
     )
   )
+  max_chars = TASK_NOTIFICATION_INLINE_PAYLOAD_MAX_BYTES
   live_entry, _ = runner._compact_model_tool_result_entry(
     {"type": "tool_result", "tool_use_id": task_id, "content": content},
     tool_name="code_execute",
-    max_chars=TASK_NOTIFICATION_INLINE_PAYLOAD_MAX_BYTES,
+    max_chars=max_chars,
   )
-  return json.loads(live_entry["content"])
+  model_result = json.loads(live_entry["content"])
+  spill_attempted = len(content) > max_chars
+  for attempt in range(1, 8):
+    try:
+      payload_json = json.dumps(
+        model_result, ensure_ascii=False, allow_nan=False, separators=(",", ":"), sort_keys=True,
+      )
+      size = len(html.escape(payload_json).encode("utf-8"))
+    except (TypeError, ValueError, RecursionError, UnicodeEncodeError):
+      # The registry owns the measure and its failure names (non_json_payload,
+      # non_utf8_payload); a result it cannot measure is delivered to it as is.
+      return model_result
+    if size <= TASK_NOTIFICATION_INLINE_PAYLOAD_MAX_BYTES:
+      return model_result
+    max_chars = (
+      max(1024, int(max_chars * TASK_NOTIFICATION_INLINE_PAYLOAD_MAX_BYTES / size * 0.9))
+      if attempt < 7 else 1024
+    )
+    if not spill_attempted:
+      live_entry, _ = runner._compact_model_tool_result_entry(
+        {"type": "tool_result", "tool_use_id": task_id, "content": content},
+        tool_name="code_execute",
+        max_chars=max_chars,
+      )
+      compacted_content = live_entry["content"]
+      spill_attempted = len(content) > max_chars
+    else:
+      # Recut the redacted source with the same pointer, without publishing it again.
+      compacted_content, _ = truncate_model_tool_result_content(
+        content,
+        tool_name="code_execute",
+        max_chars=max_chars,
+        spill_ref=model_result.get("spill_ref"),
+        spill_summary=model_result.get("spill_summary"),
+      )
+    model_result = json.loads(compacted_content)
+  return model_result
 
 
 def _code_job_result_context(
@@ -384,7 +436,7 @@ def build_code_execution(
       if error is not None:
         return None, error
       assert timeout_ms is not None
-      _, error = _host_wait_ms_input(tool_input, cfg)
+      host_wait_ms, error = _host_wait_ms_input(tool_input, cfg)
       if error is not None:
         return None, error
       runner = _cached_job_runner()
@@ -407,7 +459,7 @@ def build_code_execution(
         # The registry owns this job's lifetime: its kill cancels this
         # coroutine, which stops the process and closes the cell.
         cell = frame_reader.open_cell(
-          outer_call_id, abort_event=None, active=False, tool_ctx=tool_ctx,
+          outer_call_id, abort_event=None, active=False, tool_ctx=tool_ctx, host_wait_ms=host_wait_ms,
         )
         cell.job = (runner, task_id)
         try:
@@ -441,25 +493,55 @@ def build_code_execution(
         finally:
           await cell.aclose()
         result.update(identity)
+        if result.get("return_code") == 0 and not result.get("error"):
+          cell.note_typed_copies(code, result)
         result.update(cell.summary())
         collect_native_computations(result)
         result = _redact_execution_output(result, job_redact)
-        cell_result.append(result)
-        return _code_job_model_result(runner, task_id, result), None
-
-      async def _on_code_job_complete(entry: Any) -> None:
-        # A completed cell's result settles and reaches `on_tool_result` as a
-        # foreground cell's does, under the call that launched it.
-        if entry.state != TaskState.COMPLETED or not cell_result:
-          return
+        model_result = _code_job_model_result(runner, task_id, result)
+        duration_ms = int((time.time() - launched_at) * 1000)
+        boundary = getattr(runner, "_secret_boundary", None)
+        job_complete_event = {
+          "type": CODE_JOB_COMPLETE_EVENT_TYPE,
+          "tool_call_id": task_id,
+          "outer_call_id": outer_call_id,
+          "tool_name": CODE_EXECUTE_TOOL_NAME,
+          "result": result,
+          "duration_ms": duration_ms,
+        }
+        sanitized_job_event = sanitize_tool_event(
+          job_complete_event,
+          sink="tool_complete",
+          boundary=boundary,
+        )
+        streamed_job_event = project_tool_call_complete_for_stream(
+          sanitized_job_event,
+          result_entry={"type": "tool_result", "tool_use_id": task_id, "content": ""},
+          live_entry={"type": "tool_result", "tool_use_id": task_id, "content": ""},
+        )
+        append_durable = getattr(runner, "_append_durable_event", None)
+        if callable(append_durable):
+          append_result = append_durable(sanitized_job_event)
+          if inspect.isawaitable(append_result):
+            await append_result
+        append_stream = getattr(runner, "_append", None)
+        if callable(append_stream):
+          append_stream(streamed_job_event)
         await runner._call_on_tool_result(_code_job_result_context(
           runner,
           prepared_call=prepared_call,
-          result=cell_result[0],
-          model_result=entry.result,
+          result=result,
+          model_result=model_result,
           tool_call_id=outer_call_id,
-          duration_ms=int((time.time() - launched_at) * 1000),
+          duration_ms=duration_ms,
         ))
+        cell_result.append(result)
+        return model_result, None
+
+      async def _on_code_job_complete(entry: Any) -> None:
+        # Already delivered synchronously before `_run_code_job` returned.
+        _ = entry
+        return
 
       launched, error = await runner._register_background_task(
         tool_input=dict(tool_input),
@@ -500,11 +582,14 @@ def build_code_execution(
         }
       )
 
+    # An invalid operand is refused by `code_execute`'s own input parse below.
+    host_wait_ms, _ = _host_wait_ms_input(tool_input, per_call_config)
     cell = frame_reader.open_cell(
       outer_call_id,
       abort_event=getattr(tool_ctx, "abort_event", None),
       active=False,
       tool_ctx=tool_ctx,
+      host_wait_ms=host_wait_ms,
     )
     try:
       result, error = await code_execute(
@@ -518,6 +603,9 @@ def build_code_execution(
     finally:
       await cell.aclose()
     if result is not None:
+      raw_code = tool_input.get("code")
+      if isinstance(raw_code, str) and result.get("return_code") == 0 and not result.get("error"):
+        cell.note_typed_copies(raw_code, result)
       result.update(_backend_identity())
       result.update(cell.summary())
       collect_native_computations(result)

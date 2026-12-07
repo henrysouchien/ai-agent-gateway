@@ -3,6 +3,29 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Callable, Dict, Literal
 
+# Nested host/MCP calls default to unbounded wait (matching top-level MCP's
+# read_timeout_seconds=None). Pure Python compute loops remain bounded by
+# CodeExecutionConfig.default_timeout_ms (30s). A caller or config can still
+# supply an explicit positive host_wait_ms / timeout_ms / timeout bound.
+DEFAULT_CALL_HOST_WAIT_MS: int | None = None
+
+
+def configured_host_wait_ms(configured: int | None) -> int | None:
+  """A positive configured cell default, or None when unbounded default applies.
+
+  ``0`` and a negative value are not bounds. A caller-supplied non-positive
+  operand is refused at the `code_execute` input parse, not replaced here.
+  """
+  if isinstance(configured, bool) or not isinstance(configured, int) or configured < 1:
+    return None
+  return configured
+
+
+def effective_default_host_wait_ms(configured: int | None) -> int | None:
+  """The bound the tool description states: positive int, or None (unbounded). Never ``0``."""
+  resolved = configured_host_wait_ms(configured)
+  return resolved if resolved is not None else DEFAULT_CALL_HOST_WAIT_MS
+
 
 @dataclass
 class CodeExecutionConfig:
@@ -36,8 +59,12 @@ class CodeExecutionConfig:
   max_images: int = 5
   max_image_base64_bytes: int = 500 * 1024
   default_timeout_ms: int = 30_000
-  # Recorded beside the measured host wait on a result; never armed as a wait,
-  # interrupt or refusal. `default_timeout_ms` bounds compute only.
+  # Each nested host/MCP call's wall bound when its own input declares none.
+  # None, ``0`` and a negative value are not bounds: the call owner applies
+  # `DEFAULT_CALL_HOST_WAIT_MS` (`effective_default_host_wait_ms`). A
+  # caller-supplied non-positive `host_wait_ms` is refused at input parse.
+  # Recorded beside the measured host wait on a result. It never counts
+  # against `default_timeout_ms`, which bounds compute only.
   default_host_wait_ms: int | None = None
   # Bounds the interpreter's boot: the cell frame's write to the runner's
   # `started` frame, outside `default_timeout_ms`. A session's first cell waits

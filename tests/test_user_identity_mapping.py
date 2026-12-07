@@ -9,13 +9,20 @@ from agent_gateway.user_identity_mapping import (
   RunOwnerUnresolved,
   StorageIdentity,
   StorageIdentityFinding,
+  gateway_user_key_entries,
   parse_storage_identity,
+  placed_own_key_rows,
+  placed_relay_key_row,
   risk_user_id_for,
 )
 from hank_model_transport.user_runtime_credentials import (
+  ALLOWED_PER_USER_CHANNELS,
   USER_RUNTIME_CREDENTIALS_FILE_ENV,
   DeskReplica,
   UserRuntimeIdentity,
+  bundle_to_json,
+  derive_runtime_channel_key,
+  load_user_runtime_credentials,
   mint_user_runtime_credentials,
   write_user_runtime_credentials,
 )
@@ -45,17 +52,85 @@ def _bundle_environ(
   email: str = "henry@example.com",
   risk_user_id: int = 1,
   storage_id: str = "desk-1",
+  channel: str = "excel",
 ) -> dict[str, str]:
   path = tmp_path / "bundle.json"
   bundle = mint_user_runtime_credentials(
     org_claim_key="org-secret",
     storage_id=storage_id,
     generation=1,
-    identity=UserRuntimeIdentity("henry-key", "excel", slug, email, risk_user_id, "owner", ()),
+    identity=UserRuntimeIdentity(slug, email, risk_user_id, "owner", (), kind="web_only" if channel == "web" else "roster"),
     desk=DeskReplica("file:///replica", None, None, None, None),
   )
   write_user_runtime_credentials(bundle, path)
   return {USER_RUNTIME_CREDENTIALS_FILE_ENV: str(path)}
+
+
+def test_a_placed_runtime_has_one_mcp_row_for_its_children(tmp_path: Path) -> None:
+  env = _bundle_environ(tmp_path, channel="cli")
+  before_env = dict(env)
+  bundle_path = Path(env[USER_RUNTIME_CREDENTIALS_FILE_ENV])
+  before_bytes = bundle_path.read_bytes()
+  (row,) = gateway_user_key_entries("mcp", environ=env, run_role="owner", run_capabilities=())
+  assert (row["slug"], row["email"], row["risk_user_id"], row["role"]) == ("henry", "henry@example.com", 1, "owner")
+  assert row["channel"] == "mcp"
+  assert "holder" not in row
+  assert row["key"] != "henry-key"
+  assert gateway_user_key_entries("mcp", environ=env, run_role="owner", run_capabilities=())[0]["key"] == row["key"]
+  bundle = load_user_runtime_credentials(env)
+  assert bundle is not None
+  # Every key channel is one own row, under the key derived for it from the placement secret: one
+  # runtime serves all of a user's channels, and holds no raw user key.
+  (own,) = gateway_user_key_entries("cli", environ=env)
+  assert own["key"] == derive_runtime_channel_key(bundle.placement_secret, "cli")
+  (excel,) = gateway_user_key_entries("excel", environ=env)
+  assert excel["key"] == derive_runtime_channel_key(bundle.placement_secret, "excel") != own["key"]
+  assert gateway_user_key_entries("web", environ=env) == []
+  both = gateway_user_key_entries(environ=env)
+  assert [entry["channel"] for entry in both] == ["mcp", *sorted(ALLOWED_PER_USER_CHANNELS)]
+  assert len({entry["key"] for entry in both}) == len(both)
+  assert all("kind" not in entry and "web_key" not in entry for entry in both)
+  # The key lives in this process only.
+  assert env == before_env
+  assert bundle_path.read_bytes() == before_bytes
+  assert row["key"] not in json.dumps(bundle_to_json(bundle))
+  row["key"] = "mutated"
+  assert gateway_user_key_entries("mcp", environ=env, run_role="owner", run_capabilities=())[0]["key"] != "mutated"
+
+
+@pytest.mark.parametrize("channel", ["web", "mcp"])
+def test_web_and_mcp_bundles_hold_one_mcp_row_that_is_not_the_bundle_key(
+  tmp_path: Path, channel: str,
+) -> None:
+  env = _bundle_environ(tmp_path, channel=channel)
+  (row,) = gateway_user_key_entries("mcp", environ=env, run_role="owner", run_capabilities=())
+  assert row["channel"] == "mcp"
+  assert row["key"] != "henry-key"
+  assert "kind" not in row
+
+
+def test_a_web_only_placement_holds_no_key_row_of_its_own_and_no_relay_row(tmp_path: Path) -> None:
+  env = _bundle_environ(tmp_path, slug="1", channel="web")
+  bundle = load_user_runtime_credentials(env)
+  assert bundle is not None and bundle.user.kind == "web_only"
+  assert placed_own_key_rows(bundle) == []
+  assert placed_relay_key_row(bundle) is None
+  assert [entry["channel"] for entry in gateway_user_key_entries(environ=env)] == ["mcp"]
+
+
+def test_a_roster_placement_holds_a_relay_row_and_every_key_channel(tmp_path: Path) -> None:
+  env = _bundle_environ(tmp_path, channel="cli")
+  bundle = load_user_runtime_credentials(env)
+  assert bundle is not None and bundle.user.kind == "roster"
+  assert [row["channel"] for row in placed_own_key_rows(bundle)] == sorted(ALLOWED_PER_USER_CHANNELS)
+  relay = placed_relay_key_row(bundle)
+  assert relay is not None and relay["channel"] == "relay"
+
+
+def test_the_children_row_does_not_change_what_an_identifier_resolves_to(tmp_path: Path) -> None:
+  env = _bundle_environ(tmp_path, channel="cli", risk_user_id=9, storage_id="desk-9")
+  assert risk_user_id_for("henry", environ=env) == 9
+  assert risk_user_id_for("henry@example.com", environ=env) == 9
 
 
 @pytest.mark.parametrize(

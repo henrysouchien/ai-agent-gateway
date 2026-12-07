@@ -17,6 +17,7 @@ from agent_gateway.approval_route import ControlPlaneApprovalRoute
 from agent_gateway.approval_store import SQLiteApprovalStore
 from agent_gateway.single_user_policy import SingleUserApprovalPolicy
 from agent_gateway.autonomous_runner import AutonomousAdmissionClosed, AutonomousRegistry
+from agent_gateway.launch_facts import LaunchFacts
 from agent_gateway.autonomous_runner_state import AutonomousTask
 from model_authority.bind import CapabilityBind
 from model_authority.current import INITIAL_MODEL_REGISTRY, INITIAL_MODEL_SELECTION_POLICY
@@ -156,6 +157,7 @@ def test_schedule_scan_parses_directory_owner_before_opening_store(
       api_dir=tmp_path / "api", log_dir=tmp_path / "logs",
     ),
     poll_interval_seconds=0,
+    approval_store=None,  # scan-only test: `_existing_stores()` never fires a schedule
   )
 
   assert runner._existing_stores() == []
@@ -1256,7 +1258,8 @@ def test_web_agent_run_schedule_crud_is_safe_and_owner_scoped(fake_schedule_back
         )
         manifest = write_v6_manifest(
           fake_schedule_backends["tmp_path"] / "fake-registry",
-          "bg_run_now",
+          "bg_0",
+          control_run_id="bg_run_now",
           mode=str(kwargs["mode"]),
           task=kwargs.get("task"),
           skill=kwargs.get("skill"),
@@ -1266,9 +1269,9 @@ def test_web_agent_run_schedule_crud_is_safe_and_owner_scoped(fake_schedule_back
           capability_bind=capability_bind.to_json(),
         )
         task = AutonomousTask(
-          task_id="bg_run_now",
+          task_id="bg_0",
           control_run_id="bg_run_now",
-          session_id="bg_run_now",
+          session_id="bg_0",
           channel_id=manifest["channel_id"],
           user_id=str(kwargs["user_id"]),
           user_email=kwargs.get("user_email"),
@@ -1323,6 +1326,10 @@ def test_web_agent_run_schedule_crud_is_safe_and_owner_scoped(fake_schedule_back
     assert run_now_payload["run"]["run_id"] == "bg_run_now"
     assert run_now_payload["run"]["schedule_id"] == schedule_id
     assert run_now_payload["run"]["schedule_name"] == "weekday-nvda-earnings-watch"
+    # The gateway's approval store answers for the new run: no asks, not unknown.
+    run_now_completion = run_now_payload["run"]["completion"]
+    assert run_now_completion["pending_approval"] == {"count": 0, "refs": []}
+    assert "pending_approval:unavailable" not in run_now_completion["unknown"]
     assert fake_registry.user_event_bus is not None
     assert fake_registry.starts[0] == {
       "parent": app.state.auth.session_store.get_session(alice["session_id"]).admitted_job_context,
@@ -1342,8 +1349,11 @@ def test_web_agent_run_schedule_crud_is_safe_and_owner_scoped(fake_schedule_back
       "user_aliases": ["alice"],
       "identity_status": "legacy_user_id_fallback",
       "dispatch_scope": None,
+      "launch_facts": LaunchFacts(ticker="NVDA"),
       "schedule_id": schedule_id,
       "schedule_name": "weekday-nvda-earnings-watch",
+      "tool_rules": None,
+      "launch_cause": schedules_module.LaunchCause.direct(),
     }
     after_run_now = client.get(f"/api/control/schedules/{schedule_id}", headers=alice_headers)
     assert after_run_now.status_code == 200, after_run_now.text
@@ -1613,44 +1623,54 @@ def test_agent_run_schedule_store_claims_due_records_until_stale(tmp_path: Path)
   now = datetime(2026, 1, 1, 0, 0, tzinfo=timezone.utc)
 
   assert [item["schedule_id"] for item in store.due_records(now=now)] == ["sched_due"]
-  claimed = store.claim_due_record(
-    "sched_due", claim_id="claim_1", now=now
+  claimed = store.claim_occurrence(
+    "sched_due", "claim_1", now=now
   )
-  assert claimed is not None
-  assert claimed["running_claim_id"] == "claim_1"
-  not_claimed = store.claim_due_record(
-    "sched_due", claim_id="claim_2", now=now
+  assert isinstance(claimed, schedules_module.Claimed)
+  assert claimed.record["timer_occurrence"]["claim_id"] == "claim_1"
+  not_claimed = store.claim_occurrence(
+    "sched_due", "claim_2", now=now
   )
-  assert not_claimed is None
+  assert isinstance(not_claimed, schedules_module.NotClaimable)
   assert store.due_records(now=now) == []
 
   stale_now = now + timedelta(minutes=16)
-  reclaimed = store.claim_due_record(
-    "sched_due", claim_id="claim_2", now=stale_now
+  reclaimed = store.takeover_claim(
+    "sched_due",
+    claimed.due_at,
+    old_token="claim_1",
+    new_token="claim_2",
+    now=stale_now,
   )
-  assert reclaimed is not None
-  assert reclaimed["running_claim_id"] == "claim_2"
-  assert (
-    store.record_fire_result(
+  assert isinstance(reclaimed, schedules_module.Claimed)
+  assert reclaimed.record["timer_occurrence"]["claim_id"] == "claim_2"
+  assert isinstance(
+    store.settle_occurrence(
       "sched_due",
+      claimed.due_at,
+      "claim_1",
+      event="launch_delivered",
       run_id="bg_stale",
       status_text="started",
-      fired_at=stale_now,
-      claim_id="claim_1",
-    )
-    is None
+      settled_at=stale_now,
+    ),
+    schedules_module.OccurrenceLost,
   )
-  stored = store.record_fire_result(
+  settled = store.settle_occurrence(
     "sched_due",
+    claimed.due_at,
+    "claim_2",
+    event="launch_delivered",
     run_id="bg_2",
     status_text="started",
-    fired_at=stale_now,
-    claim_id="claim_2",
+    settled_at=stale_now,
   )
-  assert stored is not None
-  assert stored["last_run_id"] == "bg_2"
-  assert "running_claim_id" not in stored
-  assert "running_claimed_at" not in stored
+  assert isinstance(settled, schedules_module.OccurrenceApplied)
+  assert settled.record is not None
+  assert settled.record["last_run_id"] == "bg_2"
+  assert settled.record["timer_occurrence"]["phase"] == "launched"
+  assert "running_claim_id" not in settled.record
+  assert "running_claimed_at" not in settled.record
 
 
 def test_per_user_schedule_files_are_isolated_and_one_tick_fires_both_owners(
@@ -1913,6 +1933,7 @@ def test_retired_global_schedule_file_is_never_read(
   runner = schedules_module.AgentRunScheduleRunner(
     autonomous_registry=registry,
     poll_interval_seconds=0,
+    approval_store=None,  # scan-only test: `_existing_stores()` never fires a schedule
   )
   assert runner._existing_stores() == []
 
@@ -2001,12 +2022,14 @@ def test_agent_run_schedule_runner_starts_due_autonomous_run_with_owner_identity
     autonomous_registry=registry,
     user_event_bus_factory=lambda: "bus",
     poll_interval_seconds=0,
+    approval_store=SQLiteApprovalStore(tmp_path / "schedule-approvals.sqlite3"),
   )
 
   results = asyncio.run(runner.fire_due(now=datetime(2026, 1, 1, 0, 0, tzinfo=timezone.utc)))
 
   assert results == [{"schedule_id": "sched_due", "status": "started", "run_id": "bg_1"}]
   assert registry.user_event_bus == "bus"
+  assert "control_run_id" not in registry.starts[0]
   assert registry.starts == [
     {
       "parent": registry.starts[0]["parent"],
@@ -2026,8 +2049,13 @@ def test_agent_run_schedule_runner_starts_due_autonomous_run_with_owner_identity
       "user_aliases": ["alice-owner", "alice"],
       "identity_status": "risk_user_id_authoritative",
       "dispatch_scope": dispatch_scope,
+      "launch_facts": LaunchFacts(dispatch_scope=dispatch_scope),
       "schedule_id": "sched_due",
       "schedule_name": "daily-review",
+      "tool_rules": None,
+      "launch_cause": schedules_module.LaunchCause.schedule_occurrence(
+        "sched_due", "2026-01-01T00:00:00Z",
+      ),
     }
   ]
   stored = store.get_for_owner("alice-owner", "sched_due")
@@ -2104,6 +2132,7 @@ def test_agent_run_schedule_runner_leaves_the_profile_class_to_the_runner(
     users_root=tmp_path / "users",
     autonomous_registry=registry,
     poll_interval_seconds=0,
+    approval_store=SQLiteApprovalStore(tmp_path / "schedule-approvals.sqlite3"),
   )
 
   if entry == "run_now":
@@ -2206,3 +2235,30 @@ def test_owner_agent_schedule_crud_survives_jobs_outage(fake_schedule_backends) 
     assert deleted.status_code == 200, deleted.text
     assert deleted.json()["deleted"] is True
     assert schedules_module.schedule_store_for("alice").get_for_owner("alice", schedule["schedule_id"]) is None
+
+
+def test_agent_schedule_rejects_unknown_profile_with_422(fake_schedule_backends) -> None:
+  app = create_gateway_app(
+    GatewayServerConfig(
+      jwt_secret="schedules-pr6-test-secret-0123456789",
+      valid_api_keys={API_KEY},
+      tenant_id="test-product",
+      model_registry=INITIAL_MODEL_REGISTRY,
+      model_selection_policy=INITIAL_MODEL_SELECTION_POLICY,
+      build_chat_runtime=lambda *args, **kwargs: None,  # type: ignore[arg-type]
+      operator_schedule_backend=fake_schedule_backends["backend"],
+      identity_resolver=fake_identity_resolver,
+      mcp_user_key_lookup=fake_mcp_user_key_lookup,
+      control_profile_names_provider=lambda: ("analyst", "advisor"),
+      control_profile_loader=lambda name: types.SimpleNamespace(
+        name=name, channel_context="excel", supports_autonomous_execution=True,
+      ),
+    )
+  )
+  payload = _agent_run_schedule_payload()
+  payload["dispatch"]["profile"] = "no_such_profile_probe"
+  with TestClient(app) as client:
+    headers = _headers(_control_session(client, "alice", role="owner"))
+    response = client.post("/api/control/schedules", headers=headers, json=payload)
+    assert response.status_code == 422, response.text
+    assert "Unknown profile" in response.json()["detail"]

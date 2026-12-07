@@ -4,6 +4,7 @@ import json
 from typing import Any, Dict
 
 from ..runner import ToolResultContext
+from ..tool_dispatch_declarations import canonical_dispatch_tool_name
 
 
 def _load_result_payload(content: Any) -> Dict[str, Any] | None:
@@ -20,18 +21,24 @@ def strip_code_execute_base64_content(content: str) -> str:
   """The model-visible form of one serialized `code_execute` result.
 
   Image bytes become `[image: <name>]` placeholders. Native `computations`,
-  `sources`, `nested_calls` and the `stdout_tail`/`stderr_tail` duplicates of
-  the single stdout/stderr copy are dropped, as are empty `displays`/`images`,
-  and a null `error`; `spill` refs are kept. Content that
-  is not a result object is returned unchanged. A foreground cell's result
-  entry and a background cell's job result both pass through here.
+  `sources`, `nested_calls`, published `derived` rows, declared `figures`
+  (and `figures_more`) and the `stdout_tail`/`stderr_tail` duplicates of the
+  single stdout/stderr copy are dropped: they stay on the host's cell record,
+  and the citation hook's text block carries what of them the model reads.
+  Empty `displays`/`images` and a null `error` are dropped too; `spill` refs
+  are kept. Content that is not a result object is returned unchanged. A
+  foreground cell's result entry and a background cell's job result both pass
+  through here.
   """
   result = _load_result_payload(content)
   if result is None:
     return content
 
   updated = False
-  for key in ("computations", "sources", "nested_calls", "stdout_tail", "stderr_tail", "kernel_locals"):
+  for key in (
+    "computations", "sources", "_source_raw_items", "nested_calls", "derived", "figures", "figures_more",
+    "typed_copies", "stdout_tail", "stderr_tail", "kernel_locals",
+  ):
     if key in result:
       result.pop(key, None)
       updated = True
@@ -78,7 +85,11 @@ def strip_code_execute_base64_hook(ctx: ToolResultContext) -> None:
   Use this in `on_tool_result` pipelines when you want tool results to stay
   readable in logs or downstream model messages.
   """
-  if ctx.tool_name != "code_execute" or ctx.result_entry is None or ctx.error is not None:
+  if (
+    canonical_dispatch_tool_name(ctx.tool_name) != "code_execute"
+    or ctx.result_entry is None
+    or ctx.error is not None
+  ):
     return
   content = ctx.result_entry.get("content")
   if not isinstance(content, str):

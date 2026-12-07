@@ -594,8 +594,8 @@ def test_terminal_result_projection_reads_one_successful_appended_event() -> Non
   }
 
 
-def test_terminal_result_projection_rejects_multiple_successes() -> None:
-  event = {
+def test_terminal_result_projection_accepts_last_success() -> None:
+  first = {
     "type": "tool_call_complete",
     "tool_name": "fms_propose_demo",
     "result": {"status": "staged", "proposal_id": "proposal-1"},
@@ -604,11 +604,23 @@ def test_terminal_result_projection_rejects_multiple_successes() -> None:
     "error": None,
     "semantic_error": None,
   }
-  with pytest.raises(RuntimeError, match="multiple accepted terminal"):
-    skill_state.latest_successful_declared_terminal_tool_result(
-      (event, event),
-      declared_terminal_doors={"fms_propose_demo"},
-    )
+  second = {
+    "type": "tool_call_complete",
+    "tool_name": "fms_propose_demo",
+    "result": {"status": "staged", "proposal_id": "proposal-2"},
+    "dispatch": {"outcome": "ok"},
+    "is_error": False,
+    "error": None,
+    "semantic_error": None,
+  }
+  projected = skill_state.latest_successful_declared_terminal_tool_result(
+    (first, second),
+    declared_terminal_doors={"fms_propose_demo"},
+  )
+  assert projected == {
+    "tool_name": "fms_propose_demo",
+    "result": {"status": "staged", "proposal_id": "proposal-2"},
+  }
 
 def test_persist_skill_state_merges_model_state_only_for_task_success() -> None:
   async def scenario() -> None:

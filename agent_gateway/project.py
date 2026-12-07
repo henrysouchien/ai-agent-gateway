@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import importlib
 import logging
 import os
 import re
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TypedDict
@@ -10,6 +12,7 @@ from typing import Any, TypedDict
 import yaml
 from fastapi import FastAPI
 
+from .admission import AgentTypeRequired, ToolAnswerer, ToolAnswererRequired
 from .easy import create_agent
 
 DEFAULT_AGENT_CONFIG = "agent.yaml"
@@ -19,6 +22,7 @@ _NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 logger = logging.getLogger(__name__)
 _TOP_LEVEL_KEYS = {
   "name",
+  "agent_type",
   "system_prompt",
   "model_key",
   "effort",
@@ -26,6 +30,7 @@ _TOP_LEVEL_KEYS = {
   "port",
   "api_prefix",
   "skills_dir",
+  "tool_answerer",
   "skill_state_file",
   "outputs_dir",
   "mcp_servers",
@@ -38,6 +43,10 @@ _RETIRED_KEYS = frozenset({"per_turn_timeout", "provider", "model", "max_turns",
 class AgentProjectError(ValueError):
   """Raised when an agent project config or scaffold request is invalid."""
 
+
+class ToolAnswererConfigError(AgentProjectError):
+  """The YAML ``tool_answerer`` cannot be loaded; the message names the key and cause."""
+
 class _AgentModelSelection(TypedDict, total=False):
   model_key: str
   effort: str
@@ -47,6 +56,7 @@ class _AgentModelSelection(TypedDict, total=False):
 class AgentProjectConfig:
   path: Path
   name: str
+  agent_type: str | None
   system_prompt: str
   model_key: str | None
   effort: str | None
@@ -54,6 +64,7 @@ class AgentProjectConfig:
   port: int
   api_prefix: str
   skills_dir: Path | None
+  tool_answerer: str | None
   skill_state_file: Path | None
   outputs_dir: Path | None
   mcp_servers: dict[str, dict[str, Any]]
@@ -78,12 +89,11 @@ def default_agent_config_payload(
 ) -> dict[str, Any]:
   payload: dict[str, Any] = {
     "name": validate_project_name(name),
+    "agent_type": "example",
     "system_prompt": DEFAULT_SYSTEM_PROMPT,
     "host": "127.0.0.1",
     "port": 8000,
     "api_prefix": "/api",
-    "skills_dir": "skills",
-    "skill_state_file": "skill_state.json",
     "outputs_dir": "outputs",
     "mcp_servers": {},
     "code_execution": False,
@@ -102,19 +112,6 @@ def default_agent_py() -> str:
   )
 
 
-def default_skill_markdown() -> str:
-  return (
-    "---\n"
-    "name: general\n"
-    "execution_class: node.implement\n"
-    "agent_callable: true\n"
-    "agent_description: General-purpose helper skill for small delegated tasks.\n"
-    "persist_state: true\n"
-    "---\n\n"
-    "Work through the request directly. Keep the response concise and cite any assumptions.\n"
-  )
-
-
 def default_project_readme(name: str) -> str:
   return (
     f"# {name}\n\n"
@@ -123,6 +120,9 @@ def default_project_readme(name: str) -> str:
     "agent run\n"
     "```\n\n"
     "The gateway listens on the host and port configured in `agent.yaml`.\n"
+    "Skills are disabled by default. To enable them, set `skills_dir` and "
+    "`tool_answerer: module:callable` in `agent.yaml`. The callable is a zero-argument "
+    "factory returning your tool answerer; `agent run` loads it from the project directory.\n"
   )
 
 
@@ -144,7 +144,6 @@ def write_agent_project(
   files = {
     root / DEFAULT_AGENT_CONFIG: yaml.safe_dump(payload, sort_keys=False),
     root / "agent.py": default_agent_py(),
-    root / "skills" / "general.md": default_skill_markdown(),
     root / "README.md": default_project_readme(project_name),
     root / ".gitignore": "outputs/\n__pycache__/\n*.pyc\n",
   }
@@ -206,6 +205,7 @@ def load_agent_project_config(config_path: str | Path = DEFAULT_AGENT_CONFIG) ->
   return AgentProjectConfig(
     path=path,
     name=name,
+    agent_type=_optional_string(payload.get("agent_type")),
     system_prompt=_string(payload.get("system_prompt"), DEFAULT_SYSTEM_PROMPT),
     model_key=_optional_string(payload.get("model_key")),
     effort=_optional_string(payload.get("effort")),
@@ -213,6 +213,7 @@ def load_agent_project_config(config_path: str | Path = DEFAULT_AGENT_CONFIG) ->
     port=_int(payload.get("port"), 8000, key="port"),
     api_prefix=_api_prefix(_string(payload.get("api_prefix"), "/api")),
     skills_dir=_optional_path(base_dir, payload.get("skills_dir")),
+    tool_answerer=_optional_string(payload.get("tool_answerer")),
     skill_state_file=_optional_path(base_dir, payload.get("skill_state_file")),
     outputs_dir=_optional_path(base_dir, payload.get("outputs_dir")),
     mcp_servers=mcp_servers,
@@ -220,8 +221,19 @@ def load_agent_project_config(config_path: str | Path = DEFAULT_AGENT_CONFIG) ->
   )
 
 
-def create_agent_from_yaml(config_path: str | Path = DEFAULT_AGENT_CONFIG) -> FastAPI:
+def create_agent_from_yaml(
+  config_path: str | Path = DEFAULT_AGENT_CONFIG,
+  *,
+  tool_answerer: ToolAnswerer | None = None,
+) -> FastAPI:
+  """Load a project; skill-enabled applications must supply their tool authority."""
   config = load_agent_project_config(config_path)
+  if tool_answerer is None and config.tool_answerer is not None:
+    tool_answerer = _load_tool_answerer(config)
+  if config.skills_dir is not None and tool_answerer is None:
+    raise ToolAnswererRequired()
+  if config.skills_dir is not None and config.agent_type is None:
+    raise AgentTypeRequired()
   selection: _AgentModelSelection = {}
   if config.model_key is not None:
     selection["model_key"] = config.model_key
@@ -232,6 +244,8 @@ def create_agent_from_yaml(config_path: str | Path = DEFAULT_AGENT_CONFIG) -> Fa
     **selection,
     mcp_servers=config.mcp_servers or None,
     skills_dir=config.skills_dir,
+    tool_answerer=tool_answerer,
+    agent_type=config.agent_type,
     skill_state_file=config.skill_state_file,
     outputs_dir=config.outputs_dir,
     code_execution=config.code_execution,
@@ -239,8 +253,44 @@ def create_agent_from_yaml(config_path: str | Path = DEFAULT_AGENT_CONFIG) -> Fa
   )
 
 
-def create_app_from_env() -> FastAPI:
-  return create_agent_from_yaml(os.getenv(PROJECT_CONFIG_ENV, DEFAULT_AGENT_CONFIG))
+def _load_tool_answerer(config: AgentProjectConfig) -> ToolAnswerer:
+  spec = config.tool_answerer or ""
+  module_name, separator, attribute = spec.partition(":")
+  if not separator or not module_name or not attribute:
+    raise ToolAnswererConfigError(
+      f"tool_answerer {spec!r} must name a zero-argument factory as module:callable"
+    )
+  project_dir = str(config.path.resolve().parent)
+  sys.path.insert(0, project_dir)
+  try:
+    try:
+      factory = getattr(importlib.import_module(module_name), attribute)
+    except (ImportError, AttributeError) as exc:
+      raise ToolAnswererConfigError(
+        f"tool_answerer {spec!r} cannot be imported: {exc}"
+      ) from exc
+    if not callable(factory):
+      raise ToolAnswererConfigError(f"tool_answerer {spec!r} is not callable")
+    try:
+      answerer: ToolAnswerer = getattr(importlib.import_module(module_name), attribute)()
+    except Exception as exc:
+      raise ToolAnswererConfigError(
+        f"tool_answerer {spec!r} factory raised {type(exc).__name__}: {exc}"
+      ) from exc
+  finally:
+    sys.path.remove(project_dir)
+  if not callable(answerer):
+    raise ToolAnswererConfigError(
+      f"tool_answerer {spec!r} factory must return a callable answerer"
+    )
+  return answerer
+
+
+def create_app_from_env(*, tool_answerer: ToolAnswerer | None = None) -> FastAPI:
+  return create_agent_from_yaml(
+    os.getenv(PROJECT_CONFIG_ENV, DEFAULT_AGENT_CONFIG),
+    tool_answerer=tool_answerer,
+  )
 
 
 def _string(value: Any, default: str) -> str:

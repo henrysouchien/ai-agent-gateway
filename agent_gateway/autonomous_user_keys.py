@@ -14,15 +14,18 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict
 
-from hank_contracts.user_provider_keys import FailureContext, Provider, ResolveCredentialRefusal
+from hank_contracts.user_provider_keys import (
+  RESOLVE_REFUSAL_CODES, FailureContext, Provider, ResolveCredentialRefusal,
+)
 from hank_model_transport.user_provider_keys import (
-  NO_API_KEY_CONSUMER, IdentityUnresolved, ResolveContext,
+  NO_ANSWER_STAGES, NO_API_KEY_CONSUMER, IdentityUnresolved, ResolveContext,
   ResolvedUserKeys, UserKeyMissing, UserKeyPools, UserKeyResolverUnavailable,
   UserKeysSuspended, error_for_refusal, install_user_key_pools, installed_user_key_pools,
 )
 from .gateway_address import gateway_base_url
 from .autonomous_launch_envelope import AUTONOMOUS_RUNTIME_SESSION_PURPOSE
 from .session import AuthManager, GatewaySession
+from .user_provider_keys_client import _RESOLVE_REFUSAL_STATUS
 
 AUTONOMOUS_USER_KEYS_PATH = "/internal/autonomous/user-provider-keys"
 
@@ -77,8 +80,15 @@ def build_autonomous_user_keys_router(*, auth: AuthManager) -> APIRouter:
       return JSONResponse(refusal.to_wire(), status_code=404)
     except IdentityUnresolved:
       return JSONResponse(ResolveCredentialRefusal("identity_unresolved").to_wire(), status_code=400)
-    except UserKeyResolverUnavailable:
-      return JSONResponse(ResolveCredentialRefusal("resolver_transient").to_wire(), status_code=503)
+    except UserKeyResolverUnavailable as exc:
+      if exc.stage in NO_ANSWER_STAGES:
+        code = "resolver_transient"
+      elif exc.stage in RESOLVE_REFUSAL_CODES:
+        code = exc.stage
+      else:
+        code = "resolver_answer_untrusted"
+      refusal = ResolveCredentialRefusal.from_wire({"contract_version": 2, "error": code})
+      return JSONResponse(refusal.to_wire(), status_code=_RESOLVE_REFUSAL_STATUS[code])
     return JSONResponse(asdict(resolved), headers={"Cache-Control": "no-store"})
 
   return router

@@ -94,6 +94,7 @@ def _preset_app(tmp_path: Path) -> tuple[Any, ModelPreferenceStore]:
       user_id="bob" if api_key == "bob-key" else "alice",
       risk_user_id=102 if api_key == "bob-key" else 101,
       channel="cli",
+      signed_in_person=True,
       auth_config=AuthConfig.from_dict({
         "provider": "anthropic", "billing_mode": "byok", "api_key": "operator-key",
       }),

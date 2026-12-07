@@ -1,49 +1,47 @@
-"""Load state is a fold (T3-I12).
+"""Session-owned load records and their append-only activation fold.
 
-Which MCP servers a session may route, which of their tools are still deferred
-behind ``load_tools``, and which tools the dispatcher will actually admit were
-three *mutable views* — ``loaded_mcp_servers``, ``deferred_mcp_tools`` and
-``allowed_mcp_tools_by_server`` — each with its own writers and its own rule.
-Nothing kept them agreed.  A pack could be reported loaded (its tools removed
-from the deferred set, its server added to the loaded set, so the model sees the
-tools) while the dispatcher allowlist never learned the grant, and the very next
-call was rejected: the pack-loaded-but-rejected desync.
-
-This module replaces the three views with one session-owned fact and two pure
-derivations:
-
-``McpActivationFold``
-    The single writer.  One ``record`` per activation, in order, never removed.
-    The live session and its runners share this exact instance.
-
-``derive_live_surface``
-    The whole prompt-facing surface — active servers, deferred tool names,
-    deferred tool ids, and the per-server allowlist — computed together from
-    ``(profile, server catalog, fold, denied)``.  Because the three
-    projections come out of one function over one fact, they cannot
-    disagree: a tool is advertised exactly when it is allowed.  No channel
-    tier withholds a server; only a profile's registered tool ceiling does.
-
-``LiveToolSurface``
-    The immutable result. Interactive prompt, catalog, and dispatcher readers
-    consume its exact per-server map; delegation projects its separate frozen
-    ``ResolvedAuthority`` without converting between authority shapes.
+The tool-availability answer or sealed grant owns availability. This module
+records loads and unloads, including their frozen definitions, for replay.
+DerivedToolNames exposes the session's loaded locals without a second writer.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping, Set as AbstractSet
-from dataclasses import dataclass
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Set as AbstractSet
+from dataclasses import dataclass, field, fields
 from types import MappingProxyType
-from typing import Any, Literal, TypeVar, TypedDict
+from typing import Any, Literal, TypeVar, TypedDict, get_args
+
+from .tool_definition import OriginatedToolDefinition
 
 _SetElementT = TypeVar("_SetElementT")
 
 
-# Activation sources, recorded for provenance only. The fold's arithmetic never
-# branches on them: one activation is one activation.
-ACTIVATION_SOURCE_LOAD_TOOLS = "load_tools"
-ACTIVATION_SOURCE_RUN_AGENT = "run_agent"
+#: What a load record did: a load grants its tools, an unload removes them.
+LoadAction = Literal["load", "unload"]
+#: What a load record's ``group`` names: an MCP server, or a named group of
+#: local tools.
+LoadGroupKind = Literal["mcp_server", "local_pack"]
+#: The writer that appended a load record, recorded for provenance only. The
+#: fold's arithmetic never branches on it: one load is one load.
+LoadSource = Literal[
+  "load_tools",
+  "invoke_skill",
+  "research_door_grant",
+  "run_agent",
+  "sdk_bridge",
+]
+
+
+def _parsed_literal(value: object, allowed: tuple[Any, ...], field_name: str) -> Any:
+  for known in allowed:
+    if type(value) is str and value == known:
+      return known
+  raise McpActivationError(f"load record {field_name} must be one of {sorted(allowed)}")
+
+
+ACTIVATION_SOURCE_LOAD_TOOLS: LoadSource = "load_tools"
+ACTIVATION_SOURCE_RUN_AGENT: LoadSource = "run_agent"
 
 RunAgentMcpActivationErrorCode = Literal[
   "mcp_server_denied",
@@ -60,13 +58,13 @@ class RunAgentMcpActivationError(TypedDict):
 
 
 class McpActivationError(ValueError):
-  """An activation record was not an exact server/tool fact."""
+  """A load record was not an exact group/tool fact."""
 
 
 def _exact_server_id(server_id: Any) -> str:
   text = str(server_id or "").strip()
   if not text:
-    raise McpActivationError("mcp activation requires a non-empty server id")
+    raise McpActivationError("a load record requires a non-empty group")
   return text
 
 
@@ -74,7 +72,7 @@ def _exact_tool_names(tools: Any) -> frozenset[str]:
   if tools is None:
     return frozenset()
   if isinstance(tools, str):
-    raise McpActivationError("mcp activation tools must be a collection, not a string")
+    raise McpActivationError("load record tools must be a collection, not a string")
   names: set[str] = set()
   for tool in tools:
     text = str(tool or "").strip()
@@ -83,41 +81,253 @@ def _exact_tool_names(tools: Any) -> frozenset[str]:
   return frozenset(names)
 
 
-@dataclass(frozen=True)
-class McpServerActivation:
-  """One session activation fact.
+def _definition_origin(group_kind: LoadGroupKind, group: str) -> tuple[Literal["local", "mcp"], str | None]:
+  if group_kind == "mcp_server":
+    return "mcp", group
+  return "local", None
 
-  ``whole_server`` records an activation that granted the server's entire
-  advertised surface (the ``load_tools(servers=[...])`` and undeclared-tools
-  ``run_agent`` shapes).  A scoped activation names its tools exactly.
+
+@dataclass(frozen=True)
+class LoadRecord:
+  """One load or unload of a session, in the order it took effect.
+
+  ``group`` is what was loaded: an MCP server id (``group_kind="mcp_server"``)
+  or, for local tools (``"local_pack"``), the name the writer loaded them
+  under — a tool pack, the skill whose inline ``invoke_skill`` or stage join
+  granted them, or the research-corpus server whose load granted its doors.
+  ``tools`` are exactly the tool ids the load granted or the unload removed.
+  ``whole_server`` is true only for an MCP load that granted the server's
+  whole advertised surface. ``definitions`` maps a loaded tool id to the
+  provider definition read at that load, and a replay serves it in place of
+  whatever the server's catalog says later; an unload carries none.
+
+  An unload is a later record, never an edit of an earlier one. Only local
+  tools are unloaded: no writer unloads an MCP server.
+
+  The record carries no id and no sequence: whoever stores it owns its order
+  and identity. ``to_json``/``from_json`` are its one serialisation. Every
+  definition is an ``OriginatedToolDefinition``, whose constructor admits
+  only JSON values (string keys, finite floats, ``None``/bool/int/str, lists
+  frozen to tuples), so nothing a definition holds fails to round-trip:
+  ``LoadRecord.from_json(record.to_json()) == record`` for every record.
   """
 
-  server_id: str
+  action: LoadAction
+  group: str
+  group_kind: LoadGroupKind
   tools: frozenset[str]
   whole_server: bool
-  source: str
+  source: LoadSource
+  definitions: Mapping[str, OriginatedToolDefinition] = field(hash=False)
 
   def __post_init__(self) -> None:
-    if not self.server_id:
-      raise McpActivationError("mcp activation requires a non-empty server id")
+    if not self.group or self.group != self.group.strip():
+      raise McpActivationError("a load record requires an exact non-empty group")
+    if self.whole_server and (self.action != "load" or self.group_kind != "mcp_server"):
+      raise McpActivationError("only an MCP server load grants a whole server")
+    if self.action == "unload" and self.group_kind != "local_pack":
+      raise McpActivationError("only local tools are unloaded")
+    if self.action == "unload" and self.definitions:
+      raise McpActivationError("an unload carries no definitions")
+    origin, server_id = _definition_origin(self.group_kind, self.group)
+    definitions: dict[str, OriginatedToolDefinition] = {}
+    for name, definition in self.definitions.items():
+      if type(definition) is not OriginatedToolDefinition or definition.name != name:
+        raise McpActivationError(
+          f"load record definition {name!r} must be that tool's OriginatedToolDefinition"
+        )
+      if not self.whole_server and name not in self.tools:
+        raise McpActivationError(
+          f"load record definition {name!r} is not a tool the record loads"
+        )
+      definitions[name] = (
+        definition
+        if (definition.origin, definition.server_id) == (origin, server_id)
+        else OriginatedToolDefinition(
+          definition=definition.definition,
+          origin=origin,
+          server_id=server_id,
+        )
+      )
+    object.__setattr__(self, "definitions", MappingProxyType(definitions))
+
+  def to_json(self) -> dict[str, Any]:
+    return {
+      "action": self.action,
+      "group": self.group,
+      "group_kind": self.group_kind,
+      "tools": sorted(self.tools),
+      "whole_server": self.whole_server,
+      "source": self.source,
+      "definitions": {
+        name: self.definitions[name].materialize()
+        for name in sorted(self.definitions)
+      },
+    }
+
+  @classmethod
+  def from_json(cls, raw: object) -> LoadRecord:
+    """Parse one stored record: exactly its keys, exact JSON types."""
+
+    keys = {record_field.name for record_field in fields(cls)}
+    if type(raw) is not dict or set(raw) != keys:
+      raise McpActivationError(f"a load record is a JSON object with exactly the keys {sorted(keys)}")
+    group = raw["group"]
+    tools = raw["tools"]
+    whole_server = raw["whole_server"]
+    definitions = raw["definitions"]
+    if type(group) is not str:
+      raise McpActivationError("load record group must be a string")
+    if (
+      type(tools) is not list
+      or any(type(tool) is not str or not tool or tool != tool.strip() for tool in tools)
+      or len(set(tools)) != len(tools)
+    ):
+      raise McpActivationError("load record tools must be a list of distinct exact tool ids")
+    if type(whole_server) is not bool:
+      raise McpActivationError("load record whole_server must be a boolean")
+    if type(definitions) is not dict:
+      raise McpActivationError("load record definitions must map tool ids to definitions")
+    group_kind: LoadGroupKind = _parsed_literal(raw["group_kind"], get_args(LoadGroupKind), "group_kind")
+    origin, server_id = _definition_origin(group_kind, group)
+    try:
+      parsed_definitions = {
+        name: OriginatedToolDefinition(
+          definition=definition,
+          origin=origin,
+          server_id=server_id,
+        )
+        for name, definition in definitions.items()
+      }
+    except (TypeError, ValueError) as exc:
+      raise McpActivationError(f"load record definition is not a provider definition: {exc}") from exc
+    return cls(
+      action=_parsed_literal(raw["action"], get_args(LoadAction), "action"),
+      group=group,
+      group_kind=group_kind,
+      tools=frozenset(tools),
+      whole_server=whole_server,
+      source=_parsed_literal(raw["source"], get_args(LoadSource), "source"),
+      definitions=parsed_definitions,
+    )
+
+
+def grants_whole_server(tools: Iterable[Any] | None, whole_server: bool) -> bool:
+  """Whether a server load grants the server's whole surface.
+
+  The one predicate for it: a caller that says ``whole_server``, or one that
+  names no tools. The record, the definitions read at the load and the
+  fold's no-op check all ask this, so a whole-server load is never recorded
+  with a filtered set of definitions.
+  """
+  return bool(whole_server) or tools is None
+
+
+
+def mcp_load_definitions(
+  mcp_client_manager: Any,
+  server_id: Any,
+  *,
+  tools: Iterable[Any] | None,
+  whole_server: bool,
+) -> tuple[OriginatedToolDefinition, ...]:
+  """The provider definitions an MCP server load records, read at the load.
+
+  The server catalog lists tool names only; the definitions are the
+  manager's. A load that grants no tool records none, so it reads none.
+  """
+
+  if not grants_whole_server(tools, whole_server) and not _exact_tool_names(tools):
+    return ()
+  return tuple(
+    mcp_client_manager.get_server_tool_definition_records({_exact_server_id(server_id)})
+  )
+
+
+def require_load_party(party: object) -> str:
+  """The one check of a load's party: a string of 1 to 256 characters with no NUL.
+
+  The store's CHECK uses SQLite ``length()``, which stops at U+0000, so a party
+  holding a NUL must be refused here; a NUL-bearing key would otherwise reach the
+  CHECK and read as a key clash.
+  """
+
+  if type(party) is not str or not 1 <= len(party) <= 256 or "\x00" in party:
+    raise McpActivationError("a load party must be a string of 1-256 characters without NUL")
+  return party
+
+
+def _validate_party_key(party_key: str) -> None:
+  require_load_party(party_key)
+
+
+@dataclass(frozen=True, slots=True)
+class _PartyLoadSink:
+  sink: Callable[[str, LoadRecord], None]
+  party_key: str
+
+  def __call__(self, record: LoadRecord) -> None:
+    self.sink(self.party_key, record)
 
 
 class McpActivationFold:
-  """Append-only MCP load state for one session.
+  """Append-only load state for one session: every load and unload, in order.
 
-  There is no removal and no in-place edit: activation is monotone within a
-  session, which is what makes "advertised" and "allowed" derivable from the
-  same fact instead of maintained in parallel.
+  There is no removal and no in-place edit: an unload is a later record, and
+  every view folds the records in order. The MCP views (active servers,
+  grants) read the MCP server loads, which are monotone within a session;
+  ``loaded_local_tools`` folds the local loads and unloads. That is what
+  makes "advertised" and "allowed" derivable from the same fact instead of
+  maintained in parallel. The name dates from when it held MCP activations
+  only (build plan 3a S1 keeps it).
   """
 
-  __slots__ = ("_records",)
+  __slots__ = ("_records", "_sink", "_stage_open")
 
-  def __init__(self, records: Iterable[McpServerActivation] = ()) -> None:
-    self._records: list[McpServerActivation] = []
+  def __init__(self, records: Iterable[LoadRecord] = ()) -> None:
+    """Replay ``records``: the fold's state, never reported to a sink."""
+
+    self._records: list[LoadRecord] = []
+    self._sink: _PartyLoadSink | None = None
+    self._stage_open = False
     for record in records:
-      if not isinstance(record, McpServerActivation):
-        raise McpActivationError("fold records must be McpServerActivation")
+      if not isinstance(record, LoadRecord):
+        raise McpActivationError("fold records must be LoadRecord")
       self._records.append(record)
+
+  def bind_sink(
+    self, sink: Callable[[str, LoadRecord], None], *, party_key: str = "root",
+  ) -> None:
+    """Bind the run's one sink through this party's adapter, once.
+
+    The sink receives the party key beside each record before it is appended,
+    outside a stage and at a stage's commit. If it raises, the record is not
+    appended and the raise reaches the writer: the load is refused.
+    """
+
+    if self._sink is not None:
+      raise McpActivationError("the fold's record sink is already bound")
+    _validate_party_key(party_key)
+    self._sink = _PartyLoadSink(sink, party_key)
+
+  def for_party(
+    self, party_key: str, *, records: Iterable[LoadRecord] = (),
+  ) -> McpActivationFold:
+    """A new party's own state, forwarding to the same run sink.
+
+    Inheritance, when requested, is an explicit snapshot of records. Neither
+    later writes nor an open stage in either party affect the other.
+    """
+    _validate_party_key(party_key)
+    child = McpActivationFold(records)
+    if self._sink is not None:
+      child._sink = _PartyLoadSink(self._sink.sink, party_key)
+    return child
+
+  def _append(self, record: LoadRecord) -> None:
+    if self._sink is not None and not self._stage_open:
+      self._sink(record)
+    self._records.append(record)
 
   def record(
     self,
@@ -125,31 +335,130 @@ class McpActivationFold:
     *,
     tools: Iterable[Any] | None = None,
     whole_server: bool = False,
-    source: str = "",
-  ) -> McpServerActivation:
-    """Append one activation and return it."""
+    source: LoadSource,
+    definitions: Iterable[OriginatedToolDefinition],
+  ) -> LoadRecord:
+    """Append one MCP server load and return it.
 
-    activation = McpServerActivation(
-      server_id=_exact_server_id(server_id),
-      tools=_exact_tool_names(tools),
-      whole_server=bool(whole_server) or tools is None,
-      source=str(source or ""),
+    ``definitions`` are the server's provider definitions read at this load
+    (``mcp_load_definitions``); the record keeps those of the tools it grants,
+    or all of them for a whole-server load (``grants_whole_server``).
+    """
+
+    granted = _exact_tool_names(tools)
+    whole = grants_whole_server(tools, whole_server)
+    activation = LoadRecord(
+      action="load",
+      group=_exact_server_id(server_id),
+      group_kind="mcp_server",
+      tools=granted,
+      whole_server=whole,
+      source=source,
+      definitions={
+        definition.name: definition
+        for definition in definitions
+        if whole or definition.name in granted
+      },
     )
-    self._records.append(activation)
+    self._append(activation)
     return activation
 
+  def load_local(
+    self,
+    group: str,
+    *,
+    tools: Iterable[str],
+    source: LoadSource,
+    definitions: Iterable[Mapping[str, Any]],
+  ) -> LoadRecord | None:
+    """Append the load of those local ``tools`` not already loaded.
+
+    The record names exactly the tools it adds; when every tool is already
+    loaded nothing is appended and the result is ``None``. ``definitions``
+    are the local handlers' provider definitions at this load; the record
+    keeps those of the tools it adds.
+    """
+
+    added = _exact_tool_names(tools) - self.loaded_local_tools
+    if not added:
+      return None
+    load = LoadRecord(
+      action="load",
+      group=_exact_server_id(group),
+      group_kind="local_pack",
+      tools=added,
+      whole_server=False,
+      source=source,
+      definitions={
+        str(definition["name"]): OriginatedToolDefinition(
+          definition=definition,
+          origin="local",
+          server_id=None,
+        )
+        for definition in definitions
+        if definition.get("name") in added
+      },
+    )
+    self._append(load)
+    return load
+
+  def unload_local(
+    self,
+    group: str,
+    *,
+    tools: Iterable[str],
+    source: LoadSource,
+  ) -> LoadRecord | None:
+    """Append the unload of those local ``tools`` that are loaded.
+
+    The record names exactly the tools it removes; when none is loaded
+    nothing is appended and the result is ``None``.
+    """
+
+    removed = _exact_tool_names(tools) & self.loaded_local_tools
+    if not removed:
+      return None
+    unload = LoadRecord(
+      action="unload",
+      group=_exact_server_id(group),
+      group_kind="local_pack",
+      tools=removed,
+      whole_server=False,
+      source=source,
+      definitions={},
+    )
+    self._append(unload)
+    return unload
+
   @property
-  def records(self) -> tuple[McpServerActivation, ...]:
+  def records(self) -> tuple[LoadRecord, ...]:
     return tuple(self._records)
+
+  def _server_loads(self) -> Iterator[LoadRecord]:
+    return (record for record in self._records if record.group_kind == "mcp_server")
+
+  @property
+  def loaded_local_tools(self) -> frozenset[str]:
+    """The local tools loaded now: the local loads and unloads, folded in order."""
+
+    loaded: set[str] = set()
+    for record in self._records:
+      if record.group_kind != "local_pack":
+        continue
+      if record.action == "load":
+        loaded |= record.tools
+      else:
+        loaded -= record.tools
+    return frozenset(loaded)
 
   @property
   def activated_servers(self) -> frozenset[str]:
-    return frozenset(record.server_id for record in self._records)
+    return frozenset(record.group for record in self._server_loads())
 
   @property
   def whole_servers(self) -> frozenset[str]:
     return frozenset(
-      record.server_id for record in self._records if record.whole_server
+      record.group for record in self._server_loads() if record.whole_server
     )
 
   def granted_tools(self, server_id: str) -> frozenset[str]:
@@ -157,17 +466,17 @@ class McpActivationFold:
 
     wanted = str(server_id or "").strip()
     granted: set[str] = set()
-    for record in self._records:
-      if record.server_id == wanted:
+    for record in self._server_loads():
+      if record.group == wanted:
         granted.update(record.tools)
     return frozenset(granted)
 
   @property
   def granted_tool_names(self) -> frozenset[str]:
-    """Every explicitly granted tool name, across servers."""
+    """Every explicitly granted MCP tool name, across servers."""
 
     names: set[str] = set()
-    for record in self._records:
+    for record in self._server_loads():
       names.update(record.tools)
     return frozenset(names)
 
@@ -178,16 +487,16 @@ class McpActivationFold:
     tools: Iterable[Any] | None = None,
     whole_server: bool = False,
   ) -> bool:
-    """Whether this activation would change nothing.
+    """Whether this MCP server load would change nothing.
 
-    Activation is monotone, so a repeat of a grant the fold already carries is
-    a no-op. Callers use this to avoid redundant records.
+    Server loads are monotone, so a repeat of a grant the fold already
+    carries is a no-op. Callers use this to avoid redundant records.
     """
 
     wanted = str(server_id or "").strip()
     if wanted not in self.activated_servers:
       return False
-    if (bool(whole_server) or tools is None) and wanted not in self.whole_servers:
+    if grants_whole_server(tools, whole_server) and wanted not in self.whole_servers:
       return False
     return _exact_tool_names(tools) <= self.granted_tools(wanted) | (
       frozenset() if wanted not in self.whole_servers else _exact_tool_names(tools)
@@ -195,33 +504,46 @@ class McpActivationFold:
 
   # --- staged writes ----------------------------------------------------
   # The SDK runner must not leave load state behind when the query rebuild
-  # that would advertise the new tools fails.  It runs the handler, takes the
-  # new records back, and re-appends them verbatim only on commit.  This is
-  # the *only* sanctioned removal, it happens under the manager's lock before
-  # any reader runs, and it keeps the fold the single writer instead of
-  # snapshotting three collections and restoring them by hand.
+  # that would advertise the new tools fails.  It opens a stage, runs the
+  # handler, takes the new records back (which closes the stage), and
+  # re-appends them with ``commit`` only once the rebuild succeeded.  Inside
+  # a stage the writers append without calling the sink; ``commit`` calls it
+  # before each record.  So a sink sees exactly the fold's committed records,
+  # in order.  This is the *only* sanctioned removal, it happens under the
+  # manager's lock before any reader runs, and it keeps the fold the single
+  # writer instead of snapshotting collections and restoring them by hand.
 
-  def checkpoint(self) -> int:
-    """Return a mark that :meth:`take_since` can roll back to."""
+  def open_stage(self) -> int:
+    """Open a stage and return the mark :meth:`take_since` closes it at."""
 
+    if self._stage_open:
+      raise McpActivationError("a fold stage is already open")
+    self._stage_open = True
     return len(self._records)
 
-  def take_since(self, mark: int) -> tuple[McpServerActivation, ...]:
-    """Remove and return every record appended after ``mark``."""
+  def take_since(self, mark: int) -> tuple[LoadRecord, ...]:
+    """Remove and return every record appended after ``mark``; close any stage."""
 
     if mark < 0 or mark > len(self._records):
       raise McpActivationError("activation checkpoint is out of range")
+    self._stage_open = False
     taken = tuple(self._records[mark:])
     del self._records[mark:]
     return taken
 
-  def extend(self, records: Iterable[McpServerActivation]) -> None:
-    """Re-append previously taken records, in order."""
+  def commit(self, records: Iterable[LoadRecord]) -> None:
+    """Re-append records taken back, in order, calling the sink before each.
 
+    A sink that raises stops the commit at that record: the records before it
+    are committed, it and the rest are not appended.
+    """
+
+    if self._stage_open:
+      raise McpActivationError("a fold stage is open; take its records back first")
     for record in records:
-      if not isinstance(record, McpServerActivation):
-        raise McpActivationError("fold records must be McpServerActivation")
-      self._records.append(record)
+      if not isinstance(record, LoadRecord):
+        raise McpActivationError("fold records must be LoadRecord")
+      self._append(record)
 
   def __len__(self) -> int:
     return len(self._records)
@@ -236,218 +558,6 @@ class McpActivationFold:
 
   def __repr__(self) -> str:  # pragma: no cover - diagnostics only
     return f"McpActivationFold({self._records!r})"
-
-
-def _freeze_surface_value(value: Any) -> Any:
-  if isinstance(value, Mapping):
-    return MappingProxyType({
-      key: _freeze_surface_value(item)
-      for key, item in value.items()
-    })
-  if isinstance(value, (list, tuple)):
-    return tuple(_freeze_surface_value(item) for item in value)
-  if isinstance(value, (set, frozenset)):
-    return frozenset(_freeze_surface_value(item) for item in value)
-  return value
-
-
-@dataclass(frozen=True, slots=True)
-class LiveToolSurface:
-  """The whole derived MCP surface for one session, from one fold."""
-
-  active_servers: frozenset[str]
-  server_catalog: Mapping[str, Any]
-  deferred_mcp_tools: frozenset[str]
-  deferred_mcp_tool_ids: frozenset[str]
-  allowed_mcp_tools_by_server: Mapping[str, frozenset[str]]
-
-  def __post_init__(self) -> None:
-    object.__setattr__(self, "active_servers", frozenset(self.active_servers))
-    object.__setattr__(
-      self,
-      "server_catalog",
-      _freeze_surface_value(self.server_catalog),
-    )
-    object.__setattr__(
-      self,
-      "deferred_mcp_tools",
-      frozenset(self.deferred_mcp_tools),
-    )
-    object.__setattr__(
-      self,
-      "deferred_mcp_tool_ids",
-      frozenset(self.deferred_mcp_tool_ids),
-    )
-    object.__setattr__(
-      self,
-      "allowed_mcp_tools_by_server",
-      MappingProxyType({
-        str(server_name): frozenset(tool_names)
-        for server_name, tool_names in self.allowed_mcp_tools_by_server.items()
-      }),
-    )
-
-
-def live_tool_surface(
-  *,
-  active_servers: Iterable[str] = (),
-  deferred_mcp_tools: Iterable[str] = (),
-  deferred_mcp_tool_ids: Iterable[str] = (),
-  allowed_mcp_tools_by_server: Mapping[str, Iterable[str]] | None = None,
-  server_catalog: Mapping[str, Any] | None = None,
-) -> LiveToolSurface:
-  """State a derived surface directly, for callers with their own rule.
-
-  The autonomous and preflight paths compute their deferred population from a
-  different ceiling than the interactive one; they still hand every reader one
-  surface value rather than several collections.
-  """
-
-  return LiveToolSurface(
-    active_servers=frozenset(str(name) for name in active_servers),
-    server_catalog=dict(server_catalog or {}),
-    deferred_mcp_tools=frozenset(str(name) for name in deferred_mcp_tools),
-    deferred_mcp_tool_ids=frozenset(str(name) for name in deferred_mcp_tool_ids),
-    allowed_mcp_tools_by_server={
-      str(server_name): frozenset(str(tool) for tool in tool_names)
-      for server_name, tool_names in (allowed_mcp_tools_by_server or {}).items()
-    },
-  )
-
-
-def _catalog_tool_names(payload: Any) -> set[str]:
-  tools = payload.get("tools", []) if isinstance(payload, Mapping) else []
-  return {
-    str(tool)
-    for tool in tools
-    if isinstance(tool, str)
-  }
-
-
-def core_scoped_servers(registration: Any | None) -> frozenset[str]:
-  """Servers whose visible set a core registration scopes.
-
-  ``registration`` is what ``derive_live_surface`` reads (a profile, or the
-  autonomous policy): a server it registers in ``core_mcp_tools`` and does
-  not mark unscoped shows only its core plus the fold's grants once active;
-  any other server shows its whole catalog. No registration scopes nothing.
-  """
-  unscoped = {
-    str(server_name)
-    for server_name in getattr(registration, "unscoped_active_mcp_servers", frozenset()) or frozenset()
-  }
-  return frozenset(
-    str(server_name)
-    for server_name in (getattr(registration, "core_mcp_tools", {}) or {})
-    if str(server_name) not in unscoped
-  )
-
-
-def derive_live_surface(
-  *,
-  profile: Any | None,
-  server_catalog: Mapping[str, Any],
-  activation_fold: McpActivationFold | None,
-  denied_mcp_servers: Iterable[str] | None = None,
-) -> LiveToolSurface:
-  """Derive the live MCP surface from the profile's registration and the fold.
-
-  Every connected server the profile is not denied is active; no channel
-  tier decides which servers a session sees. The denied set is the
-  profile's own registration plus the operator-only audience
-  (``api/agent/shared/mcp_audience.py``), an authorization partition.
-
-  A server advertises its whole tool list unless the profile registers a
-  default-visible set for it in ``core_mcp_tools`` (and does not mark it
-  unscoped); the fold's grants widen that set, which is what ``load_tools``
-  is for. Separately, a profile may register a tool **ceiling** for a server
-  in ``mcp_tool_ceilings``: what that profile may ever reach there. The
-  ceiling bounds every route that writes the fold — ``load_tools``, a
-  ``run_agent`` declared activation, stage and node admission — because they
-  all read this one derivation; no grant and no whole-server activation
-  passes it. The community profile's invite users never see the owner's
-  portfolio reads or shared-corpus writes this way, and no loader has to be
-  withheld to keep it so.
-  """
-
-  denied_servers = _denied_servers(profile, denied_mcp_servers)
-  fold = activation_fold if activation_fold is not None else McpActivationFold()
-  default_servers = {
-    str(server_name)
-    for server_name in (getattr(profile, "mcp_default_mcp_servers", frozenset()) or frozenset())
-  }
-  catalog = {
-    str(server_name): payload
-    for server_name, payload in server_catalog.items()
-    if str(server_name) not in denied_servers
-  }
-  scoped_servers = core_scoped_servers(profile)
-  registered_defaults: dict[str, set[str]] = {
-    str(server_name): {str(tool_name) for tool_name in tool_names}
-    for server_name, tool_names in (getattr(profile, "core_mcp_tools", {}) or {}).items()
-    if str(server_name) in scoped_servers
-  }
-  registered_ceilings: dict[str, set[str]] = {
-    str(server_name): {str(tool_name) for tool_name in tool_names}
-    for server_name, tool_names in (getattr(profile, "mcp_tool_ceilings", {}) or {}).items()
-  }
-
-  # A server the profile defers starts outside the active set and lists its
-  # tools as loadable until the fold's first grant activates it. Deferral is
-  # what a cold session is shown, never what it may reach: the allowed scope
-  # below is the authorization partition and dispatch scope
-  # (server_policies._profile_mcp_scope_denies), and is the same deferred or
-  # not.
-  cold_servers = default_servers - set(fold.activated_servers)
-  withheld_names: set[str] = set()
-  withheld_tool_pairs: set[tuple[str, str]] = set()
-  allowed_mcp_tools_by_server: dict[str, frozenset[str]] = {}
-  visible_names: set[str] = set(fold.granted_tool_names)
-  for server_name, payload in catalog.items():
-    server_tool_names = _catalog_tool_names(payload)
-    default_visible = registered_defaults.get(server_name)
-    if default_visible is None or server_name in fold.whole_servers:
-      allowed = set(server_tool_names)
-    else:
-      allowed = server_tool_names & (default_visible | set(fold.granted_tools(server_name)))
-    ceiling = registered_ceilings.get(server_name)
-    if ceiling is not None:
-      allowed &= ceiling
-    allowed_mcp_tools_by_server[server_name] = frozenset(allowed)
-    withheld = server_tool_names - allowed
-    if server_name in cold_servers:
-      withheld = set(server_tool_names)
-    else:
-      visible_names |= allowed
-    for tool_name in withheld:
-      withheld_names.add(tool_name)
-      withheld_tool_pairs.add((server_name, tool_name))
-
-  # The withheld set is a flat name set: a name allowed on any visible server
-  # is visible everywhere it is advertised.
-  return LiveToolSurface(
-    active_servers=frozenset(
-      (set(catalog) | set(fold.activated_servers)) - denied_servers - cold_servers
-    ),
-    server_catalog=catalog,
-    deferred_mcp_tools=frozenset(withheld_names - visible_names),
-    deferred_mcp_tool_ids=frozenset(
-      f"mcp__{server_name}__{tool_name}"
-      for server_name, tool_name in withheld_tool_pairs
-    ),
-    allowed_mcp_tools_by_server=allowed_mcp_tools_by_server,
-  )
-
-
-def _denied_servers(
-  profile: Any | None,
-  denied_mcp_servers: Iterable[str] | None,
-) -> set[str]:
-  return set(
-    denied_mcp_servers
-    if denied_mcp_servers is not None
-    else getattr(profile, "denied_mcp_servers", frozenset()) or frozenset()
-  )
 
 
 class DerivedToolNames(AbstractSet):
@@ -497,259 +607,66 @@ class DerivedToolNames(AbstractSet):
     return f"DerivedToolNames({sorted(self._value())!r})"
 
 
-class DerivedToolScope(Mapping):
-  """A read-only per-server tool scope recomputed from the fold on every read."""
-
-  __slots__ = ("_compute",)
-
-  def __init__(self, compute: Callable[[], Mapping[str, AbstractSet]]) -> None:
-    self._compute = compute
-
-  def _value(self) -> Mapping[str, frozenset[str]]:
-    return {
-      str(server_name): frozenset(tool_names)
-      for server_name, tool_names in self._compute().items()
-    }
-
-  def __getitem__(self, key: str) -> frozenset[str]:
-    return self._value()[key]
-
-  def __iter__(self):
-    return iter(self._value())
-
-  def __len__(self) -> int:
-    return len(self._value())
-
-  def __repr__(self) -> str:  # pragma: no cover - diagnostics only
-    return f"DerivedToolScope({dict(self._value())!r})"
 
 
-class SessionToolSurface:
-  """The live MCP surface of one session, derived on every read.
-
-  Everything the interactive runtime used to keep in three mutable collections
-  is a method call on this object.  It owns no state beyond the inputs of the
-  derivation; the only state is the session's activation fold.
-  """
-
-  __slots__ = (
-    "_session",
-    "_profile",
-    "_mcp_client_manager",
-    "_denied_mcp_servers",
-    "_defers_mcp_tools",
-    "_fold",
-  )
-
-  def __init__(
-    self,
-    *,
-    session: Any,
-    profile: Any | None,
-    mcp_client_manager: Any,
-    denied_mcp_servers: Iterable[str] | None = None,
-    defers_mcp_tools: bool = True,
-    activation_fold: McpActivationFold | None = None,
-  ) -> None:
-    self._session = session
-    self._profile = profile
-    self._mcp_client_manager = mcp_client_manager
-    self._denied_mcp_servers = (
-      None if denied_mcp_servers is None else set(denied_mcp_servers)
-    )
-    self._defers_mcp_tools = bool(defers_mcp_tools)
-    self._fold = activation_fold
-
-
-  @property
-  def profile(self) -> Any:
-    if self._profile is None:
-      raise ValueError("SessionToolSurface requires a bound profile")
-    return self._profile
-
-  @property
-  def denied_mcp_servers(self) -> frozenset[str] | None:
-    if self._denied_mcp_servers is None:
-      return None
-    return frozenset(self._denied_mcp_servers)
-  @property
-  def defers_mcp_tools(self) -> bool:
-    """Whether this surface holds tools back behind ``load_tools``."""
-
-    return self._defers_mcp_tools
-
-  @property
-  def activation_fold(self) -> McpActivationFold:
-    if self._fold is not None:
-      return self._fold
-    fold = getattr(self._session, "mcp_activation_fold", None)
-    if isinstance(fold, McpActivationFold):
-      return fold
-    self._fold = McpActivationFold()
-    return self._fold
-
-  def record_activation(
-    self,
-    server_id: str,
-    *,
-    tools: Iterable[Any] | None = None,
-    whole_server: bool = False,
-    source: str = "",
-  ) -> McpServerActivation:
-    """Append one activation to the shared session fold.
-
-    This is the only write on the interactive path: the surface, the deferred
-    set and the dispatcher allowlist all move together because they are all
-    read back out of this one record.
-    """
-
-    fold = self.activation_fold
-    if fold.covers(server_id, tools=tools, whole_server=whole_server):
-      return McpServerActivation(
-        server_id=_exact_server_id(server_id),
-        tools=_exact_tool_names(tools),
-        whole_server=bool(whole_server) or tools is None,
-        source=str(source or ""),
-      )
-    return fold.record(
-      server_id,
-      tools=tools,
-      whole_server=whole_server,
-      source=source,
-    )
-
-  def _server_catalog(self) -> Mapping[str, Any]:
-    get_server_catalog = getattr(self._mcp_client_manager, "get_server_catalog", None)
-    if not callable(get_server_catalog):
-      return {}
-    catalog = get_server_catalog()
-    return catalog if isinstance(catalog, Mapping) else {}
-
-  def surface(self) -> LiveToolSurface:
-    return derive_live_surface(
-      profile=self._profile,
-      server_catalog=self._server_catalog(),
-      activation_fold=self.activation_fold,
-      denied_mcp_servers=self._denied_mcp_servers,
-    )
-
-  @property
-  def active_servers(self) -> DerivedToolNames:
-    return DerivedToolNames(lambda: self.surface().active_servers)
-
-  @property
-  def deferred_mcp_tools(self) -> DerivedToolNames:
-    return DerivedToolNames(lambda: self.surface().deferred_mcp_tools)
-
-  @property
-  def deferred_mcp_tool_ids(self) -> DerivedToolNames:
-    return DerivedToolNames(lambda: self.surface().deferred_mcp_tool_ids)
-
-  @property
-  def allowed_mcp_tools_by_server(self) -> DerivedToolScope:
-    return DerivedToolScope(lambda: self.surface().allowed_mcp_tools_by_server)
-
-  @property
-  def core_scoped_servers(self) -> frozenset[str]:
-    """Servers this surface's profile scopes by core (``core_scoped_servers``)."""
-
-    return core_scoped_servers(self._profile)
-
-  @property
-  def known_mcp_tools_by_server(self) -> DerivedToolScope:
-    """Connected catalog routes, independent of session activation."""
-
-    return DerivedToolScope(lambda: {
-      server_name: _catalog_tool_names(payload)
-      for server_name, payload in self.surface().server_catalog.items()
-    })
-
-
-class _EmptyMcpClientManager:
-  """No catalog, because a detached surface has no live MCP client."""
-
-  @staticmethod
-  def get_server_catalog() -> dict[str, Any]:
-    return {}
-
-
-def detached_tool_surface(
-  activated_servers: Iterable[str] = (),
+def record_shown_mcp_grants(
+  fold: McpActivationFold,
   *,
-  defers_mcp_tools: bool = False,
-) -> SessionToolSurface:
-  """A surface with no session and no durable log behind it.
+  mcp_scope: Mapping[str, Iterable[str]],
+  on_demand: Collection[str],
+  definitions_by_name: Mapping[str, Mapping[str, Any]],
+  source: LoadSource,
+) -> None:
+  """Record initially-shown declared MCP tool grants onto ``fold`` (idempotent on resume)."""
 
-  Callers that build handlers outside a live session (tests, one-shot tool
-  assembly) still need somewhere for an activation to land.  It lands in a
-  fold nobody else reads, which is the point: there is no second writer of
-  anyone's load state.
-  """
-
-  fold = McpActivationFold()
-  for server_name in sorted(
-    {str(name).strip() for name in activated_servers if str(name or "").strip()}
-  ):
-    fold.record(server_name, tools=(), source="detached")
-  return SessionToolSurface(
-    session=None,
-    profile=None,
-    mcp_client_manager=_EmptyMcpClientManager(),
-    denied_mcp_servers=(),
-    defers_mcp_tools=defers_mcp_tools,
-    activation_fold=fold,
-  )
-
-
-def coerce_tool_surface(value: Any) -> Any:
-  """Accept a surface, or a plain collection of already-activated servers.
-
-  A surface is anything that answers the five questions the handler asks —
-  ``activation_fold``, ``deferred_mcp_tools``, ``defers_mcp_tools``,
-  ``record_activation`` and ``allowed_mcp_tools_by_server`` (what a load
-  reached) — so the autonomous runtime can supply its own
-  derivation over the same fold.  ``defers_mcp_tools`` is checked here because
-  ``_make_load_tools_handler`` reads it before anything else, to decide whether
-  pack loads take the deferral branch at all; a surface missing it would fail
-  at handler-build time instead of here.
-  """
-
-  if value is None:
-    return detached_tool_surface()
-  if isinstance(value, (set, frozenset, list, tuple)):
-    return detached_tool_surface(value)
-  if all(
-    hasattr(value, attribute)
-    for attribute in (
-      "activation_fold",
-      "deferred_mcp_tools",
-      "defers_mcp_tools",
-      "record_activation",
-      "allowed_mcp_tools_by_server",
-      "core_scoped_servers",
+  pending = frozenset(on_demand)
+  for server_id in sorted(mcp_scope):
+    shown_names = sorted({
+      str(name)
+      for name in mcp_scope[server_id]
+      if str(name) not in pending
+    })
+    if not shown_names:
+      continue
+    if fold.covers(server_id, tools=shown_names, whole_server=False):
+      continue
+    definitions: list[OriginatedToolDefinition] = []
+    for name in shown_names:
+      raw_def = definitions_by_name.get(name)
+      if raw_def is None:
+        raise McpActivationError(
+          f"shown MCP tool {name!r} on server {server_id!r} has no provider definition"
+        )
+      definitions.append(
+        OriginatedToolDefinition(
+          definition=raw_def,
+          origin="mcp",
+          server_id=server_id,
+        )
+      )
+    fold.record(
+      server_id,
+      tools=shown_names,
+      whole_server=False,
+      source=source,
+      definitions=definitions,
     )
-  ):
-    return value
-  raise TypeError(
-    "tool surface must expose an activation fold or be a collection of server names"
-  )
 
 
 __all__ = [
+  "require_load_party",
   "ACTIVATION_SOURCE_LOAD_TOOLS",
-  "core_scoped_servers",
   "ACTIVATION_SOURCE_RUN_AGENT",
   "DerivedToolNames",
-  "DerivedToolScope",
-  "LiveToolSurface",
+  "LoadAction",
+  "LoadGroupKind",
+  "LoadRecord",
+  "LoadSource",
   "McpActivationError",
   "McpActivationFold",
-  "McpServerActivation",
   "RunAgentMcpActivationError",
   "RunAgentMcpActivationErrorCode",
-  "SessionToolSurface",
-  "coerce_tool_surface",
-  "derive_live_surface",
-  "detached_tool_surface",
-  "live_tool_surface",
+  "grants_whole_server",
+  "mcp_load_definitions",
+  "record_shown_mcp_grants",
 ]

@@ -111,6 +111,11 @@ def _sse(*events: dict[str, Any]) -> bytes:
   return "".join(f"data: {json.dumps(event)}\n\n" for event in events).encode()
 
 
+def _chat_sse(*events: dict[str, Any]) -> bytes:
+  """A chat-completions body: the data frames, then the `[DONE]` sentinel that closes it."""
+  return _sse(*events) + b"data: [DONE]\n\n"
+
+
 def _active_config(provider_name: str) -> dict[str, object]:
   if provider_name == "google_antigravity":
     return {"auth_token": _TOKEN, "project_id": _PROJECT}
@@ -298,10 +303,11 @@ def test_ollama_cloud_credential_is_api_key() -> None:
   assert provider.has_active_credential(blank) is False
   assert provider.has_active_credential(other) is False
 
-def test_ollama_cloud_default_client_bounds_dead_connection_reads() -> None:
-  client = OllamaCloudProvider().create_client({"api_key": _API_KEY})
+@pytest.mark.parametrize("timeout", [None, 37.0, 420.0])
+def test_ollama_cloud_client_preserves_callers_read_bound(timeout) -> None:
+  client = OllamaCloudProvider().create_client({"api_key": _API_KEY}, timeout=timeout)
   try:
-    assert client.timeout.read == 60.0
+    assert client.timeout.read == timeout
   finally:
     asyncio.run(client.aclose())
 
@@ -314,6 +320,13 @@ def test_ollama_stall_error_is_a_transport_failure(provider_cls) -> None:
   assert failure is not None
   assert failure.kind == "transport"
 
+
+def test_ollama_local_httpx_transport_error_keeps_retry_path_while_cloud_rotates() -> None:
+  blip = httpx.ReadError("peer reset")
+  assert OllamaLocalProvider().classify_credential_failure(blip) is None
+  cloud_failure = OllamaCloudProvider().classify_credential_failure(blip)
+  assert cloud_failure is not None
+  assert cloud_failure.kind == "transport"
 
 def test_antigravity_create_client_without_project_id_names_login() -> None:
   provider = GoogleAntigravityProvider()
@@ -399,7 +412,7 @@ def test_ollama_cloud_stream_wire(monkeypatch: pytest.MonkeyPatch) -> None:
     return httpx.Response(
       200,
       headers={"content-type": "text/event-stream"},
-      content=_sse({"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]}),
+      content=_chat_sse({"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]}),
     )
 
   async def collect() -> None:
@@ -702,7 +715,7 @@ def _collect_events(
 
 
 def _chat_completions_body(reasoning_key: str) -> bytes:
-  return _sse(
+  return _chat_sse(
     {"id": "chatcmpl-1", "model": "m", "choices": [{"delta": {reasoning_key: "weigh it"}}]},
     {"id": "chatcmpl-1", "choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]},
     {
@@ -749,7 +762,7 @@ def test_chat_completions_stream_surfaces_reasoning_ids_headers_and_reasoning_to
 
 
 def test_chat_completions_reasoning_key_priority_is_first_non_empty() -> None:
-  body = _sse(
+  body = _chat_sse(
     {"choices": [{"delta": {"reasoning": "", "reasoning_content": "second", "thinking": "third"}}]},
     {"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]},
   )
@@ -810,7 +823,7 @@ def test_chat_completions_start_without_response_headers_carries_no_rate_limit()
     return httpx.Response(
       200,
       headers={"content-type": "text/event-stream"},
-      content=_sse({"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]}),
+      content=_chat_sse({"choices": [{"delta": {"content": "ok"}, "finish_reason": "stop"}]}),
     )
 
   async def collect() -> list[Any]:
@@ -825,3 +838,106 @@ def test_chat_completions_start_without_response_headers_carries_no_rate_limit()
 
   assert (start.provider_request_id, start.rate_limit) == (None, None)
 
+
+
+@pytest.mark.parametrize(
+  "limit_message",
+  [
+    "you (henrysouchien) have reached your monthly usage limit, add usage credits: https://ollama.com/settings",
+    "you (henrysouchien) have reached your hourly usage limit",
+  ],
+  ids=["monthly-limit", "hourly-limit"],
+)
+def test_ollama_cloud_429_without_retry_after_demotes_account_without_invented_reset_and_recovers_when_credits_restored(
+  tmp_path: Any,
+  monkeypatch: pytest.MonkeyPatch,
+  limit_message: str,
+) -> None:
+  from hank_model_transport.providers.credential_pool import (
+    get_provider_credential_pool,
+    select_pool_candidate,
+  )
+  from hank_model_transport.providers.ollama_cloud import resolve_ollama_cloud_pool_candidates
+
+  monkeypatch.delenv("OLLAMA_CLOUD_API_KEY", raising=False)
+  monkeypatch.delenv("OLLAMA_API_KEY", raising=False)
+  store = tmp_path / "ollama_cloud" / "credentials.json"
+  store.parent.mkdir(parents=True, exist_ok=True)
+  store.write_text(
+    json.dumps({
+      "version": 1,
+      "accounts": [
+        {"identity": "api-key-exhausted", "api_key": "key-exhausted", "source": "api_key"},
+        {"identity": "api-key-active", "api_key": "key-active", "source": "api_key"},
+      ],
+    }),
+    encoding="utf-8",
+  )
+  pool = get_provider_credential_pool("ollama_cloud")
+  pool.clear()
+  try:
+    provider = OllamaCloudProvider()
+    config = {
+      "provider": "ollama_cloud",
+      "auth_mode": "api",
+      "api_key": "key-exhausted",
+      "account_identity": "api-key-exhausted",
+      "auth_store_path": str(store),
+    }
+    failure = _classify(
+      OllamaCloudProvider,
+      status=429,
+      body=_json_error(limit_message),
+    )
+    assert failure is not None
+    assert failure.kind == "rate_limit"
+    assert failure.reset_at is None
+
+    rotated = provider.next_credential(config, failure)
+    assert rotated is not None
+    assert rotated["api_key"] == "key-active"
+    assert rotated["account_identity"] == "api-key-active"
+    assert pool.blocked_until("api-key-exhausted") == 0.0
+    assert pool.is_demoted("api-key-exhausted") is True
+
+    # Subsequent selection and prepare_credential prefer the non-demoted sibling.
+    candidates, _ = resolve_ollama_cloud_pool_candidates(config)
+    selected = select_pool_candidate(candidates, pool=pool)
+    assert selected is not None and selected.key == "api-key-active"
+    prepared = asyncio.run(provider.prepare_credential(config))
+    assert prepared is not None and prepared["api_key"] == "key-active"
+    token_only_config = {
+      "provider": "ollama_cloud",
+      "auth_mode": "api",
+      "api_key": "key-exhausted",
+      "auth_store_path": str(store),
+    }
+    prepared_token_only = asyncio.run(provider.prepare_credential(token_only_config))
+    assert prepared_token_only is not None and prepared_token_only["api_key"] == "key-active"
+    assert prepared_token_only["account_identity"] == "api-key-active"
+    # A transient transport break on the active sibling does not rotate back onto the demoted account.
+    blip = provider.classify_credential_failure(httpx.ReadError("peer reset"))
+    assert blip is not None and blip.kind == "transport"
+    assert provider.next_credential(rotated, blip) is None
+
+    # Concurrency 429s do not demote or park the active account, do not rotate onto a demoted account,
+    # and remain retryable when no fresh sibling is available.
+    conc_exc = asyncio.run(
+      _stream_status(provider, status=429, body=_json_error("too many concurrent requests"))
+    )
+    assert isinstance(conc_exc, httpx.HTTPStatusError)
+    conc_failure = provider.classify_credential_failure(conc_exc)
+    assert conc_failure is not None and conc_failure.reset_at is None
+    assert provider.is_retryable_error(conc_exc) is True
+    assert provider.next_credential(rotated, conc_failure) is None
+    assert pool.blocked_until("api-key-active") == 0.0
+    assert pool.is_demoted("api-key-active") is False
+
+    # When credits are added / hourly limit resets on the first account and the second account later 429s,
+    # rotation recovers back onto the first account because no wall-clock timer locked it out.
+    recovered = provider.next_credential(rotated, failure)
+    assert recovered is not None
+    assert recovered["api_key"] == "key-exhausted"
+    assert recovered["account_identity"] == "api-key-exhausted"
+  finally:
+    pool.clear()

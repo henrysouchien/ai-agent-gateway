@@ -29,9 +29,10 @@ log = logging.getLogger(__name__)
 
 
 # --------------------------------------------------------------------------
-# Canonical identity vocabulary (mirrors ``research.source_identity``; the
-# gateway cannot import it, so the accepted shapes are restated as the
-# boundary's own contract and pinned by the golden-parity test).
+# Canonical identity vocabulary (single canonical owner for accepted live EDGAR
+# forms; ``research.source_identity`` imports ``CANONICAL_LIVE_EDGAR_FORMS`` and
+# ``LIVE_EDGAR_DOCUMENT_ID_RE`` from here because ``agent_gateway`` never
+# imports ``api``).
 # --------------------------------------------------------------------------
 
 SEC_ACCESSION_RE = re.compile(r"^\d{10}-\d{2}-\d{6}$")
@@ -42,9 +43,59 @@ CANONICAL_EDGAR_DOCUMENT_FILE_ID_RE = re.compile(
 EDGAR_DOCUMENT_ID_WITH_LOCATOR_RE = re.compile(
   r"^edgar:(\d{10}-\d{2}-\d{6})(?::.+)$", re.IGNORECASE
 )
+CANONICAL_LIVE_EDGAR_FORMS: tuple[str, ...] = (
+  "10-K",
+  "10-K/A",
+  "10-KT",
+  "10-KT/A",
+  "10-Q",
+  "10-Q/A",
+  "10-QT",
+  "10-QT/A",
+  "8-K",
+  "8-K/A",
+  "20-F",
+  "20-F/A",
+  "40-F",
+  "40-F/A",
+  "6-K",
+  "6-K/A",
+  "DEF14A",
+  "DEF 14A",
+  "DEF14A/A",
+  "DEF 14A/A",
+  "DEFR14A",
+  "DEFA14A",
+  "S-1",
+  "S-1/A",
+  "S-1MEF",
+  "F-1",
+  "F-1/A",
+  "F-1MEF",
+  "424B4",
+  "424B1",
+  "3",
+  "3/A",
+  "4",
+  "4/A",
+  "5",
+  "5/A",
+  "13F-HR",
+  "13F-HR/A",
+  "SC 13D",
+  "SC 13D/A",
+  "SC 13G",
+  "SC 13G/A",
+  "SCHEDULE 13D",
+  "SCHEDULE 13D/A",
+  "SCHEDULE 13G",
+  "SCHEDULE 13G/A",
+)
+_LIVE_EDGAR_FORM_PATTERN = "|".join(
+  re.escape(form) for form in sorted(CANONICAL_LIVE_EDGAR_FORMS, key=len, reverse=True)
+)
 LIVE_EDGAR_DOCUMENT_ID_RE = re.compile(
-  r"^edgar:(?:[A-Z]{1,16}|\d{10}):(?:10-K|10-Q|8-K|DEF14A|DEF 14A|20-F|6-K):"
-  r"(\d{10}-\d{2}-\d{6})(?::.+)?$",
+  rf"^edgar:(?:[A-Z]{{1,16}}|\d{{10}}):(?:{_LIVE_EDGAR_FORM_PATTERN}):(\d{{10}}-\d{{2}}-\d{{6}})(?::.+)?$",
   re.IGNORECASE,
 )
 CANONICAL_TRANSCRIPT_DOCUMENT_ID_RE = re.compile(
@@ -771,12 +822,88 @@ def metric_citation_source_rows(
         yield match, citation_key, citation, identity
 
 
-def _read_metric_citations(result: Mapping[str, Any]) -> list[dict[str, Any]]:
-  matches = chain.from_iterable(
-    collection for name in ("matches", "series")
-    if isinstance(collection := result.get(name), list)
-  )
-  return [identity for _match, _key, _citation, identity in metric_citation_source_rows(matches)]
+def financial_read_source_rows(
+  result: Mapping[str, Any],
+) -> Iterator[tuple[tuple[int, int, int | None], Mapping[str, Any], Mapping[str, Any], dict[str, Any], dict[str, Any]]]:
+  """Resolve shared producer citation fields without substituting request identity."""
+  filing = result.get("filing") or {}
+  statement = result.get("statement") or {}
+  shared = statement.get("cited_fields") or {}
+  columns = result.get("columns") or []
+  for row_index, row in enumerate(result.get("rows") or result.get("lines") or []):
+    if row.get("abstract"):
+      continue
+    for column_index, cell in enumerate(row.get("cells") or []):
+      operands = (cell.get("derived") or {}).get("operands")
+      if not operands and (
+        cell.get("state") in ("not_reported", "unbound_blank")
+        or (
+          cell.get("printed") is None
+          and cell.get("value") is None
+          and not cell.get("citation")
+          and not cell.get("fact_id")
+        )
+      ):
+        continue
+      column = columns[column_index] if column_index < len(columns) else {}
+      by_column = next((
+        item for item in shared.get("by_column", [])
+        if item.get("printed_column") == column.get("printed_column")
+      ), {})
+      citation = {
+        **{key: value for key, value in shared.items() if key in ("accession", "document_url")},
+        **{key: value for key, value in by_column.items() if key in ("accession", "document_url")},
+        **column,
+        **(cell.get("citation") or {}),
+      }
+      # A line-item column owns its document; the final filing in a range does not.
+      if "rows" in result:
+        citation.setdefault("accession", filing.get("accession"))
+        citation.setdefault("document_url", filing.get("document_url"))
+      if filing.get("filing_date"):
+        cell_accession = citation.get("accession")
+        filing_accession = filing.get("accession")
+        if "rows" in result and (not cell_accession or cell_accession == filing_accession):
+          citation.setdefault("filing_date", filing.get("filing_date"))
+        elif cell_accession and cell_accession == filing_accession:
+          citation.setdefault("filing_date", filing.get("filing_date"))
+      citation.setdefault("form", filing.get("form"))
+      citation.setdefault("fact_id", cell.get("fact_id"))
+      bound = cell.get("bound_fact") or {}
+      if bound.get("period"):
+        period = bound["period"]
+        if period.get("kind") == "instant":
+          citation.update(date_type="instant", period_end=period.get("instant"))
+        elif period.get("kind") == "duration":
+          citation.update(date_type="duration", period_start=period.get("start"), period_end=period.get("end"))
+        else:
+          raise ValueError("bound fact period has invalid kind")
+        citation["fiscal_period"] = f"{citation['date_type']} {citation['period_end']}"
+      operands = (cell.get("derived") or {}).get("operands")
+      if operands:
+        candidates = []
+        for index, operand in enumerate(operands):
+          operand_citation = dict(operand)
+          if (
+            filing.get("filing_date")
+            and operand_citation.get("accession")
+            and operand_citation.get("accession") == filing.get("accession")
+          ):
+            operand_citation.setdefault("filing_date", filing.get("filing_date"))
+          candidates.append((index, operand_citation))
+      else:
+        candidates = [(None, citation)]
+      for operand_index, candidate in candidates:
+        document_id = _parser_document_id(candidate.get("document_id"), candidate.get("accession"))
+        if document_id is None:
+          continue
+        identity = _identity(
+          document_id=document_id,
+          source_kind="xbrl_fact",
+          source_url=_optional_str(candidate.get("document_url")),
+        )
+        if identity is not None:
+          yield (row_index, column_index, operand_index), row, cell, candidate, identity
 
 
 def _read_statement_citations(result: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -845,15 +972,13 @@ def _read_positioning_filing_sources(
   return identities
 
 
-def _read_producer_vendor_sources(
+def producer_vendor_source_rows(
   result: Mapping[str, Any],
-  _descriptor: Mapping[str, Any],
-) -> list[dict[str, Any]]:
+) -> Iterator[tuple[int, dict[str, Any]]]:
   sources = result.get("sources")
   if not isinstance(sources, list):
-    return []
-  identities: list[dict[str, Any]] = []
-  for source in sources:
+    return
+  for position, source in enumerate(sources):
     if not isinstance(source, Mapping):
       continue
     missing = [
@@ -877,8 +1002,195 @@ def _read_producer_vendor_sources(
     for field in ("section_label", "as_of", "as_of_basis"):
       if field in source:
         record[field] = source[field]
-    identities.append(record)
-  return identities
+    yield position, record
+
+
+def _read_producer_vendor_sources(
+  result: Mapping[str, Any],
+  _descriptor: Mapping[str, Any],
+) -> list[dict[str, Any]]:
+  return [identity for _position, identity in producer_vendor_source_rows(result)]
+
+
+def _sec_accession_index_url(accession: str) -> str:
+  cik = accession.split("-", 1)[0].lstrip("0") or "0"
+  return (
+    f"https://www.sec.gov/Archives/edgar/data/{cik}/"
+    f"{accession.replace('-', '')}/{accession}-index.htm"
+  )
+
+
+def _read_resolved_source_handles(
+  result: Mapping[str, Any],
+  _descriptor: Mapping[str, Any],
+) -> list[dict[str, Any]]:
+  if result.get("status") != "resolved":
+    return []
+  handles = result.get("source_handles")
+  if isinstance(handles, list) and handles:
+    identities: list[dict[str, Any]] = []
+    ticker = _required_str(result.get("ticker"))
+    capture_kind = _required_str(result.get("capture_kind"))
+    for handle in handles:
+      if not isinstance(handle, Mapping):
+        continue
+      source_id = _required_str(handle.get("source_id"))
+      if not source_id:
+        continue
+      locator = _required_str(handle.get("producer_locator")) or source_id
+      acc_match = _CANONICAL_EDGAR_DOCUMENT_ACCESSION_RE.match(source_id)
+      source_url = _sec_accession_index_url(acc_match.group(1)) if acc_match else source_id
+      provider = "fmp" if source_id.startswith("fmp_transcripts:") else "edgar"
+      key_fields: dict[str, Any] = {"source_id": source_id, "producer_locator": locator}
+      if capture_kind:
+        key_fields["capture_kind"] = capture_kind
+      if ticker:
+        key_fields["ticker"] = ticker
+      identities.append({
+        "document_id": source_id,
+        "source_kind": "vendor",
+        "provider": provider,
+        "endpoint": "resolve_source",
+        "key_fields": key_fields,
+        "source_url": source_url,
+        "section_label": locator,
+      })
+    return identities
+  resolved = result.get("resolved")
+  citation = result.get("citation")
+  accession = (
+    (_required_str(resolved.get("accession")) if isinstance(resolved, Mapping) else None)
+    or (_required_str(citation.get("accession")) if isinstance(citation, Mapping) else None)
+  )
+  if accession and SEC_ACCESSION_RE.match(accession):
+    doc_id = f"edgar:{accession}"
+    return [{
+      "document_id": doc_id,
+      "source_kind": "vendor",
+      "provider": "edgar",
+      "endpoint": "resolve_source",
+      "key_fields": {
+        "accession": accession,
+        "kind": _required_str(result.get("kind")) or "resolved",
+      },
+      "source_url": _sec_accession_index_url(accession),
+      "section_label": doc_id,
+    }]
+  return []
+
+
+def _read_edgar_typed_sources(
+  result: Mapping[str, Any],
+  _descriptor: Mapping[str, Any],
+) -> list[dict[str, Any]]:
+  """Extract resolving SEC accession identities from stateless Wave 6-9 EDGAR DTOs."""
+  if result.get("status") == "error":
+    return []
+
+  accessions: list[str] = []
+  seen: set[str] = set()
+
+  def _add_accession(raw: Any) -> None:
+    acc = _required_str(raw)
+    if not acc:
+      return
+    if acc.startswith("edgar:"):
+      acc_match = (
+        _CANONICAL_EDGAR_DOCUMENT_ACCESSION_RE.match(acc)
+        or EDGAR_DOCUMENT_ID_WITH_LOCATOR_RE.match(acc)
+        or LIVE_EDGAR_DOCUMENT_ID_RE.match(acc)
+      )
+      acc = acc_match.group(1) if acc_match else acc.removeprefix("edgar:")
+    if SEC_ACCESSION_RE.match(acc) and acc not in seen:
+      seen.add(acc)
+      accessions.append(acc)
+
+  _add_accession(result.get("accession"))
+  _add_accession(result.get("base_accession"))
+  _add_accession(result.get("source_document_id"))
+  for acc in result.get("effective_accessions") or ():
+    _add_accession(acc)
+
+  for item in result.get("items") or ():
+    if isinstance(item, Mapping):
+      _add_accession(item.get("accession"))
+      _add_accession(item.get("source_document_id"))
+
+  chain = result.get("chain")
+  if isinstance(chain, Mapping):
+    _add_accession(chain.get("active_financial_accession"))
+    _add_accession(chain.get("pricing_accession"))
+    _add_accession(chain.get("upsize_accession"))
+    for entry in chain.get("filings") or ():
+      if isinstance(entry, Mapping):
+        _add_accession(entry.get("accession"))
+
+  for entry in result.get("filings") or ():
+    if isinstance(entry, Mapping):
+      _add_accession(entry.get("accession"))
+
+  for holder in result.get("holders") or ():
+    if isinstance(holder, Mapping):
+      for acc in holder.get("source_accessions") or ():
+        _add_accession(acc)
+
+  for lineage in result.get("restatements") or ():
+    if isinstance(lineage, Mapping):
+      _add_accession(lineage.get("restating_accession"))
+      _add_accession(lineage.get("restated_accession"))
+
+  for conflict in result.get("conflicts") or ():
+    if isinstance(conflict, Mapping):
+      for candidate in conflict.get("candidates") or ():
+        if isinstance(candidate, Mapping):
+          _add_accession(candidate.get("accession"))
+
+  ticker = _required_str(result.get("ticker")) or (
+    _required_str(chain.get("ticker")) if isinstance(chain, Mapping) else None
+  )
+  identities: list[dict[str, Any]] = []
+  for acc in accessions:
+    doc_id = f"edgar:{acc}"
+    key_fields: dict[str, Any] = {"accession": acc, "source_id": doc_id}
+    if ticker:
+      key_fields["ticker"] = ticker
+    identities.append({
+      "document_id": doc_id,
+      "source_kind": "vendor",
+      "provider": "edgar",
+      "endpoint": "edgar_typed_sources",
+      "key_fields": key_fields,
+      "source_url": _sec_accession_index_url(acc),
+      "section_label": doc_id,
+    })
+
+  if identities:
+    return identities
+
+  # Legitimate empty-set answers (e.g. 0 open-market insider trades in window, 0 restatements)
+  # still carry issuer CIK identity so "none [S1]" resolves cleanly to SEC EDGAR.
+  cik_raw = (
+    _required_str(result.get("issuer_cik"))
+    or _required_str(result.get("cik"))
+    or (_required_str(chain.get("cik")) if isinstance(chain, Mapping) else None)
+  )
+  if cik_raw and cik_raw.isdigit():
+    cik_padded = cik_raw.zfill(10)
+    contract = _required_str(result.get("contract_version")) or "edgar_typed"
+    doc_id = f"sec_edgar:cik:{cik_padded}:{contract}"
+    key_fields = {"cik": cik_padded, "contract_version": contract}
+    if ticker:
+      key_fields["ticker"] = ticker
+    return [{
+      "document_id": doc_id,
+      "source_kind": "vendor",
+      "provider": "edgar",
+      "endpoint": "edgar_typed_sources",
+      "key_fields": key_fields,
+      "source_url": f"https://www.sec.gov/edgar/browse/?CIK={int(cik_padded)}",
+      "section_label": doc_id,
+    }]
+  return []
 
 
 def _read_sandbox_computations(
@@ -902,11 +1214,15 @@ _READERS = {
   "parser_filing_sections": (
     lambda result, descriptor: _read_parser_filing_sections(result)
   ),
-  "metric_citations": lambda result, descriptor: _read_metric_citations(result),
   "statement_citations": lambda result, descriptor: _read_statement_citations(result),
   "financials_citations": lambda result, descriptor: _read_financials_citations(result),
+  "financial_read_cells": lambda result, descriptor: [
+    identity for _position, _row, _cell, _citation, identity in financial_read_source_rows(result)
+  ],
   "positioning_filing_sources": _read_positioning_filing_sources,
   "producer_vendor_sources": _read_producer_vendor_sources,
+  "resolved_source_handles": _read_resolved_source_handles,
+  "edgar_typed_sources": _read_edgar_typed_sources,
   "sandbox_computations": _read_sandbox_computations,
 }
 

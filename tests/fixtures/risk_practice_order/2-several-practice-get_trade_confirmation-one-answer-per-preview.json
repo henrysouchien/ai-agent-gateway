@@ -1,0 +1,82 @@
+[
+  {
+    "preview_id": "71f16858-65ad-4f31-8aae-0e81081835b0",
+    "logical_account_id": null,
+    "account_name": null,
+    "account_name_source": null,
+    "category": "single",
+    "ticker": "AAPL",
+    "side": "BUY",
+    "quantity": "2.00000000",
+    "order_type": "Market",
+    "limit_price": null,
+    "stop_price": null,
+    "time_in_force": "Day",
+    "estimated_price": "265.00000000",
+    "estimated_total": "530.00000000",
+    "estimated_commission": "0E-8",
+    "price_currency": "USD",
+    "commission_currency": "USD",
+    "fee_unknown": false,
+    "execution_price_uncertain": true,
+    "instruction_sha256": "8c98dd56f4bbe8bff18ea4f117b570a2dfd637b26bba64337805675600015a10",
+    "status": "pending",
+    "is_executable": true,
+    "disclosure": {
+      "document_type": "trade_disclosure",
+      "title": "Trade Execution Disclosure",
+      "version": "2026-07-23.1",
+      "effective_at": "2026-07-23T00:00:00Z",
+      "public_url": "/trade-disclosure.html",
+      "acceptance_surface": "trade_pre_execute",
+      "summary": "You are directing this order. Hank is not a broker-dealer or investment adviser, does not recommend this trade, and exercises no discretion over your account \u2014 you decide and approve every order. When you approve, this order is sent to your connected brokerage through SnapTrade for execution. Execution is not guaranteed and may be delayed, partially filled, or rejected. The final price, filled quantity, and any commissions or fees are determined by your brokerage and market conditions and may differ from any estimate shown here. Orders may be irreversible once submitted. Review the details before approving.",
+      "content_sha256": "3f056ea092e6b2bb7655f104debcc58f1fd9ef1683ffec6ded5fd39833eb6b26",
+      "disclosure_body": "You are directing this order. Hank is not a broker-dealer or investment adviser, does not recommend this trade, and exercises no discretion over your account \u2014 you decide and approve every order. When you approve, this order is sent to your connected brokerage through SnapTrade for execution. Execution is not guaranteed and may be delayed, partially filled, or rejected. The final price, filled quantity, and any commissions or fees are determined by your brokerage and market conditions and may differ from any estimate shown here. Orders may be irreversible once submitted. Review the details before approving.",
+      "consent_line": "I understand Hank is not advising this trade, that I am directing this order to my brokerage via SnapTrade, and that execution and pricing are not guaranteed.",
+      "disclosure_text_sha256": "3cf336bfd0d76ddcbdd0c6dd4c83ae257363a568dc2b483a63fa08f3572ced6e"
+    },
+    "practice_order": {
+      "sentence": "This is a practice order on this test installation. Approving it sends nothing to a broker and does not change your holdings."
+    }
+  },
+  {
+    "preview_id": "3c5b7db2-61fa-4f30-b819-627697c70ec2",
+    "logical_account_id": null,
+    "account_name": null,
+    "account_name_source": null,
+    "category": "single",
+    "ticker": "KO",
+    "side": "BUY",
+    "quantity": "3.00000000",
+    "order_type": "Market",
+    "limit_price": null,
+    "stop_price": null,
+    "time_in_force": "Day",
+    "estimated_price": "70.00000000",
+    "estimated_total": "210.00000000",
+    "estimated_commission": "0E-8",
+    "price_currency": "USD",
+    "commission_currency": "USD",
+    "fee_unknown": false,
+    "execution_price_uncertain": true,
+    "instruction_sha256": "bf185e3ccfd7106d235b8cdcc1dcd68f10d08664335d1039e920d50027fa1567",
+    "status": "pending",
+    "is_executable": true,
+    "disclosure": {
+      "document_type": "trade_disclosure",
+      "title": "Trade Execution Disclosure",
+      "version": "2026-07-23.1",
+      "effective_at": "2026-07-23T00:00:00Z",
+      "public_url": "/trade-disclosure.html",
+      "acceptance_surface": "trade_pre_execute",
+      "summary": "You are directing this order. Hank is not a broker-dealer or investment adviser, does not recommend this trade, and exercises no discretion over your account \u2014 you decide and approve every order. When you approve, this order is sent to your connected brokerage through SnapTrade for execution. Execution is not guaranteed and may be delayed, partially filled, or rejected. The final price, filled quantity, and any commissions or fees are determined by your brokerage and market conditions and may differ from any estimate shown here. Orders may be irreversible once submitted. Review the details before approving.",
+      "content_sha256": "3f056ea092e6b2bb7655f104debcc58f1fd9ef1683ffec6ded5fd39833eb6b26",
+      "disclosure_body": "You are directing this order. Hank is not a broker-dealer or investment adviser, does not recommend this trade, and exercises no discretion over your account \u2014 you decide and approve every order. When you approve, this order is sent to your connected brokerage through SnapTrade for execution. Execution is not guaranteed and may be delayed, partially filled, or rejected. The final price, filled quantity, and any commissions or fees are determined by your brokerage and market conditions and may differ from any estimate shown here. Orders may be irreversible once submitted. Review the details before approving.",
+      "consent_line": "I understand Hank is not advising this trade, that I am directing this order to my brokerage via SnapTrade, and that execution and pricing are not guaranteed.",
+      "disclosure_text_sha256": "3cf336bfd0d76ddcbdd0c6dd4c83ae257363a568dc2b483a63fa08f3572ced6e"
+    },
+    "practice_order": {
+      "sentence": "This is a practice order on this test installation. Approving it sends nothing to a broker and does not change your holdings."
+    }
+  }
+]

@@ -258,10 +258,14 @@ def _event_ts(entry: LogEntry) -> float:
 
 
 def _message_from_user_event(event: dict[str, Any]) -> Message:
-  return {
+  message: Message = {
     "role": "user",
     "content": event.get("content", ""),
   }
+  origin = event.get("origin")
+  if origin in ("client", "runner"):
+    message["origin"] = origin
+  return message
 
 
 def _message_from_assistant_event(event: dict[str, Any]) -> Message:

@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import asyncio
 import json as json_mod
 import os
 import time
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
+from weakref import WeakValueDictionary
 
 from .agent_session_log import _atomic_write_sidecar
 from .events import event_to_dict
@@ -14,6 +17,19 @@ from .session import GatewaySession, SessionStream
 from .session_recap import compute_recap, compute_recap_from_events
 from .secret_boundary import sanitize_tool_event
 from .server_models import _SIDECAR_SLUG_RE
+
+
+_TRANSCRIPT_SESSION_LOCKS: WeakValueDictionary[tuple[int, str, str], asyncio.Lock] = WeakValueDictionary()
+
+
+def _session_transcript_lock(transcript_dir: Optional[Path], session_id: str) -> asyncio.Lock:
+  loop = asyncio.get_running_loop()
+  key = (id(loop), "" if transcript_dir is None else str(transcript_dir), session_id)
+  lock = _TRANSCRIPT_SESSION_LOCKS.get(key)
+  if lock is None:
+    lock = asyncio.Lock()
+    _TRANSCRIPT_SESSION_LOCKS[key] = lock
+  return lock
 
 
 _OPENAI_REPLAY_ONLY_KEYS = frozenset({
@@ -84,23 +100,7 @@ def _maybe_write_chat_log_meta(
   )
 
 
-def _write_transcript(
-  transcript_dir: Optional[Path],
-  session_id: str,
-  entry: Dict[str, Any],
-  *,
-  user_id: str | None = None,
-  channel: str | None = None,
-  write_chat_log_meta: Callable[..., None] = _maybe_write_chat_log_meta,
-  warn: Callable[..., None] | None = None,
-) -> None:
-  if transcript_dir is None:
-    return
-  try:
-    write_chat_log_meta(transcript_dir, session_id, user_id=user_id, channel=channel)
-  except Exception:
-    if warn is not None:
-      warn("Chat log sidecar write failed for %s (telemetry-only)", session_id, exc_info=True)
+def _serialize_transcript_entry(entry: Mapping[str, Any], *, ts: float | None = None) -> str:
   # Sanitize at WRITE time, not only on the read path: replay-only OpenAI state
   # (encrypted_content, text/thinking signatures, history version) must never be
   # persisted to GATEWAY_LOG_DIR at all. Sanitizing only when transcripts are read
@@ -110,13 +110,45 @@ def _write_transcript(
     _log_safe_openai_history(dict(entry)),
     sink="chat_transcript",
   )
-  payload["ts"] = time.time()
+  payload["ts"] = time.time() if ts is None else ts
+  return json_mod.dumps(payload, default=str) + "\n"
+
+
+_TRANSCRIPT_YIELD_CHUNK = 128
+_TRANSCRIPT_YIELD_SLEEP_S = 0.0002
+
+
+def _write_transcript_batch(
+  transcript_dir: Optional[Path],
+  session_id: str,
+  entries: Sequence[Mapping[str, Any]],
+  *,
+  user_id: str | None = None,
+  channel: str | None = None,
+  write_chat_log_meta: Callable[..., None] = _maybe_write_chat_log_meta,
+  warn: Callable[..., None] | None = None,
+) -> bool:
+  if transcript_dir is None:
+    return False
+  if not entries:
+    return True
+  try:
+    write_chat_log_meta(transcript_dir, session_id, user_id=user_id, channel=channel)
+  except Exception:
+    if warn is not None:
+      warn("Chat log sidecar write failed for %s (telemetry-only)", session_id, exc_info=True)
   path = transcript_dir / f"{session_id}.jsonl"
+  total = len(entries)
   try:
     with open(path, "a", encoding="utf-8") as handle:
-      handle.write(json_mod.dumps(payload, default=str) + "\n")
+      for start in range(0, total, _TRANSCRIPT_YIELD_CHUNK):
+        batch_slice = entries[start : start + _TRANSCRIPT_YIELD_CHUNK]
+        chunk_text = "".join(_serialize_transcript_entry(entry) for entry in batch_slice)
+        handle.write(chunk_text)
+        if start + _TRANSCRIPT_YIELD_CHUNK < total:
+          time.sleep(_TRANSCRIPT_YIELD_SLEEP_S)
   except Exception:
-    pass
+    return False
   try:
     meta_path = transcript_dir / f"{session_id}.meta.json"
     if meta_path.exists():
@@ -124,6 +156,65 @@ def _write_transcript(
       os.utime(meta_path, (transcript_mtime, transcript_mtime))
   except OSError:
     pass
+  return True
+
+
+def _write_transcript(
+  transcript_dir: Optional[Path],
+  session_id: str,
+  entry: Dict[str, Any],
+  *,
+  user_id: str | None = None,
+  channel: str | None = None,
+  write_chat_log_meta: Callable[..., None] = _maybe_write_chat_log_meta,
+  warn: Callable[..., None] | None = None,
+) -> bool:
+  return _write_transcript_batch(
+    transcript_dir,
+    session_id,
+    (entry,),
+    user_id=user_id,
+    channel=channel,
+    write_chat_log_meta=write_chat_log_meta,
+    warn=warn,
+  )
+
+
+async def _write_transcript_async(
+  transcript_dir: Optional[Path],
+  session_id: str,
+  entry: Dict[str, Any],
+  *,
+  user_id: str | None = None,
+  channel: str | None = None,
+  write_transcript: Callable[..., Any] | None = None,
+  write_chat_log_meta: Callable[..., None] = _maybe_write_chat_log_meta,
+  warn: Callable[..., None] | None = None,
+) -> bool:
+  if transcript_dir is None and write_transcript is None:
+    return False
+  lock = _session_transcript_lock(transcript_dir, session_id)
+  async with lock:
+    if write_transcript is not None:
+      written = await asyncio.to_thread(
+        write_transcript,
+        transcript_dir,
+        session_id,
+        entry,
+        user_id=user_id,
+        channel=channel,
+      )
+      return written is not False
+    return await asyncio.to_thread(
+      _write_transcript_batch,
+      transcript_dir,
+      session_id,
+      (entry,),
+      user_id=user_id,
+      channel=channel,
+      write_chat_log_meta=write_chat_log_meta,
+      warn=warn,
+    )
 
 
 def _write_turn_transcript_entry(
@@ -135,24 +226,203 @@ def _write_turn_transcript_entry(
   session_id: str,
   user_id: str | None,
   channel: str | None,
-  write_transcript: Callable[..., None],
-) -> None:
+  write_transcript: Callable[..., Any],
+) -> bool:
   """Append one turn-log entry to the session transcript, once per ``seq``.
 
   The one writer for a turn's log entries: a live stream subscriber writes each
   entry as it sends it, and the turn's close writes whatever no subscriber sent
   — the tail a client that stopped reading at the terminal never saw.
+  Acknowledges ``seq`` only when the append succeeded (or was handled by a
+  legacy void writer), so a transient I/O failure can be retried at close or
+  included by cumulative recap.
   """
   if seq in active_turn.transcript_written_seqs:
-    return
-  active_turn.transcript_written_seqs.add(seq)
-  write_transcript(
+    return True
+  written = write_transcript(
     transcript_dir,
     session_id,
     event,
     user_id=user_id,
     channel=channel,
   )
+  if written is False:
+    return False
+  active_turn.transcript_written_seqs.add(seq)
+  return True
+
+
+async def _write_turn_transcript_entries_async(
+  active_turn: SessionStream,
+  seq_events: Sequence[tuple[int, Dict[str, Any]]],
+  *,
+  transcript_dir: Optional[Path],
+  session_id: str,
+  user_id: str | None,
+  channel: str | None,
+  write_transcript: Callable[..., Any] | None = None,
+  write_chat_log_meta: Callable[..., None] = _maybe_write_chat_log_meta,
+  warn: Callable[..., None] | None = None,
+) -> bool:
+  """Append a batch of ``(seq, event)`` pairs off the HTTP event loop, exact-once per ``seq``."""
+  if not seq_events:
+    return True
+  if transcript_dir is None and write_transcript is None:
+    return False
+  lock = _session_transcript_lock(transcript_dir, session_id)
+  async with lock:
+    seen: set[int] = set()
+    pending: list[tuple[int, Dict[str, Any]]] = []
+    for raw_seq, event in seq_events:
+      seq = int(raw_seq)
+      if seq in active_turn.transcript_written_seqs or seq in seen:
+        continue
+      seen.add(seq)
+      pending.append((seq, event))
+    if not pending:
+      return True
+    if write_transcript is not None:
+      def _write_custom() -> tuple[list[int], bool]:
+        acked: list[int] = []
+        all_ok = True
+        for seq, event in pending:
+          res = write_transcript(
+            transcript_dir,
+            session_id,
+            event,
+            user_id=user_id,
+            channel=channel,
+          )
+          if res is False:
+            all_ok = False
+          else:
+            acked.append(seq)
+        return acked, all_ok
+
+      acked_seqs, ok = await asyncio.to_thread(_write_custom)
+      active_turn.transcript_written_seqs.update(acked_seqs)
+      return ok
+
+    ok = await asyncio.to_thread(
+      _write_transcript_batch,
+      transcript_dir,
+      session_id,
+      [event for _, event in pending],
+      user_id=user_id,
+      channel=channel,
+      write_chat_log_meta=write_chat_log_meta,
+      warn=warn,
+    )
+    if ok:
+      active_turn.transcript_written_seqs.update(seq for seq, _ in pending)
+    return ok
+
+
+async def _catch_up_turn_transcript_async(
+  active_turn: SessionStream,
+  event_log: Any,
+  *,
+  transcript_dir: Optional[Path],
+  session_id: str,
+  user_id: str | None,
+  channel: str | None,
+  event_for_wire_fn: Callable[[Any, Any], Dict[str, Any]],
+  write_transcript: Callable[..., Any] | None = None,
+  write_chat_log_meta: Callable[..., None] = _maybe_write_chat_log_meta,
+  warn: Callable[..., None] | None = None,
+) -> bool:
+  """Flush all unwritten ``event_log`` entries in a single worker-thread batch under the session lock."""
+  if transcript_dir is None and write_transcript is None:
+    return False
+  lock = _session_transcript_lock(transcript_dir, session_id)
+  async with lock:
+    written_snapshot = frozenset(active_turn.transcript_written_seqs)
+    internal_entries = getattr(event_log, "_entries", None)
+    entries_snapshot = (
+      tuple(internal_entries)
+      if isinstance(internal_entries, list)
+      else tuple(event_log.entries)
+    )
+    if not entries_snapshot:
+      return True
+
+    if write_transcript is not None:
+      def _write_custom_catchup() -> tuple[list[int], bool]:
+        acked: list[int] = []
+        all_ok = True
+        seen_seqs: set[int] = set()
+        for idx, entry in enumerate(entries_snapshot, start=1):
+          seq = int(entry.seq)
+          if seq in written_snapshot or seq in seen_seqs:
+            continue
+          seen_seqs.add(seq)
+          res = write_transcript(
+            transcript_dir,
+            session_id,
+            event_for_wire_fn(entry, event_log),
+            user_id=user_id,
+            channel=channel,
+          )
+          if res is False:
+            all_ok = False
+          else:
+            acked.append(seq)
+          if idx % _TRANSCRIPT_YIELD_CHUNK == 0:
+            time.sleep(0)
+        return acked, all_ok
+
+      acked_seqs, ok = await asyncio.to_thread(_write_custom_catchup)
+      active_turn.transcript_written_seqs.update(acked_seqs)
+      return ok
+
+    def _prepare_and_write_batch() -> tuple[list[int], bool]:
+      if transcript_dir is None:
+        return [], False
+      seqs: list[int] = []
+      seen_seqs: set[int] = set()
+      unwritten: list[Any] = []
+      for entry in entries_snapshot:
+        seq = int(entry.seq)
+        if seq in written_snapshot or seq in seen_seqs:
+          continue
+        seen_seqs.add(seq)
+        seqs.append(seq)
+        unwritten.append(entry)
+      if not unwritten:
+        return [], True
+      try:
+        write_chat_log_meta(transcript_dir, session_id, user_id=user_id, channel=channel)
+      except Exception:
+        if warn is not None:
+          warn("Chat log sidecar write failed for %s (telemetry-only)", session_id, exc_info=True)
+      path = transcript_dir / f"{session_id}.jsonl"
+      total = len(unwritten)
+      try:
+        with open(path, "a", encoding="utf-8") as handle:
+          for start in range(0, total, _TRANSCRIPT_YIELD_CHUNK):
+            batch_slice = unwritten[start : start + _TRANSCRIPT_YIELD_CHUNK]
+            chunk_text = "".join(
+              _serialize_transcript_entry(event_for_wire_fn(item, event_log))
+              for item in batch_slice
+            )
+            handle.write(chunk_text)
+            if start + _TRANSCRIPT_YIELD_CHUNK < total:
+              time.sleep(_TRANSCRIPT_YIELD_SLEEP_S)
+      except Exception:
+        return [], False
+      try:
+        meta_path = transcript_dir / f"{session_id}.meta.json"
+        if meta_path.exists():
+          transcript_mtime = path.stat().st_mtime
+          os.utime(meta_path, (transcript_mtime, transcript_mtime))
+      except OSError:
+        pass
+      return seqs, True
+
+    seqs, ok = await asyncio.to_thread(_prepare_and_write_batch)
+    if ok:
+      active_turn.transcript_written_seqs.update(seqs)
+    return ok
 
 
 def _cleanup_old_transcripts(

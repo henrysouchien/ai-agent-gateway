@@ -184,3 +184,43 @@ def test_non_approval_child_events_remain_isolated_from_parent_log() -> None:
     "text": "child-only",
     "sub_agent_id": "sub0:parent-session",
   }]
+
+
+@pytest.mark.parametrize(
+  "event_type",
+  ["soft_budget_steer", "soft_budget_final"],
+)
+def test_child_soft_budget_events_forward_to_parent_log_with_v1_attribution(
+  event_type: str,
+) -> None:
+  from agent_gateway.event_adapter import adapt_event
+
+  parent_log = EventLog(session_id="parent-session")
+  child_log = _build_child_event_log(
+    parent_log=parent_log,
+    event_log_cls=EventLog,
+    sub_session_id="sub0:parent-session",
+    activity=_ChildActivity(),
+    progress_cb=None,
+    on_sub_event=None,
+  )
+
+  child_log.append({
+    "type": event_type,
+    "kind": "sub_agent",
+    "observed": 100,
+    "threshold": 100,
+  })
+
+  assert len(parent_log.entries) == 1
+  forwarded = parent_log.entries[0].event
+  assert forwarded == {
+    "type": event_type,
+    "kind": "sub_agent",
+    "observed": 100,
+    "threshold": 100,
+    "sub_agent_id": "sub0:parent-session",
+  }
+  adapted = adapt_event(forwarded, schema_version=1)
+  assert adapted is not None
+  assert adapted["sub_agent_id"] == "sub0:parent-session"

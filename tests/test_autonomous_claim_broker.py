@@ -1,4 +1,5 @@
 from __future__ import annotations
+from control_plane.manifest_helpers import read_run_manifest, store_run_manifest
 
 import json
 import os
@@ -34,6 +35,7 @@ from agent_gateway.autonomous_runner_state import (
   AutonomousTask,
   release_claim_broker,
 )
+from agent_gateway import claim_signing_authority as authority_module
 from agent_gateway.claim_signing_authority import (
   GatewayClaimSigningAuthority,
 )
@@ -46,6 +48,10 @@ from gateway_test_support.autonomous_launch_test_support import (
   _bind,
   _ordinary_session_authority,
   _workload,
+)
+from gateway_test_support.placed_claim_authority import (
+  PLACED_EMAIL, PLACED_RISK_USER_ID,
+  placed_bundle, placed_claim_authority, verified_by_org_key_holder,
 )
 
 
@@ -79,17 +85,29 @@ def _broker_runtime(
   ttl_resolver: TtlResolver | None = None,
   session_ttl_seconds: int = 600,
   create_signer: bool = True,
+  placement: tuple[GatewayClaimSigningAuthority, str] | None = None,
+  person: tuple[str, str, int] | None = None,
+  workload: Any | None = None,
 ) -> _BrokerRuntime:
+  """`placement` is a placed runtime's installed authority and its key; `person`
+  the launching session's (owner id, email, Risk id) in place of the fixture's."""
   now_ns = time.time_ns()
   now_seconds = now_ns // 1_000_000_000
   authority = _ordinary_session_authority()
-  session_authority = AutonomousSessionAuthority.ordinary(
-    replace(
-      authority.ordinary_authority,
-      created_at=now_seconds - 1,
-      expires_at=now_seconds + session_ttl_seconds,
-    ),
+  ordinary = replace(
+    authority.ordinary_authority,
+    created_at=now_seconds - 1,
+    expires_at=now_seconds + session_ttl_seconds,
   )
+  if person is not None:
+    owner_id, email, risk_user_id = person
+    ordinary = replace(
+      ordinary, user_id=owner_id, owner_user_id=owner_id, raw_user_id=owner_id,
+      user_email=email, risk_user_id=risk_user_id, user_slug=None,
+      user_aliases=(owner_id, email),
+    )
+  session_authority = AutonomousSessionAuthority.ordinary(ordinary)
+  secret = _SECRET if placement is None else placement[1]
   with ExitStack() as resources:
     root = Path(resources.enter_context(TemporaryDirectory(prefix="claim-broker-test-"))).resolve()
     inbox = root / "operator-messages.jsonl"
@@ -106,19 +124,22 @@ def _broker_runtime(
       operator_inbox_inode=inbox_stat.st_ino,
     )
     envelope_json = sign_autonomous_launch_envelope(
-      _SECRET,
+      secret,
       task_id="bg_7",
       control_run_id="run-7",
-      owner_user_id="42",
+      owner_user_id=ordinary.owner_user_id,
       channel_id="ab" * 32,
       bind=_bind(),
-      workload=_workload(),
+      workload=_workload() if workload is None else workload,
       control_authority=control,
       session_authority=session_authority,
       now_ns=now_ns,
     )
     broker = AutonomousClaimBroker(
-      GatewayClaimSigningAuthority(_SECRET, ttl_resolver=ttl_resolver),
+      (
+        GatewayClaimSigningAuthority(_SECRET, ttl_resolver=ttl_resolver)
+        if placement is None else placement[0]
+      ),
       envelope_json,
       max_ttl_seconds=broker_max_ttl_seconds,
     )
@@ -156,6 +177,51 @@ def test_broker_signer_is_fixed_to_admitted_identity() -> None:
     assert verified is not None
     assert verified["user_id"] == "42"
     assert verified["user_email"] == "owner@example.test"
+  finally:
+    runtime.close()
+
+
+def test_placed_brokers_child_claims_name_the_placed_person(
+  tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  bundle = placed_bundle()
+  runtime = _broker_runtime(
+    placement=(placed_claim_authority(tmp_path, monkeypatch, bundle), bundle.claim_signing.key),
+    person=(str(PLACED_RISK_USER_ID), PLACED_EMAIL, PLACED_RISK_USER_ID),
+  )
+  try:
+    verified = verified_by_org_key_holder(runtime.claim_signer.sign_claim(ttl_seconds=45))
+    assert verified is not None
+    assert (verified["user_id"], verified["user_email"]) == (str(PLACED_RISK_USER_ID), PLACED_EMAIL)
+  finally:
+    runtime.close()
+
+
+def test_placed_broker_signs_nothing_for_a_launch_naming_another_person(
+  tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  bundle = placed_bundle()
+  signed: list[dict[str, Any]] = []
+  real_sign = authority_module.sign_user_claim
+
+  def recording_sign(key: str, **kwargs: Any) -> dict[str, str]:
+    signed.append(kwargs)
+    return real_sign(key, **kwargs)
+
+  monkeypatch.setattr(authority_module, "sign_user_claim", recording_sign)
+  # The fixture's launching session is another person: owner id 42.
+  runtime = _broker_runtime(
+    placement=(placed_claim_authority(tmp_path, monkeypatch, bundle), bundle.claim_signing.key),
+  )
+  try:
+    # The child is told a misplaced launch, by the authority's own code, not a broker fault.
+    with pytest.raises(
+      AutonomousClaimBrokerError,
+      match="rejected the request: claim_subject_not_delegated: ClaimSubjectNotDelegatedError: ",
+    ):
+      runtime.claim_signer.sign_claim(ttl_seconds=45)
+    assert signed == []
+    assert runtime.claim_broker.claims_served == 0
   finally:
     runtime.close()
 
@@ -326,12 +392,9 @@ def test_served_count_reaches_task_manifest_when_broker_closes(
       api_dir=tmp_path / "api",
       log_dir=tmp_path / "autonomous",
     )
+    store_run_manifest(tmp_path / "autonomous", registry._manifest_payload(record))
     assert registry._commit_terminal_manifest_or_fence(record) is True
-    manifest = json.loads(
-      (tmp_path / "autonomous" / "bg_7.task.json").read_text(
-        encoding="utf-8",
-      )
-    )
+    manifest = read_run_manifest(tmp_path / "autonomous", "bg_7")
     assert manifest["claims_served"] == served
     assert record.claims_served == served
     assert record.claim_broker is None
@@ -960,3 +1023,160 @@ signer.close()
     "key_value_present": False,
     "user_id": "42",
   }
+
+
+def test_broker_signs_investment_job_principal_claim_for_macro_desk_state(
+  monkeypatch: pytest.MonkeyPatch,
+  tmp_path: Path,
+) -> None:
+  import base64
+  from cryptography.hazmat.primitives import serialization
+  from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+  from agent_gateway.investment_capability_claim import (
+    INVESTMENT_CAPABILITY_CLAIM_PRIVATE_KEY_ENV,
+    InvestmentCapabilityClaimError,
+  )
+
+  private_key = Ed25519PrivateKey.generate()
+  raw_private = private_key.private_bytes(
+    encoding=serialization.Encoding.Raw,
+    format=serialization.PrivateFormat.Raw,
+    encryption_algorithm=serialization.NoEncryption(),
+  )
+  b64_private = base64.urlsafe_b64encode(raw_private).rstrip(b"=").decode("ascii")
+  monkeypatch.setenv(INVESTMENT_CAPABILITY_CLAIM_PRIVATE_KEY_ENV, b64_private)
+
+  runtime = _broker_runtime()
+  try:
+    signer = runtime.claim_signer
+    token = signer.sign_investment_job_principal_claim(
+      tool_name="get_macro_history",
+      jti="call_macro_1",
+    )
+    parts = token.split(".")
+    assert len(parts) == 3
+    payload_bytes = base64.urlsafe_b64decode(parts[1] + "=" * (-len(parts[1]) % 4))
+    payload = json.loads(payload_bytes.decode("utf-8"))
+    assert payload["tool_name"] == "get_macro_history"
+    assert payload["jti"] == "call_macro_1"
+    assert payload["kind"] == "job_principal"
+    assert payload["user_id"] == "7"
+    assert payload["tenant"]["storage_id"]
+    deadline = time.monotonic() + 2.0
+    while runtime.claim_broker.claims_served < 1 and time.monotonic() < deadline:
+      time.sleep(0.005)
+    assert runtime.claim_broker.claims_served == 1
+
+    with pytest.raises(InvestmentCapabilityClaimError):
+      signer.sign_investment_job_principal_claim(
+        tool_name="unsupported_tool",
+        jti="call_bad",
+      )
+
+    monkeypatch.delenv(INVESTMENT_CAPABILITY_CLAIM_PRIVATE_KEY_ENV, raising=False)
+    with pytest.raises(InvestmentCapabilityClaimError):
+      signer.sign_investment_job_principal_claim(
+        tool_name="get_macro_history",
+        jti="call_macro_2",
+      )
+    # Broker stays alive after an unavailable investment-key refusal.
+    claim = signer.sign_claim(ttl_seconds=30)
+    assert claim["AGENT_API_CLAIM_USER_ID"] == "42"
+  finally:
+    runtime.close()
+
+
+def test_broker_signs_investment_capability_claim_for_autonomous_quant_research(
+  monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  import base64
+  from cryptography.hazmat.primitives import serialization
+  from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+  from agent_gateway.investment_capability_claim import (
+    INVESTMENT_CAPABILITY_CLAIM_PRIVATE_KEY_ENV,
+    InvestmentCapabilityClaimError,
+    InvestmentCapabilityGrant,
+    configure_investment_capability_grants,
+    investment_capability_grants,
+  )
+  from agent_gateway.skill_limits import SkillExecutionLimits
+
+  private_key = Ed25519PrivateKey.generate()
+  raw_private = private_key.private_bytes(
+    encoding=serialization.Encoding.Raw,
+    format=serialization.PrivateFormat.Raw,
+    encryption_algorithm=serialization.NoEncryption(),
+  )
+  b64_private = base64.urlsafe_b64encode(raw_private).rstrip(b"=").decode("ascii")
+  monkeypatch.setenv(INVESTMENT_CAPABILITY_CLAIM_PRIVATE_KEY_ENV, b64_private)
+
+  previous_grants = investment_capability_grants()
+  configure_investment_capability_grants(
+    {
+      "quant-research": InvestmentCapabilityGrant(
+        capability_ids=("quant_research",),
+        effect_classes=("read", "research_write", "state_write"),
+        tool_names=(
+          "cancel_investment_run",
+          "get_investment_artifact",
+          "get_investment_capability",
+          "get_investment_run",
+          "list_investment_artifacts",
+          "list_investment_capabilities",
+          "start_quant_research",
+        ),
+      ),
+    }
+  )
+
+  quant_workload = replace(
+    _workload(),
+    mode="skill",
+    task=None,
+    skill="quant-research",
+    ticker="PCTY",
+    research_file_id=7,
+    admitted_skill_execution_limits=SkillExecutionLimits(),
+  )
+  runtime = _broker_runtime(workload=quant_workload)
+  try:
+    signer = runtime.claim_signer
+    token = signer.sign_investment_capability_claim(
+      tool_name="start_quant_research",
+      jti="call_quant_1",
+      skill_run_id="sr_quant_1",
+    )
+    parts = token.split(".")
+    assert len(parts) == 3
+    payload_bytes = base64.urlsafe_b64decode(parts[1] + "=" * (-len(parts[1]) % 4))
+    payload = json.loads(payload_bytes.decode("utf-8"))
+    assert payload["tool_name"] == "start_quant_research"
+    assert payload["jti"] == "call_quant_1"
+    assert payload["skill_run_id"] == "sr_quant_1"
+    assert payload["research_file_id"] == 7
+    assert payload["user_id"] == "7"
+    deadline = time.monotonic() + 2.0
+    while runtime.claim_broker.claims_served < 1 and time.monotonic() < deadline:
+      time.sleep(0.005)
+    assert runtime.claim_broker.claims_served == 1
+
+    with pytest.raises(InvestmentCapabilityClaimError):
+      signer.sign_investment_capability_claim(
+        tool_name="unsupported_tool",
+        jti="call_bad",
+        skill_run_id="sr_quant_1",
+      )
+
+    monkeypatch.delenv(INVESTMENT_CAPABILITY_CLAIM_PRIVATE_KEY_ENV, raising=False)
+    with pytest.raises(InvestmentCapabilityClaimError):
+      signer.sign_investment_capability_claim(
+        tool_name="start_quant_research",
+        jti="call_quant_2",
+        skill_run_id="sr_quant_1",
+      )
+    # Broker stays alive after an unavailable investment-key refusal.
+    claim = signer.sign_claim(ttl_seconds=30)
+    assert claim["AGENT_API_CLAIM_USER_ID"] == "42"
+  finally:
+    configure_investment_capability_grants(previous_grants)
+    runtime.close()

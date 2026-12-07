@@ -10,12 +10,11 @@ from agent_gateway.autonomous_runner import AutonomousRegistry
 from agent_gateway.control_plane.runs_helpers import AutonomousResumeRequest
 from agent_gateway.control_plane.runs_resume_helpers import _build_autonomous_resume_context
 
-from .manifest_helpers import write_v6_manifest
+from .manifest_helpers import run_manifest_exists, write_v6_manifest
 
 
 def _paths(log_dir: Path, task_id: str) -> dict[str, Path]:
   return {
-    "manifest": log_dir / f"{task_id}.task.json",
     "log": log_dir / f"{task_id}.log",
     "events": log_dir / f"{task_id}.events.jsonl",
     "operator": log_dir / f"{task_id}.operator-messages.jsonl",
@@ -105,7 +104,7 @@ def _write_resume_evidence(log_dir: Path, task_id: str) -> None:
 
 def _all_resume_evidence_exists(log_dir: Path, task_id: str) -> bool:
   paths = _paths(log_dir, task_id)
-  return all(path.exists() for path in paths.values())
+  return run_manifest_exists(log_dir, task_id) and all(path.exists() for path in paths.values())
 
 
 def _rehydrated_resume_context(tmp_path: Path) -> str:

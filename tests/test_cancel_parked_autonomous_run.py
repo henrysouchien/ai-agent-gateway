@@ -1,36 +1,44 @@
 """Cancelling a detached autonomous run through ``DELETE /control/runs/{id}``.
 
 A parked run (its ask recorded a durable continuation and its process exited)
-has no process to deliver a denial to, so cancelling it ends it: the run is
-cancelled first, the request is denied ``run_cancelled`` with no delivery row,
-and no successor is launched from its captured call. A live run's cancel still
-delivers the denial to the waiting process; an operator's deny of a parked run
-still relaunches.
+has no process to deliver a denial to, so cancelling it ends it first, then
+denies the request ``run_cancelled`` without a delivery row or a successor
+launched from its captured call. A live run also stops before its asks close;
+an operator's deny of a parked run still relaunches.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+import signal
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Callable
 
 import pytest
 
 from agent_gateway.approval_policy import ApprovalVote
 from agent_gateway.approvals import _record_durable_vote_and_continue
 from agent_gateway.approval_store import RUN_CANCELLED_REASON, SQLiteApprovalStore
+from agent_gateway.approval_remote import (
+  ApprovalRemoteOperation,
+  ApprovalRemoteReservationActive,
+  BoundApprovalRemoteClient,
+  encode_operation_result,
+  parse_remote_request,
+)
+from agent_gateway.approval_remote_store import (
+  RemoteApprovalRequestStore,
+  RuntimeExecutionAuditEmitter,
+)
 from agent_gateway.autonomous_runner import AutonomousRegistry
 from agent_gateway.control_plane.autonomous_approval_delivery import (
   autonomous_approval_delivery_context,
   autonomous_decision_unavailable,
   deliver_autonomous_approval_outbox,
-)
-from agent_gateway.control_plane.runs_helpers import (
-  _deny_autonomous_pending_approvals_for_cancel,
 )
 from agent_gateway.control_run_lifecycle import canonical_control_run_state
 from agent_gateway.session import GatewaySession
@@ -74,6 +82,7 @@ def _prepare(parked: Any, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
   Path(parked.root, f"{source.task_id}.events.jsonl").write_text(
     json.dumps(source.event_lines[0]) + "\n", encoding="utf-8",
   )
+  parked.registry._write_task_manifest(source)
   launches: list[dict[str, Any]] = []
 
   async def launch_process(**kwargs: Any) -> dict[str, str]:
@@ -113,6 +122,7 @@ def _app_state(registry: AutonomousRegistry, store: SQLiteApprovalStore) -> Simp
   return SimpleNamespace(
     gateway_approval_store=store,
     gateway_approval_policy=SingleUserApprovalPolicy(store=store),
+    subprocess_registry=registry,
     root_continue_hook=root_continue, child_continue_hook=child_continue,
   )
 
@@ -146,9 +156,10 @@ async def _delete_run(
   store: SQLiteApprovalStore,
   *,
   registry: AutonomousRegistry | None = None,
+  expected_state: str = "cancelled",
+  payload: dict[str, Any] | None = None,
 ) -> Exception | None:
-  """Cancel through ``control_plane/runs.py::delete_run``; the collected approval error it
-  raises (after the cancel) is returned, else ``None``."""
+  """Cancel through the real delete route and return any approval refusal."""
   from fastapi import HTTPException
 
   run_registry: AutonomousRegistry = registry if registry is not None else parked.registry
@@ -161,7 +172,12 @@ async def _delete_run(
   # The route answers with the record's projection at return: a parked run is already
   # `cancelled`; a live one carries `cancellation_requested` until its process exits.
   assert response.task_id == record.task_id
-  assert canonical_control_run_state(response.state) == "cancelled" or record.cancellation_requested is True
+  if payload is not None:
+    payload.update(response.model_dump(mode="json"))
+  state = canonical_control_run_state(response.state)
+  assert state == expected_state or (
+    state in {"running", "approval_pending"} and record.cancellation_requested is True
+  )
   return None
 
 
@@ -188,6 +204,7 @@ async def _durable_decision(
     authenticated=_owner(), tenant_storage_id="42", request_record=request_record,
     locator=locator, nonce=nonce, store=store, policy=SingleUserApprovalPolicy(store=store),
     decider_id="42", decider_role="owner", approved=approved,
+    caller_kind="human", decider_signed_in=True,
     allow_tool_type=False, reason=None, app_state=_app_state(registry, store),
   )
 
@@ -196,27 +213,18 @@ async def _crash_after_cancel_before_deny(
   parked: Any,
   prepared: SimpleNamespace,
 ) -> None:
-  """The gateway dies after ``registry.cancel`` and before the deny is written."""
-
-  async def die(*_args: Any, **_kwargs: Any) -> Any:
-    raise RuntimeError("gateway died after cancel, before the deny")
-
-  store = prepared.store
-  store.terminalize_pending_for_cancellation = die
-  try:
-    with pytest.raises(RuntimeError, match="gateway died after cancel"):
-      await _deny_autonomous_pending_approvals_for_cancel(
-        registry=parked.registry, record=prepared.source,
-        authenticated=_owner(),
-        app_state=_app_state(parked.registry, store),
-      )
-  finally:
-    del store.terminalize_pending_for_cancellation
-  # The exact crash state: the run is cancelled, the request still pending.
-  assert prepared.source.state == "killed"
-  assert canonical_control_run_state(prepared.source.state) == "cancelled"
-  pending = await prepared.store.get(prepared.approval_id)
-  assert pending is not None and pending.state == "pending_user"
+  """Rehearse a retained store-first crash record from before the cancel-first cutover."""
+  registry = parked.registry
+  prepared.source.cancellation_requested = True
+  close_error = await registry.close_pending_approvals_for_cancel(
+    prepared.source, approval_store=prepared.store,
+  )
+  assert close_error is None
+  # A retained old record can have a closed ask before its parked run stops.
+  # Startup reconciliation must still repair that compatibility frontier.
+  assert prepared.source.state == "awaiting_approval"
+  decided = await prepared.store.get(prepared.approval_id)
+  assert decided is not None and (decided.state, decided.decision_reason) == ("denied", RUN_CANCELLED_REASON)
   assert await prepared.store.get_autonomous_approval_delivery(
     prepared.approval_id, tool_call_id="call-original", nonce=prepared.nonce,
   ) is None
@@ -225,6 +233,7 @@ async def _crash_after_cancel_before_deny(
 
 async def _assert_call_not_executed(prepared: SimpleNamespace) -> None:
   binding, _ = await prepared.store._read_executable_binding_for_executor(
+    approval_id=prepared.approval_id,
     job_id="bg_7", tool_call_id="call-original", nonce=prepared.nonce,
     tenant_storage_id="42",
   )
@@ -242,6 +251,7 @@ def test_cancel_of_parked_run_ends_cancelled_and_launches_no_successor(
 
   parked = parked_detached_approval
   prepared = _prepare(parked, monkeypatch)
+  prepared.source.event_lines = []
 
   async def scenario() -> None:
     assert prepared.source.state == "awaiting_approval"
@@ -255,6 +265,72 @@ def test_cancel_of_parked_run_ends_cancelled_and_launches_no_successor(
     assert prepared.source.state == "killed"
     assert canonical_control_run_state(prepared.source.state) == "cancelled"
     await _assert_call_not_executed(prepared)
+
+  asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("execution_state", ["claimed", "completed"])
+def test_cancel_keeps_grant_of_an_approved_parked_call_already_consumed(
+  parked_detached_approval: Any,
+  owner_session_host_policy: Any,
+  monkeypatch: pytest.MonkeyPatch,
+  execution_state: str,
+) -> None:
+  from agent_gateway.approval_policy import PersistentGrant, utc_now
+
+  parked = parked_detached_approval
+  prepared = _prepare(parked, monkeypatch)
+  prepared.source.event_lines = []
+
+  async def scenario() -> None:
+    request = await prepared.store.get(prepared.approval_id)
+    assert request is not None
+    with prepared.store._connection() as conn:
+      conn.execute(
+        "UPDATE approval_requests SET tool_class = ? WHERE approval_id = ?",
+        ("external_write", request.approval_id),
+      )
+      conn.commit()
+    request = await prepared.store.get(prepared.approval_id)
+    assert request is not None
+    await prepared.store.update_request(replace(
+      request,
+      persistent_grant_scope="external_write:native_write",
+    ))
+    decision = await prepared.store.record_vote(
+      request.approval_id,
+      ApprovalVote(
+        vote_id="consumed-approval", approval_id=request.approval_id,
+        decider_id=request.user_id, decider_role="owner", decision="approved",
+        decision_reason="allow_tool_type", decided_at=utc_now(),
+        caller_kind="human", decider_signed_in=True,
+      ),
+    )
+    grant = await prepared.store.create_persistent_grant(PersistentGrant(
+      grant_id="grant-consumed", user_id=request.user_id, tool_name=request.tool_name,
+      scope_hint="external_write:native_write", args_predicate=None,
+      granted_at=utc_now(), expires_at=None, revoked_at=None,
+      granted_via_approval_id=request.approval_id, policy_id=request.policy_id,
+    ))
+    binding, _ = await prepared.store._read_executable_binding_for_executor(
+      approval_id=request.approval_id,
+      job_id="bg_7", tool_call_id="call-original", nonce=prepared.nonce,
+      tenant_storage_id=request.user_id,
+    )
+    assert await prepared.store._claim_executable_binding_for_executor(
+      binding=binding, decision_state_version=decision.state_version, claim_token="consumed-call",
+    ) is None
+    if execution_state == "completed":
+      await prepared.store._complete_executable_binding_for_executor(
+        binding=binding, decision_state_version=decision.state_version,
+        claim_token="consumed-call", tool_result=({"written": True}, None),
+      )
+    assert await _delete_run(parked, prepared.store) is None
+    assert prepared.source.cancellation_requested is True
+    assert await prepared.store.find_persistent_grant(
+      user_id=request.user_id, tool_name=request.tool_name, scope_hint=grant.scope_hint,
+    ) == grant
+    assert prepared.launches == []
 
   asyncio.run(scenario())
 
@@ -294,7 +370,8 @@ def test_operator_deny_of_parked_run_still_relaunches_with_the_denial(
     assert len(prepared.launches) == 1
     signed = prepared.launches[0]["approval_continuation"]
     assert (signed["decision"], signed["decision_reason"]) == ("denied", "Not this account")
-    assert signed["claim_token"] is None
+    assert signed["claim_token_sha256"] is None
+    assert prepared.launches[0]["approval_claim_token"] is None
     assert prepared.source.state == "continued"
     await _assert_call_not_executed(prepared)
 
@@ -319,6 +396,7 @@ def test_approve_after_cancel_neither_relaunches_nor_executes(
         vote_id="late-approve", approval_id=prepared.approval_id,
         decider_id="42", decider_role="owner", decision="approved",
         decision_reason=None, decided_at=datetime.now(UTC),
+        caller_kind="human", decider_signed_in=True,
       ),
     )
     assert (late.state, late.decision_reason) == ("denied", RUN_CANCELLED_REASON)
@@ -343,12 +421,12 @@ def test_approve_after_cancel_neither_relaunches_nor_executes(
   asyncio.run(scenario())
 
 
-def test_cancel_of_live_run_still_delivers_the_denial_to_its_process(
+def test_cancel_of_live_run_stops_first_and_closes_ask_without_delivery(
   parked_detached_approval: Any,
   owner_session_host_policy: Any,
   monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-  """(d) A run waiting live (no durable continuation) is unblocked with the denial."""
+  """A stopped run's pending ask closes in the store without live delivery."""
 
   parked = parked_detached_approval
   prepared = _prepare(parked, monkeypatch)
@@ -371,17 +449,124 @@ def test_cancel_of_live_run_still_delivers_the_denial_to_its_process(
 
     source.reaper_task = asyncio.create_task(reaped())
     await source.reaper_task
-    assert await _delete_run(parked, prepared.store) is None
-    assert [(item["control_run_id"], item["approval_id"], item["approved"]) for item in sent] == [
-      ("run-7", prepared.approval_id, False),
-    ]
+    payload: dict[str, Any] = {}
+    assert await _delete_run(parked, prepared.store, payload=payload) is None
+    assert payload["pending_approvals_close"] == {"status": "closed", "reason": None}
+    assert sent == []
     decided = await prepared.store.get(prepared.approval_id)
     assert decided is not None
     assert (decided.state, decided.decision_reason) == ("denied", RUN_CANCELLED_REASON)
     delivery = await prepared.store.get_autonomous_approval_delivery(
       prepared.approval_id, tool_call_id="call-original", nonce=prepared.nonce,
     )
-    assert delivery is not None and delivery["state"] == "published"
+    assert delivery is None
+    assert source.cancellation_requested is True
+    assert prepared.launches == []
+
+  asyncio.run(scenario())
+
+
+class _LiveProcess:
+  """An owned process still running, whatever it is sent."""
+
+  pid = 7_017
+  returncode = None
+
+
+def _own_live_process(
+  monkeypatch: pytest.MonkeyPatch,
+  record: Any,
+  observe: Callable[[int], None],
+) -> None:
+  """The record owns a live process group; ``observe`` sees each signal sent to it."""
+  from agent_gateway import autonomous_runner
+
+  monkeypatch.setattr(autonomous_runner, "_get_process_group_id", lambda pid: pid)
+  monkeypatch.setattr(
+    autonomous_runner,
+    "_signal_process_group",
+    lambda _group, signal_number: observe(signal_number),
+  )
+  record.proc = _LiveProcess()
+  record.process_group_pid = _LiveProcess.pid
+  record.process_group_id = _LiveProcess.pid
+
+
+def test_cancel_requests_the_childs_shutdown_before_closing_the_ask(
+  parked_detached_approval: Any,
+  owner_session_host_policy: Any,
+  monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  """The run owner's shutdown request precedes terminalizing the ask."""
+
+  parked = parked_detached_approval
+  prepared = _prepare(parked, monkeypatch)
+  source = prepared.source
+  source.state = "running"
+  source.approval_continuation = None
+  order: list[str] = []
+
+  async def send_approval_decision(control_run_id: str, **kwargs: Any) -> dict[str, Any]:
+    _ = control_run_id
+    with kwargs["publication_transaction"]():
+      pass
+    return {"delivered": True}
+
+  original_cancel = prepared.store.cancel_undecided
+
+  async def cancel_ask(*args: Any, **kwargs: Any) -> Any:
+    result = await original_cancel(*args, **kwargs)
+    order.append("ask_terminalized")
+    return result
+
+  monkeypatch.setattr(parked.registry, "send_approval_decision", send_approval_decision)
+  monkeypatch.setattr(prepared.store, "cancel_undecided", cancel_ask)
+  _own_live_process(
+    monkeypatch, source, lambda signal_number: order.append(signal.Signals(signal_number).name),
+  )
+
+  async def scenario() -> None:
+    async def reaped() -> None:
+      return None
+
+    source.reaper_task = asyncio.create_task(reaped())
+    await source.reaper_task
+    assert await _delete_run(parked, prepared.store) is None
+    assert order.index("SIGTERM") < order.index("ask_terminalized")
+    decided = await prepared.store.get(prepared.approval_id)
+    assert decided is not None
+    assert (decided.state, decided.decision_reason) == ("denied", RUN_CANCELLED_REASON)
+    assert source.cancellation_requested is True
+
+  asyncio.run(scenario())
+
+
+def test_cancel_of_a_parked_run_whose_process_is_still_ending_sends_it_no_signal(
+  parked_detached_approval: Any,
+  owner_session_host_policy: Any,
+  monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  """A parked child's turn is over; its window waits for the parked terminal unsignalled."""
+
+  parked = parked_detached_approval
+  prepared = _prepare(parked, monkeypatch)
+  source = prepared.source
+  source.state = "running"
+  assert source.approval_continuation is not None
+  signals: list[int] = []
+  _own_live_process(monkeypatch, source, signals.append)
+
+  async def scenario() -> None:
+    async def reaped() -> None:
+      return None
+
+    source.reaper_task = asyncio.create_task(reaped())
+    await source.reaper_task
+    assert await _delete_run(parked, prepared.store) is None
+    assert signals == []
+    decided = await prepared.store.get(prepared.approval_id)
+    assert decided is not None
+    assert (decided.state, decided.decision_reason) == ("denied", RUN_CANCELLED_REASON)
     assert source.cancellation_requested is True
     assert prepared.launches == []
 
@@ -393,7 +578,7 @@ def test_crash_between_cancel_and_deny_refuses_a_late_approve(
   owner_session_host_policy: Any,
   monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-  """(e1) Killed run, pending request: an approve on the durable route launches nothing."""
+  """(e1) Killed run, pending request: the approve reads the cancel's denial, launches nothing."""
 
   parked = parked_detached_approval
   prepared = _prepare(parked, monkeypatch)
@@ -403,10 +588,63 @@ def test_crash_between_cancel_and_deny_refuses_a_late_approve(
     approved = await _durable_decision(
       parked.registry, prepared.store, prepared.approval_id, approved=True,
     )
-    # The registry refuses the continuation of a run that is no longer parked.
-    assert approved["continuation"]["status"] == "not_restorable"
+    # The cancel's unwritten denial is written first, so the approve is a conflict
+    # with that denial, as after a finished cancel (c): no vote, no continuation.
+    assert approved["outcome"] == "conflict"
+    assert "continuation" not in approved
     assert prepared.launches == []
-    assert prepared.source.state == "killed"
+    assert prepared.source.state == "awaiting_approval"
+    await _assert_call_not_executed(prepared)
+
+  asyncio.run(scenario())
+
+
+def test_crash_between_cancel_and_deny_does_not_store_a_late_approve_as_approved(
+  parked_detached_approval: Any,
+  owner_session_host_policy: Any,
+  monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  """Killed run, pending request: the call never executes, so no record may read as an approved action."""
+
+  parked = parked_detached_approval
+  prepared = _prepare(parked, monkeypatch)
+
+  async def scenario() -> None:
+    await _crash_after_cancel_before_deny(parked, prepared)
+    await _durable_decision(
+      parked.registry, prepared.store, prepared.approval_id, approved=True,
+    )
+    after = await prepared.store.get(prepared.approval_id)
+    assert after is not None
+    assert (after.state, after.decision_reason) == ("denied", RUN_CANCELLED_REASON)
+    assert after.decision == "denied"
+    await _assert_call_not_executed(prepared)
+
+  asyncio.run(scenario())
+
+
+def test_crash_between_cancel_and_deny_late_deny_reads_the_cancel_not_a_relaunch(
+  parked_detached_approval: Any,
+  owner_session_host_policy: Any,
+  monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  """A deny in the crash window matches the cancel's denial: the run stays killed."""
+
+  parked = parked_detached_approval
+  prepared = _prepare(parked, monkeypatch)
+
+  async def scenario() -> None:
+    await _crash_after_cancel_before_deny(parked, prepared)
+    deny = await _durable_decision(
+      parked.registry, prepared.store, prepared.approval_id, approved=False,
+    )
+    assert deny["outcome"] == "already_decided"
+    assert deny["continuation"]["status"] == "not_restorable"
+    after = await prepared.store.get(prepared.approval_id)
+    assert after is not None
+    assert (after.state, after.decision_reason) == ("denied", RUN_CANCELLED_REASON)
+    assert prepared.launches == []
+    assert prepared.source.state == "awaiting_approval"
     await _assert_call_not_executed(prepared)
 
   asyncio.run(scenario())
@@ -459,3 +697,232 @@ def test_crash_between_cancel_and_deny_survives_restart_and_redelete(
     await _assert_call_not_executed(prepared)
 
   asyncio.run(scenario())
+
+
+def test_cancel_of_a_dead_run_with_a_pending_ask_denies_it_without_an_error(
+  parked_detached_approval: Any,
+  owner_session_host_policy: Any,
+  monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  """A failed run (its process died in a live wait, no durable continuation) still holding a
+  pending ask: DELETE denies the ask ``run_cancelled`` and answers without an error."""
+
+  parked = parked_detached_approval
+  prepared = _prepare(parked, monkeypatch)
+  source = prepared.source
+  source.state = "failed"
+  source.approval_continuation = None
+
+  async def scenario() -> None:
+    error = await _delete_run(parked, prepared.store, expected_state="failed")
+    assert error is None, (
+      f"the cancel of a dead run answered an error: {error!r}, caused by {error.__cause__!r}"
+    )
+    decided = await prepared.store.get(prepared.approval_id)
+    assert decided is not None
+    assert (decided.state, decided.decision_reason) == ("denied", RUN_CANCELLED_REASON)
+    assert prepared.launches == []
+
+  asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("remote", [False, True])
+def test_startup_reconciliation_denies_pending_ask_of_killed_manifest_on_boot(
+  parked_detached_approval: Any,
+  owner_session_host_policy: Any,
+  monkeypatch: pytest.MonkeyPatch,
+  remote: bool,
+) -> None:
+  """If a manifest on disk is killed while its parked ask is still pending_user,
+  AutonomousRegistry startup reconciliation transitions the ask to denied/run_cancelled
+  before any vote route serves."""
+
+  parked = parked_detached_approval
+  prepared = _prepare(parked, monkeypatch)
+  source = prepared.source
+  source.cancellation_requested = True
+  source.state = "killed"
+  source.error = "Process terminated by user"
+  parked.registry._write_task_manifest(source)
+
+  async def scenario() -> None:
+    before = await prepared.store.get(prepared.approval_id)
+    assert before is not None and before.state == "pending_user"
+    calls: list[str] = []
+
+    class ReconciliationTransport:
+      def post(self, operation: ApprovalRemoteOperation, body: bytes) -> tuple[int, bytes]:
+        decoded, payload = parse_remote_request(body, url_operation=operation)
+        assert decoded == "request.reconcile_cancelled_parked"
+        calls.append(decoded)
+        result = prepared.store.reconcile_cancelled_parked_approval_sync(**payload)
+        return 200, encode_operation_result(operation, result)
+
+    client = BoundApprovalRemoteClient(sync_transport=ReconciliationTransport())
+    startup_store = (
+      RemoteApprovalRequestStore(client, audit_emitter=RuntimeExecutionAuditEmitter(client))
+      if remote else prepared.store
+    )
+    restarted = AutonomousRegistry(
+      api_dir=Path(__file__).resolve().parents[3] / "api",
+      log_dir=parked.root, approval_store=startup_store,
+    )
+
+    async def no_launch(**_kwargs: Any) -> dict[str, str]:
+      raise AssertionError("startup-reconciled gateway launched a successor")
+
+    monkeypatch.setattr(restarted, "start", no_launch)
+    assert calls == (["request.reconcile_cancelled_parked"] if remote else [])
+    after = await prepared.store.get(prepared.approval_id)
+    assert after is not None
+    assert (after.state, after.decision_reason) == ("denied", RUN_CANCELLED_REASON)
+    approve = await _durable_decision(
+      restarted, prepared.store, prepared.approval_id, approved=True,
+    )
+    assert approve["outcome"] == "conflict"
+    assert "continuation" not in approve
+    assert prepared.launches == []
+
+  asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("failure", ["identity", "exception", "still_pending"])
+def test_cancel_stops_the_run_first_and_reports_not_yet_closed_when_pending_ask_cannot_terminalize(
+  parked_detached_approval: Any,
+  owner_session_host_policy: Any,
+  monkeypatch: pytest.MonkeyPatch,
+  failure: str,
+) -> None:
+  parked = parked_detached_approval
+  prepared = _prepare(parked, monkeypatch)
+  cancellations: list[str] = []
+
+  async def cancel(task_id: str, **_kwargs: Any) -> None:
+    cancellations.append(task_id)
+    prepared.source.state = "killed"
+
+  async def refuse(approval_id: str, **kwargs: Any) -> Any:
+    from agent_gateway.approval_store import CancellationOutcome
+
+    if failure == "exception":
+      raise RuntimeError("terminalization failed")
+    current = await prepared.store.get(approval_id)
+    return CancellationOutcome(
+      cancellation_id=str(kwargs.get("cancellation_id") or f"cancel:{approval_id}"),
+      approval_id=approval_id,
+      operation="cancel_undecided",
+      outcome="refused" if failure == "identity" else "lost",
+      found_state="pending_user",
+      ended_ask=False,
+      request=current,
+    )
+
+  monkeypatch.setattr(parked.registry, "cancel", cancel)
+  monkeypatch.setattr(prepared.store, "cancel_undecided", refuse)
+
+  async def scenario() -> None:
+    payload: dict[str, Any] = {}
+    assert await _delete_run(parked, prepared.store, payload=payload) is None
+    assert cancellations == [prepared.source.task_id]
+    assert prepared.source.state == "killed"
+    assert payload["state"] == "cancelled"
+    assert payload["pending_approvals_close"]["status"] == "not_yet_closed"
+    assert payload["pending_approvals_close"]["reason"]
+    pending = await prepared.store.get(prepared.approval_id)
+    assert pending is not None and pending.state == "pending_user"
+
+  asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("failure", [ApprovalRemoteReservationActive, KeyError])
+def test_startup_reconciliation_tolerates_reserved_or_missing_approval(
+  parked_detached_approval: Any,
+  owner_session_host_policy: Any,
+  monkeypatch: pytest.MonkeyPatch,
+  failure: type[Exception],
+) -> None:
+  parked = parked_detached_approval
+  prepared = _prepare(parked, monkeypatch)
+
+  def refuse(*_args: Any, **_kwargs: Any) -> Any:
+    raise failure()
+
+  monkeypatch.setattr(prepared.store, "reconcile_cancelled_parked_approval_sync", refuse)
+  restarted = AutonomousRegistry(
+    api_dir=Path(__file__).resolve().parents[3] / "api",
+    log_dir=parked.root, approval_store=prepared.store,
+  )
+  assert restarted._tasks[prepared.source.task_id].state == "awaiting_approval"
+  pending = asyncio.run(prepared.store.get(prepared.approval_id))
+  assert pending is not None and pending.state == "pending_user"
+
+
+def test_startup_reconciliation_ignores_non_mapping_continuation() -> None:
+  registry: Any = object.__new__(AutonomousRegistry)
+
+  def unexpected(*_args: Any, **_kwargs: Any) -> Any:
+    raise AssertionError("malformed continuation reached the approval store")
+
+  registry._approval_store = SimpleNamespace(
+    reconcile_cancelled_parked_approval_sync=unexpected,
+  )
+  registry._tasks = {"bg_bad": SimpleNamespace(approval_continuation=["not", "a", "mapping"])}
+  registry._reconcile_cancelled_parked_approvals()
+
+
+def test_cancel_with_held_terminal_cancels_parked_record_after_reaper(
+  parked_detached_approval: Any,
+  owner_session_host_policy: Any,
+  monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  """Held-terminal cancel preserves child facts during reap, then cancels a parked ask."""
+  del owner_session_host_policy
+  parked = parked_detached_approval
+  prepared = _prepare(parked, monkeypatch)
+  record = prepared.source
+  record.state = "running"
+  record.event_channel_ack_started = True
+  record.cancellation_requested = False
+  record.exit_code = 0
+  record.completed_at = 1.0
+
+  async def scenario() -> None:
+    async def reaped() -> None:
+      assert record.cancellation_requested is False
+      record.state = "awaiting_approval"
+
+    record.reaper_task = asyncio.create_task(reaped())
+    response = await parked.registry.cancel(record.task_id)
+    assert response["state"] == "killed"
+    assert record.state == "killed"
+    assert record.cancellation_requested is True
+    assert record.completed_at is not None
+    assert prepared.launches == []
+
+  asyncio.run(scenario())
+
+@pytest.mark.parametrize("shutdown_requested", [False, True])
+def test_parked_terminal_settlement_names_the_cancellation_owner(
+  parked_detached_approval: Any,
+  owner_session_host_policy: Any,
+  monkeypatch: pytest.MonkeyPatch,
+  shutdown_requested: bool,
+) -> None:
+  del owner_session_host_policy
+  parked = parked_detached_approval
+  prepared = _prepare(parked, monkeypatch)
+  record = prepared.source
+  record.state = "completed"
+  record.exit_code = 0
+  record.error = None
+  record.cancellation_requested = True
+  record.shutdown_requested = shutdown_requested
+  record.event_channel_projected_events = [{
+    "type": "stream_complete", "terminal_disposition": "awaiting_approval",
+  }]
+  assert parked.registry._apply_terminal_event_state(record) is True
+  assert record.state == "killed"
+  assert record.error == (
+    "Process terminated during gateway shutdown" if shutdown_requested
+    else "Process terminated by user"
+  )

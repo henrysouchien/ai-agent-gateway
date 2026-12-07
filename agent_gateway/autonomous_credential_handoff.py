@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
+import re
 import sys
-from dataclasses import dataclass
-from typing import Any, BinaryIO, Callable
+from dataclasses import dataclass, field
+from typing import Any, BinaryIO, Callable, Literal, Mapping
 
 from model_authority.binding import CredentialHandle
 from hank_model_transport.capability_execution import MaterializedCredential
@@ -20,6 +23,7 @@ _HANDOFF_FIELDS = frozenset({
   "credential_handle",
   "auth_config",
   "session_token",
+  "approval_claim_token",
 })
 _HANDLE_FIELDS = frozenset({
   "handle_id",
@@ -36,6 +40,9 @@ class AutonomousLaunchSecrets:
 
   credential: MaterializedCredential
   session_token: str | None
+  # The parent's claim for the one approved call this launch continues, or None.
+  # It lives in the child's memory only; the signed continuation holds its digest.
+  approval_claim_token: str | None = field(default=None, repr=False)
 
 
 def _closed_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -76,6 +83,7 @@ def encode_autonomous_credential_handoff(
   materialized: MaterializedCredential,
   *,
   session_token: str | None = None,
+  approval_claim_token: str | None = None,
 ) -> bytes:
   """Encode launch secrets for the anonymous subprocess pipe."""
 
@@ -89,12 +97,19 @@ def encode_autonomous_credential_handoff(
     or session_token != session_token.strip()
   ):
     raise ValueError("autonomous session token must be canonical text")
+  if approval_claim_token is not None and (
+    type(approval_claim_token) is not str
+    or not approval_claim_token
+    or approval_claim_token != approval_claim_token.strip()
+  ):
+    raise ValueError("autonomous approval claim token must be canonical text")
   payload = {
     "version": 2,
     "transport": AUTONOMOUS_CREDENTIAL_HANDOFF_STDIN,
     "credential_handle": _handle_payload(materialized.handle),
     "auth_config": dict(materialized.auth_config),
     "session_token": session_token,
+    "approval_claim_token": approval_claim_token,
   }
   try:
     return json.dumps(
@@ -107,6 +122,113 @@ def encode_autonomous_credential_handoff(
     raise ValueError(
       "autonomous credential material is not JSON serializable"
     ) from exc
+
+
+def claim_token_sha256(claim_token: str) -> str:
+  """The digest a signed continuation holds in place of its claim token."""
+
+  return hashlib.sha256(claim_token.encode("utf-8")).hexdigest()
+
+
+_CLAIM_DIGEST = re.compile(r"[0-9a-f]{64}")
+
+
+@dataclass(frozen=True, slots=True)
+class ApprovalLaunchClaim:
+  """The claim a signed approval continuation names, parsed once at admission.
+
+  An approved call names the digest of its claim token; a denied one names
+  none. ``claim_token_sha256`` is exactly 64 lowercase hex or ``None``.
+  """
+
+  decision: Literal["approved", "denied"]
+  claim_token_sha256: str | None
+
+  @classmethod
+  def parse(cls, continuation: object) -> "ApprovalLaunchClaim":
+    if not isinstance(continuation, Mapping):
+      raise ValueError("autonomous approval continuation must be an object")
+    decision = continuation.get("decision")
+    if decision not in ("approved", "denied"):
+      raise ValueError(
+        "autonomous approval continuation decision must be approved or denied"
+      )
+    digest = continuation.get("claim_token_sha256")
+    if digest is not None and (
+      type(digest) is not str or _CLAIM_DIGEST.fullmatch(digest) is None
+    ):
+      raise ValueError(
+        "autonomous approval continuation claim digest must be 64 lowercase hex"
+      )
+    if decision == "approved" and digest is None:
+      raise ValueError(
+        "autonomous approved continuation names no claim token digest"
+      )
+    if decision == "denied" and digest is not None:
+      raise ValueError(
+        "autonomous continuation names a claim token digest "
+        "though its call is not approved"
+      )
+    for job_field in ("job_id", "owner_job_id"):
+      if job_field in continuation:
+        raw_job = continuation[job_field]
+        if (
+          type(raw_job) is not str
+          or not raw_job
+          or raw_job != raw_job.strip()
+        ):
+          raise ValueError(
+            f"autonomous approval continuation {job_field} must be a canonical non-empty string"
+          )
+    return cls(decision=decision, claim_token_sha256=digest)
+
+
+def continuation_owner_job_id(continuation: Mapping[str, Any]) -> str:
+  """Return the verified run-owner job id named by a signed approval continuation."""
+
+  if "job_id" not in continuation:
+    raise ValueError("autonomous approval continuation requires job_id")
+  job_id = continuation["job_id"]
+  if type(job_id) is not str or not job_id or job_id != job_id.strip():
+    raise ValueError(
+      "autonomous approval continuation job_id must be a canonical non-empty string"
+    )
+  if "owner_job_id" in continuation:
+    owner_job_id = continuation["owner_job_id"]
+    if (
+      type(owner_job_id) is not str
+      or not owner_job_id
+      or owner_job_id != owner_job_id.strip()
+    ):
+      raise ValueError(
+        "autonomous approval continuation owner_job_id must be a canonical non-empty string"
+      )
+    return owner_job_id
+  return job_id
+
+
+def require_claim_token_for_continuation(
+  claim: ApprovalLaunchClaim | None, claim_token: str | None,
+) -> None:
+  """Refuse a launch whose claim token is not the one its signed launch names."""
+
+  expected = claim.claim_token_sha256 if claim is not None else None
+  if expected is None:
+    if claim_token is not None:
+      raise ValueError(
+        "autonomous approval claim token was handed to a launch that names none"
+      )
+    return
+  if claim_token is None:
+    raise ValueError(
+      "autonomous approval claim token is missing for the signed launch"
+    )
+  if not hmac.compare_digest(
+    claim_token_sha256(claim_token).encode("ascii"), expected.encode("ascii"),
+  ):
+    raise ValueError(
+      "autonomous approval claim token does not match the signed launch"
+    )
 
 
 def read_autonomous_launch_secrets(
@@ -200,12 +322,20 @@ def read_autonomous_launch_secrets(
     or session_token != session_token.strip()
   ):
     raise ValueError("autonomous session token is invalid")
+  approval_claim_token = payload["approval_claim_token"]
+  if approval_claim_token is not None and (
+    type(approval_claim_token) is not str
+    or not approval_claim_token
+    or approval_claim_token != approval_claim_token.strip()
+  ):
+    raise ValueError("autonomous approval claim token is invalid")
   return AutonomousLaunchSecrets(
     credential=MaterializedCredential(
       handle=handle,
       auth_config=auth_config,
     ),
     session_token=session_token,
+    approval_claim_token=approval_claim_token,
   )
 
 
@@ -236,6 +366,10 @@ __all__ = [
   "AUTONOMOUS_CREDENTIAL_HANDOFF_ENV",
   "AUTONOMOUS_CREDENTIAL_HANDOFF_STDIN",
   "AutonomousLaunchSecrets",
+  "claim_token_sha256",
+  "ApprovalLaunchClaim",
+  "continuation_owner_job_id",
+  "require_claim_token_for_continuation",
   "encode_autonomous_credential_handoff",
   "read_autonomous_launch_secrets",
   "read_autonomous_credential_handoff",

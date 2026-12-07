@@ -17,13 +17,14 @@ from agent_gateway.run_identity import (
 )
 from agent_gateway.tool_dispatcher import ToolDispatcher
 from gateway_test_support.capability_execution_test_support import stub_bound_capability_execution
+from gateway_test_support.mcp_meta_transport import AnsweredMcpReporting
 
 
 def _run(coro: Any) -> Any:
   return asyncio.run(coro)
 
 
-class _McpClient:
+class _McpClient(AnsweredMcpReporting):
   def __init__(self, tool_name: str, *, original_tool_name: str | None = None) -> None:
     self.tool_name = tool_name
     self.original_tool_name = original_tool_name

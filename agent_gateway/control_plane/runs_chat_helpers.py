@@ -11,6 +11,8 @@ from typing import Any, Protocol
 from fastapi import HTTPException, Request
 
 from model_authority.binding import CapabilityResolutionError
+from agent_gateway.approvals import PendingApprovalBlocksSendError, pending_approvals_blocking_send
+from agent_gateway.control_run_lifecycle import CONTROL_RUN_FINAL_STATES_BY_KIND
 from agent_gateway.event_log import EventLog
 from agent_gateway.runner_introspection import exception_traceback_already_logged
 from agent_gateway.session import (
@@ -85,9 +87,32 @@ def _run_state_event(control_run_id: str, state: str) -> dict[str, Any]:
     "type": "run_state_changed",
     "run_id": control_run_id,
     "control_run_id": control_run_id,
+    "kind": "chat",
     "state": state,
     "ts": int(time.time()),
   }
+
+
+def _refuse_message_to_ended_chat_run(control_run_id: str, state: str) -> None:
+  """Refuse a message to a chat run in a state the lifecycle owner says ends it.
+
+  A messageable state takes the message; an active one is left to the one-writer and
+  pending-approval refusals, which say to wait; any other state ends the run for good, and
+  a follower stops there."""
+  if state not in CONTROL_RUN_FINAL_STATES_BY_KIND["chat"]:
+    return
+  raise HTTPException(
+    status_code=409,
+    detail={
+      "error": "chat_run_not_messageable",
+      "state": state,
+      "message": (
+        f"Chat run {control_run_id} is {state} and takes no more messages; "
+        "start a new chat run with POST /control/runs (kind: chat)."
+      ),
+      "next_call": "POST /control/runs",
+    },
+  )
 
 
 def _event_for_run(event: dict[str, Any], control_run_id: str) -> dict[str, Any]:
@@ -133,18 +158,30 @@ async def _publish_control_event(
   session: GatewaySession,
   control_run_id: str,
   event: dict[str, Any],
+  *,
+  scope: Any | None = None,
 ) -> None:
+  from agent_gateway.event_log import UserEventBus
+
   event_copy = _event_for_run(event, control_run_id)
   user_event_bus = getattr(app_state, "user_event_bus", None)
   if user_event_bus is not None:
-    publisher: _PublishControlEvent | None = getattr(user_event_bus, "publish", None)
-    if not callable(publisher):
-      raise RuntimeError("session event delivery bus is unavailable")
-    await publisher(
-      user_id=session_owner_user_id(session),
-      control_run_id=control_run_id,
-      event=event_copy,
-    )
+    if isinstance(user_event_bus, UserEventBus) and scope is not None:
+      await user_event_bus.publish_scoped(
+        user_id=session_owner_user_id(session),
+        control_run_id=control_run_id,
+        event=event_copy,
+        scope=scope,
+      )
+    else:
+      publisher: _PublishControlEvent | None = getattr(user_event_bus, "publish", None)
+      if not callable(publisher):
+        raise RuntimeError("session event delivery bus is unavailable")
+      await publisher(
+        user_id=session_owner_user_id(session),
+        control_run_id=control_run_id,
+        event=event_copy,
+      )
   config = getattr(app_state, "gateway_config", None)
   await _maybe_call_on_event(getattr(config, "on_event", None), event_copy, control_run_id)
 
@@ -156,12 +193,13 @@ async def _cleanup_run_buffer(
 ) -> None:
   user_event_bus = getattr(app_state, "user_event_bus", None)
   if user_event_bus is not None:
-    cleanup: _CleanupControlRun | None = getattr(user_event_bus, "cleanup_run", None)
-    if not callable(cleanup):
+    finalize = getattr(user_event_bus, "finalize", None)
+    if not callable(finalize):
       raise RuntimeError("session event delivery cleanup is unavailable")
-    await cleanup(
+    finalize(
       session_owner_user_id(session),
       control_run_id,
+      incarnation=session.incarnation,
     )
 
 
@@ -171,6 +209,7 @@ async def _record_chat_parent_message_event(
   session: GatewaySession,
   messages: list[ChatMessage],
   request_id: str | None,
+  scope: Any | None = None,
 ) -> None:
   message = _latest_user_message_content(messages)
   if message is None:
@@ -204,6 +243,7 @@ async def _record_chat_parent_message_event(
     session,
     control_run_id,
     event,
+    scope=scope,
   )
 
 
@@ -266,13 +306,6 @@ async def _finalize_control_chat_task(
         session,
         session.session_id,
       )
-      return
-    if state not in {"approval_pending", "running", "starting"}:
-      await _cleanup_run_buffer(
-        app_state,
-        session,
-        session.session_id,
-      )
 
 
 async def _dispatch_control_chat_turn(
@@ -290,10 +323,23 @@ async def _dispatch_control_chat_turn(
 ) -> ChatRunResponse:
   from agent_gateway.server import ChatMessage as ServerChatMessage
   from agent_gateway.server import ChatTurnInputs, _dispatch_chat_turn
-  from agent_gateway.server_chat_helpers import prepare_session_driver_turn
+  from agent_gateway.server_chat_helpers import (
+    TurnAlreadyRunningError,
+    _close_turn_stream,
+    prepare_session_driver_turn,
+    reserve_turn_with_settle_wait,
+  )
+  from agent_gateway.session import (
+    SlotAttachedOutcome,
+    SlotBusy,
+    SlotLost,
+    SlotRefused,
+  )
 
   app_state = request.app.state
   control_run_id = session.session_id
+  owner_user_id = session_owner_user_id(session)
+  user_event_bus = getattr(app_state, "user_event_bus", None)
   pending_seen = asyncio.Event()
   server_messages = [
     message if isinstance(message, ServerChatMessage) else ServerChatMessage(role=message.role, content=message.content)
@@ -308,66 +354,124 @@ async def _dispatch_control_chat_turn(
     effort=effort,
     catalog_revision=catalog_revision,
   )
-  if record_parent_message:
-    if session.stream_active or (session.active_turn is not None and session.active_turn.is_running):
-      # Concurrency: one session's transcript, runner and event log take one
-      # writer, so a second turn waits on the running one (server_chat_helpers CP43).
-      raise HTTPException(status_code=409, detail="A turn is already running; subscribe via /chat/subscribe")
 
+  # Step 1: Reserve the single turn slot across all four doors.
+  reserve_outcome = await reserve_turn_with_settle_wait(session, kind="chat")
+  if isinstance(reserve_outcome, SlotRefused):
+    raise HTTPException(status_code=401, detail="Session expired")
+  if isinstance(reserve_outcome, SlotBusy):
+    raise TurnAlreadyRunningError(session.session_id)
+  claim = reserve_outcome.claim
+  handoff_to_runner = False
   try:
-    prepared_turn = prepare_session_driver_turn(
-      session,
-      inputs,
-      build_chat_runtime=app_state.gateway_build_chat_runtime,
-    )
-  except CapabilityResolutionError as exc:
-    raise HTTPException(
-      status_code=400,
-      detail={
-        **exc.to_error(),
-        "message": str(exc),
-      },
-    ) from exc
+    # Step 2: Under the claim, make every non-spending refusal and prepare.
+    pending_approvals = await pending_approvals_blocking_send(session=session, app_state=app_state)
+    if pending_approvals:
+      raise HTTPException(
+        status_code=409, detail=PendingApprovalBlocksSendError(pending_approvals).to_payload(),
+      )
 
-  if record_parent_message:
-    await _record_chat_parent_message_event(
-      app_state=app_state,
-      session=session,
-      messages=messages,
-      request_id=request_id,
-    )
+    try:
+      prepared_turn = prepare_session_driver_turn(
+        session,
+        inputs,
+        build_chat_runtime=app_state.gateway_build_chat_runtime,
+      )
+    except CapabilityResolutionError as exc:
+      raise HTTPException(
+        status_code=400,
+        detail={
+          **exc.to_error(),
+          "message": str(exc),
+        },
+      ) from exc
 
-  async def _on_event(event: dict[str, Any]) -> None:
-    event_with_run = _event_for_run(event, control_run_id)
-    await _publish_control_event(
-      app_state,
-      session,
-      control_run_id,
-      event_with_run,
-    )
-    if event_with_run.get("type") == "tool_approval_request":
+    async def _on_event(event: dict[str, Any]) -> None:
+      event_with_run = _event_for_run(event, control_run_id)
       await _publish_control_event(
         app_state,
         session,
         control_run_id,
-        _run_state_event(control_run_id, "approval_pending"),
+        event_with_run,
+        scope=claim.ref,
       )
-      pending_seen.set()
+      if event_with_run.get("type") == "tool_approval_request":
+        await _publish_control_event(
+          app_state,
+          session,
+          control_run_id,
+          _run_state_event(control_run_id, "approval_pending"),
+          scope=claim.ref,
+        )
+        pending_seen.set()
 
-  turn = SessionStream(event_log=EventLog(session_id=control_run_id, defer_terminal_close=True), runner_task=None)
-  dispatch_task = asyncio.create_task(
-    _dispatch_chat_turn(
-      session,
-      inputs,
-      turn=turn,
-      on_event=_on_event,
-      build_chat_runtime=app_state.gateway_build_chat_runtime,
-      transcript_dir=_transcript_dir_from_app_state(app_state),
-      publish_lifecycle_events=True,
-      prepared_turn=prepared_turn,
-      required_event_delivery=False,
+    async def _on_started() -> None:
+      if record_parent_message:
+        await _record_chat_parent_message_event(
+          app_state=app_state,
+          session=session,
+          messages=messages,
+          request_id=request_id,
+          scope=claim.ref,
+        )
+
+    # Step 3: Create the runner task gated on start_signal with done callback.
+    turn = SessionStream(
+      event_log=EventLog(session_id=control_run_id, defer_terminal_close=True),
+      runner_task=None,
     )
-  )
+    start_signal = asyncio.Event()
+    dispatch_task = asyncio.create_task(
+      _dispatch_chat_turn(
+        session,
+        inputs,
+        turn=turn,
+        on_event=_on_event,
+        build_chat_runtime=app_state.gateway_build_chat_runtime,
+        transcript_dir=_transcript_dir_from_app_state(app_state),
+        publish_lifecycle_events=True,
+        prepared_turn=prepared_turn,
+        required_event_delivery=False,
+        start_signal=start_signal,
+        on_started=_on_started if record_parent_message else None,
+      )
+    )
+    turn.runner_task = dispatch_task
+
+    def _on_runner_done(_task: asyncio.Task[Any]) -> None:
+      try:
+        session.finish_turn(claim, close_stream=_close_turn_stream)
+      finally:
+        close_turn = getattr(user_event_bus, "close_turn", None)
+        if callable(close_turn):
+          close_turn(owner_user_id, control_run_id, claim.ref)
+
+    dispatch_task.add_done_callback(_on_runner_done)
+    handoff_to_runner = True
+
+    # Step 4: Attach synchronously; on Lost or any unexpected raise before
+    # start_signal.set(), finish(claim) before cancel() so the slot never wedges.
+    try:
+      attach_outcome = session.attach_turn(claim, turn)
+      if not isinstance(attach_outcome, SlotAttachedOutcome):
+        session.finish_turn(claim, close_stream=_close_turn_stream)
+        dispatch_task.cancel()
+        if isinstance(attach_outcome, SlotLost) and attach_outcome.reason == "session_retired":
+          raise HTTPException(status_code=401, detail="Session expired")
+        raise TurnAlreadyRunningError(session.session_id)
+
+      open_turn = getattr(user_event_bus, "open_turn", None)
+      if callable(open_turn):
+        open_turn(owner_user_id, control_run_id, claim.ref)
+      start_signal.set()
+    except BaseException:
+      session.finish_turn(claim, close_stream=_close_turn_stream)
+      dispatch_task.cancel()
+      raise
+  finally:
+    if not handoff_to_runner:
+      session.finish_turn(claim)
+
   task_key = f"control_chat_turn:{control_run_id}:{id(dispatch_task)}"
   session.control_chat_tasks[task_key] = dispatch_task
 
@@ -383,14 +487,7 @@ async def _dispatch_control_chat_turn(
     session.control_chat_tasks.pop(task_key, None)
     pending_task.cancel()
     await asyncio.gather(pending_task, return_exceptions=True)
-    result = await dispatch_task
-    state = str(getattr(result, "state", "") or _state_from_session(session, session.event_history.snapshot()))
-    if state not in {"approval_pending", "running", "starting"}:
-      await _cleanup_run_buffer(
-        app_state,
-        session,
-        control_run_id,
-      )
+    await dispatch_task
     return _chat_run_from_session(session)
 
   if pending_task in done:

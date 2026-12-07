@@ -22,6 +22,7 @@ import httpx
 from pathlib import Path
 from typing import Any, Callable, TextIO
 
+from hank_model_transport.providers.credential_pool import CredentialStoreError, UserScopeError
 from hank_model_transport.user_provider_keys import UserProviderKeyError
 
 from .user_provider_keys_client import EnrolmentRefused
@@ -228,6 +229,21 @@ def build_parser() -> argparse.ArgumentParser:
     default=DEFAULT_AGENT_CONFIG,
     help=f"Path to agent config. Defaults to {DEFAULT_AGENT_CONFIG}.",
   )
+  accounts_parser = subparsers.add_parser(
+    "accounts",
+    help="Show the signed-in user's unified connected provider accounts.",
+  )
+  accounts_parser.add_argument(
+    "--user",
+    default=None,
+    help="Roster user alias or email to inspect (defaults to user 1 on local).",
+  )
+  accounts_parser.add_argument(
+    "--json",
+    dest="as_json",
+    action="store_true",
+    help="Print the normalized Accounts document as JSON.",
+  )
   return parser
 
 
@@ -296,12 +312,23 @@ def main(
 
     if args.command == "list":
       return _list_project(args, stdout=stdout_stream)
+
+    if args.command == "accounts":
+      return _show_accounts(args, stdout=stdout_stream)
   except (UserProviderKeyError, EnrolmentRefused) as exc:
     stderr_stream.write(f"agent: {exc.code}: {exc.user_message}\n")
     return 1
   except AgentProjectError as exc:
     stderr_stream.write(f"agent: {exc}\n")
     return 2
+  except UserScopeError as exc:
+    # `--user` names a credential pool: a positive risk_user_id, never a slug or an email.
+    stderr_stream.write(f"agent: --user: {exc}\n")
+    return 2
+  except CredentialStoreError as exc:
+    # A present store that is unreadable or malformed: named by path, never read as empty.
+    stderr_stream.write(f"agent: {exc}\n")
+    return 1
 
   parser.error(f"unknown command: {args.command}")
   return 2
@@ -821,6 +848,51 @@ def _auth_logout(args: argparse.Namespace, *, stdout: TextIO) -> int:
     raise
   except Exception as exc:
     raise AgentProjectError(str(exc)) from exc
+
+def _show_accounts(args: argparse.Namespace, *, stdout: TextIO) -> int:
+  import json as _json
+  from .accounts import build_user_accounts_document
+
+  identifier = str(getattr(args, "user", None) or "").strip()
+  risk_user_id = 1
+  if identifier:
+    from .user_identity_mapping import mapped_risk_user_id
+    try:
+      risk_user_id = mapped_risk_user_id(
+        identifier, field="email" if "@" in identifier else "slug",
+      )
+    except ValueError as exc:
+      raise AgentProjectError(f"unknown user {identifier!r}") from exc
+  doc = build_user_accounts_document(
+    user_id=identifier or str(risk_user_id),
+    risk_user_id=risk_user_id,
+    is_owner=(risk_user_id == 1),
+  )
+  if getattr(args, "as_json", False):
+    stdout.write(_json.dumps(doc, indent=2, sort_keys=True) + "\n")
+    return 0
+  stdout.write(
+    f"Placement: {doc['placement']} "
+    f"(subscription sign-in: {'enabled' if doc['allow_subscription_signin'] else 'disabled'})\n"
+  )
+  for group in doc["providers"]:
+    accounts = group["accounts"]
+    stdout.write(f"\n{group['display_name']} ({group['provider']}): {len(accounts)} connected\n")
+    for entry in accounts:
+      quota = entry["quota"]
+      quota_str = (
+        f"quota={quota.get('summary') or ''}"
+        + (f" resets={quota['resets_at']}" if quota.get("resets_at") else "")
+        if quota.get("reported")
+        else f"quota={quota.get('note') or 'not reported'}"
+      )
+      ro_tag = " [read-only]" if entry["read_only"] else ""
+      stdout.write(
+        f"  - [{entry['kind']}] {entry['label']} ({entry['fingerprint']}) "
+        f"health={entry['health']}{ro_tag} {quota_str}\n"
+      )
+  return 0
+
 
 if __name__ == "__main__":
   raise SystemExit(main())

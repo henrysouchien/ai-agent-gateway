@@ -528,6 +528,8 @@ def test_tool_approval_decided_event_supports_all_decision_sources_and_outcomes(
   decision_sources = [
     "user_approved",
     "user_denied",
+    "policy_denied",
+    "expired",
     "relay_policy_denied",
     "headless_auto_deny",
     "headless_hook_approved",
@@ -547,7 +549,14 @@ def test_tool_approval_decided_event_supports_all_decision_sources_and_outcomes(
         "timeout"
         if decision_source == "approval_timeout"
         else "denied"
-        if decision_source in {"user_denied", "relay_policy_denied", "headless_auto_deny", "durable_approval_denied"}
+        if decision_source in {
+          "user_denied",
+          "policy_denied",
+          "expired",
+          "relay_policy_denied",
+          "headless_auto_deny",
+          "durable_approval_denied",
+        }
         else "approved"
       ),
       "decision_source": decision_source,

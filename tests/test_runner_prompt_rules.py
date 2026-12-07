@@ -8,17 +8,8 @@ if str(PKG_DIR) not in sys.path:
 
 from agent_gateway.runner_prompt_rules import (  # noqa: E402
   last_user_message,
-  message_content_text,
-  messages_require_tool_only_turns,
   prepend_system_prompt_preamble,
-  system_prompt_requires_tool_only_turns,
-  system_prompt_text,
 )
-
-def test_system_prompt_text_accepts_string_list_and_missing_values() -> None:
-  assert system_prompt_text("plain") == "plain"
-  assert system_prompt_text([("first", True), ("second", False)]) == "first\nsecond"
-  assert system_prompt_text(None) == ""
 
 
 def test_prepend_system_prompt_preamble_handles_string_list_and_missing_values() -> None:
@@ -33,45 +24,6 @@ def test_prepend_system_prompt_preamble_handles_string_list_and_missing_values()
     ("dynamic", False),
   ]
   assert blocks == [("static", True), ("dynamic", False)]
-
-
-def test_system_prompt_detects_tool_only_turn_instruction_case_insensitively() -> None:
-  assert system_prompt_requires_tool_only_turns("Tool-call messages are tool-only.") is True
-  assert (
-    system_prompt_requires_tool_only_turns(
-      "Every assistant message that contains any tool call must contain zero visible text."
-    )
-    is True
-  )
-  assert (
-    system_prompt_requires_tool_only_turns(
-      "Every assistant message before the FMS call must be tool-only (`text=0`)."
-    )
-    is True
-  )
-  assert (
-    system_prompt_requires_tool_only_turns(
-      "No visible pre-FMS prose. All pre-FMS tool turns must be tool-only with text=0."
-    )
-    is True
-  )
-  assert system_prompt_requires_tool_only_turns("normal prompt") is False
-
-
-def test_message_content_text_flattens_text_blocks_and_ignores_other_content() -> None:
-  assert message_content_text("hello") == "hello"
-  assert (
-    message_content_text(
-      [
-        {"type": "text", "text": "alpha"},
-        {"type": "image", "source": "ignored"},
-        "beta",
-        {"type": "text", "text": 3},
-      ]
-    )
-    == "alpha\nbeta"
-  )
-  assert message_content_text({"not": "text"}) == ""
 
 
 def test_last_user_message_returns_copy_of_latest_user_message() -> None:
@@ -99,24 +51,3 @@ def test_last_user_message_returns_none_without_user_message() -> None:
   ]
 
   assert last_user_message(messages) is None
-def test_messages_detect_tool_only_turn_instruction_in_any_message_content() -> None:
-  messages = [
-    {"role": "user", "content": "ordinary"},
-    {
-      "role": "assistant",
-      "content": [
-        {"type": "text", "text": "Every assistant message that contains any tool call must contain zero visible text."}
-      ],
-    },
-  ]
-
-  assert messages_require_tool_only_turns(messages) is True
-  assert (
-    messages_require_tool_only_turns(
-      [
-        {"role": "user", "content": "Every assistant message before the FMS call must be tool-only (`text=0`)."}
-      ]
-    )
-    is True
-  )
-  assert messages_require_tool_only_turns([{"role": "user", "content": "ordinary"}, "bad"]) is False  # pyright: ignore[reportArgumentType]  # negative: non-dict message ignored

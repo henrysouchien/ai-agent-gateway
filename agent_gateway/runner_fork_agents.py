@@ -9,6 +9,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Protocol, TYPE_CHECKING, cast
 
+from .code_execution._tool_defs import (
+  code_cell_nested_completions,
+  is_code_cell_ledger_event,
+)
+
 from agent_workflow_contracts import (
   AgentOperationSnapshot,
   AdmittedTask,
@@ -38,6 +43,9 @@ from .admission import (
   Refusal,
   RootTurnAdmission,
   SpawnRequest,
+  ToolAnswererRequired,
+  ToolQuestion,
+  declared_not_here_entries,
   admit,
   capture_job_context,
   context_for_child,
@@ -75,11 +83,18 @@ from .runner_budget import CostAccumulator
 from .runner_sub_agents import (
   _ChildActivity,
   _await_child_under_activity_guard,
+  _bind_child_call_row_reporter,
   _bind_child_registry,
   _close_sub_runner,
   _runtime_exception_detail,
 )
 from .session import GatewaySession, child_gateway_session
+from .mcp_activation import LoadRecord
+from .sub_agent_tool_loads import (
+  FORK_LOAD_CUT_METADATA_KEY,
+  ForkLoadCut,
+  registry_fork_loads_for_replay,
+)
 from .sub_agent_narrative_result import (
   final_child_visible_text,
   task_result_from_execution,
@@ -88,6 +103,7 @@ from .task_registry import RegistryOwner, TaskEntry, TaskRegistry
 from .sub_agent_result_contract import _usage_observation
 from .sub_agent_result_evidence import collect_sub_agent_result_evidence
 from .tool_dispatcher import _SpawningTurn
+from .tool_availability import SkillDeclaration, ToolAnswer
 from .tool_dispatcher_helpers import LocalToolHandler
 from .tool_result_spill import job_spill_sink
 from .tool_dispatcher_approval_lifecycle import ApprovalPark
@@ -107,6 +123,17 @@ if TYPE_CHECKING:
 log = logging.getLogger("agent_gateway.runner")
 FORK_PLACEHOLDER = "Fork started — processing continues in the parent."
 FORK_MARKER_EVENT_FIELD = "fork"
+
+# Hard quarantine boundary (w-99731d): learning-fork may ONLY read skills or propose
+# quarantined LearningDraftV1 drafts under <workspace>/learning-drafts/.
+LEARNING_FORK_EXCLUDED_TOOLS: frozenset[str] = frozenset({
+  "create_skill",
+  "patch_skill",
+  "delete_skill",
+  "update_skill",
+  "publish_skill",
+  "edit_skill",
+})
 
 
 class ForkMemoryWriteScope(Protocol):
@@ -133,6 +160,10 @@ class LearningForkConfig:
   child_session_log_builder: Callable[[GatewaySession], AgentSessionLog]
   # Read-only: a fork id locates that fork's own journal, whoever owns it.
   fork_journal_reader: Callable[[str], AgentSessionLog | None]
+  propose_learning_draft_tool_def: Mapping[str, Any] | None = None
+  build_propose_learning_draft_handler: Callable[..., LocalToolHandler] | None = None
+  excluded_tools: frozenset[str] = LEARNING_FORK_EXCLUDED_TOOLS
+  session_signals_builder: Callable[..., str] | None = None
   _ledger: ForkLedger | None = field(default=None, init=False, repr=False)
   _registry: ForkTaskRegistry | None = field(default=None, init=False, repr=False)
   # Post-turn forks outlive a closed foreground log; the next turn drains
@@ -168,6 +199,21 @@ class LearningForkWorkItem:
     )
 
 
+def _iter_learning_tool_completions(
+  event_entries: Sequence[Any],
+) -> list[Mapping[str, Any]]:
+  completions: list[Mapping[str, Any]] = []
+  for raw in event_entries:
+    event = raw.event if hasattr(raw, "event") else raw
+    if not isinstance(event, Mapping):
+      continue
+    if is_code_cell_ledger_event(event):
+      completions.extend(code_cell_nested_completions(event))
+    if event.get("type") == "tool_call_complete":
+      completions.append(event)
+  return completions
+
+
 def cross_check_learning_memory_writes(
   payload: Mapping[str, Any],
   event_entries: Sequence[Any],
@@ -181,14 +227,10 @@ def cross_check_learning_memory_writes(
     if isinstance(item, Mapping) and str(item.get("path") or "").strip()
   }
   observed: set[str] = set()
-  for raw in event_entries:
-    event = raw.event if hasattr(raw, "event") else raw
-    if not isinstance(event, Mapping):
-      continue
+  for event in _iter_learning_tool_completions(event_entries):
     result = event.get("result")
     if (
-      event.get("type") == "tool_call_complete"
-      and event.get("tool_name") == "memory_write"
+      event.get("tool_name") == "memory_write"
       and not bool(event.get("is_error"))
       and event.get("error") is None
       and isinstance(result, Mapping)
@@ -467,6 +509,9 @@ def _construct_fork_runner(
   agent_session_log: AgentSessionLog | None,
   admitted_self_task: TaskEntry | None,
   independent_accounting: bool,
+  inherited_records: Sequence[LoadRecord] | None = None,
+  extra_local_handlers: Mapping[str, LocalToolHandler] | None = None,
+  excluded_tools: frozenset[str] | set[str] | None = None,
 ) -> _ForkRunner:
   """Construct a fork's runner from the parent runner's process wiring."""
 
@@ -505,12 +550,34 @@ def _construct_fork_runner(
     for name, handler in dispatcher.local_tool_handlers().items():
       if isinstance(handler, JobScopedHandler):
         handler_scopes[name] = job_handler_scope(handler_scopes.get(name))
+  # TA9 fixes the fork at the parent's last advertised surface. Its fold owns
+  # a launch snapshot; neither the parent's sealed loader nor its mutable
+  # call gate may cross this boundary.
+  async def refuse_load_tools(_input: dict[str, Any], **_kwargs: Any):
+    return None, {
+      "code": "tool_not_available",
+      "message": "a fork has its parent's tools as last advertised",
+    }
+
+  if "load_tools" in dispatcher.local_tool_handlers():
+    handler_scopes["load_tools"] = lambda _stock: refuse_load_tools
+  ceiling = frozenset(str(item["name"]) for item in tool_definitions)
+
+  def call_gate(tool_name: str) -> Mapping[str, Any] | None:
+    if tool_name not in ceiling:
+      return {
+        "code": "tool_not_available",
+        "message": "a fork has its parent's tools as last advertised",
+      }
+    return None
+
   activity = _ChildActivity()
   sub_log = _fork_event_log(
     parent,
     sub_session_id=sub_session_id,
     activity=activity,
   )
+  excluded_set = set(excluded_tools or ())
   child_dispatcher = dispatcher.fork_child(
     event_log=sub_log,
     session_id=sub_session_id,
@@ -520,13 +587,33 @@ def _construct_fork_runner(
     session=sub_session,
     approval_route=approval_route,
     local_handler_scopes=handler_scopes,
+    extra_local_handlers=extra_local_handlers,
+    excluded_tools=excluded_set,
+    call_gate=call_gate,
   )
-  child_tool_definitions = copy.deepcopy([dict(item) for item in tool_definitions])
+  child_tool_definitions = copy.deepcopy([
+    dict(item) for item in tool_definitions
+    if str(item.get("name") or "") not in excluded_set
+  ])
 
   def child_get_tool_definitions() -> list[dict[str, Any]]:
     return copy.deepcopy(child_tool_definitions)
 
+  child_dispatcher.bind_tool_definitions(child_get_tool_definitions)
+
   child_accumulator = CostAccumulator()
+  # A live fork inherits this exact in-memory snapshot of its parent's records
+  # and writes its own loads under its physical task id. A cold rebuild
+  # (learning_fork_host_runner) passes the records its recorded cut selects.
+  child_fold = parent._mcp_activation_fold.for_party(
+    attempt.physical_task_id,
+    records=(
+      parent._mcp_activation_fold.records
+      if inherited_records is None else inherited_records
+    ),
+  )
+  if sub_session is not None:
+    sub_session.mcp_activation_fold = child_fold
   sub_runner = type(parent)(
     event_log=sub_log,
     dispatcher=child_dispatcher,
@@ -539,8 +626,8 @@ def _construct_fork_runner(
     capability_execution=capability_execution,
     stream_stall_timeout=parent._stream_stall_timeout,
     mcp_client=parent._mcp_client,
-    mcp_activation_fold=parent._mcp_activation_fold,
-    excluded_tools=set(),
+    mcp_activation_fold=child_fold,
+    excluded_tools=excluded_set,
     get_tool_definitions=child_get_tool_definitions,
     on_tool_result=parent._on_tool_result,
     on_usage=parent._on_usage,
@@ -583,6 +670,7 @@ def _construct_fork_runner(
       or parent._context_surfaces_static
     ),
   )
+  _bind_child_call_row_reporter(sub_runner, parent)
   _bind_child_registry(
     sub_runner,
     parent_registry=parent._task_registry,
@@ -654,6 +742,8 @@ def _prepare_fork_child(
   admitted_self_task: TaskEntry | None,
   child_cost_observer: Callable[[float], None] | None,
   independent_accounting: bool,
+  extra_local_handlers: Mapping[str, LocalToolHandler] | None = None,
+  excluded_tools: frozenset[str] | set[str] | None = None,
 ) -> _ForkChild:
   """Build the child runner synchronously; its run is awaited by the caller."""
 
@@ -677,6 +767,8 @@ def _prepare_fork_child(
     agent_session_log=agent_session_log,
     admitted_self_task=admitted_self_task,
     independent_accounting=independent_accounting,
+    extra_local_handlers=extra_local_handlers,
+    excluded_tools=excluded_tools,
   )
   sub_runner = constructed.runner
   sub_log = constructed.log
@@ -790,10 +882,11 @@ async def learning_fork_host_runner(
     event_types={"task_registered"}, order="asc",
   )
   registry = TaskRegistry()
+  # Not complete: only this fork's registrations, read back by ``get``.
   registry.load_from_events([
     {**entry.event, "_durable_seq": entry.seq}
     for entry in entries if entry.event.get("task_id") == fork_id
-  ])
+  ], complete=False)
   registered = registry.get(fork_id)
   if registered is None or not isinstance(registered.admitted_task, AdmittedTask):
     return None
@@ -804,6 +897,17 @@ async def learning_fork_host_runner(
   assert admitted.model_bind is not None
   wire = snapshot.admitted_context
   parent_session = cast(GatewaySession, parent._gateway_session)
+  # In a resumed run the fork's inherited records are its parent's rows up to
+  # the cut it recorded at launch, then its own; no cut recorded refuses.
+  # Outside one the fork inherits its restored parent's fold, as it always did.
+  inherited_records: list[LoadRecord] | None = None
+  if parent_session.autonomous_call_row_reporter is not None:
+    inherited_records = registry_fork_loads_for_replay(
+      parent_session.autonomous_load_rows,
+      admitted.attempt.physical_task_id,
+      registered.metadata.get(FORK_LOAD_CUT_METADATA_KEY),
+      parent_session.autonomous_run_chain,
+    )
   config = cast(LearningForkConfig, parent_session.learning_fork_config)
   # The fork continues on its exact frozen credential generation, as an
   # ordinary child's resume does, in the lane admission recorded for it (none
@@ -813,7 +917,7 @@ async def learning_fork_host_runner(
     cast(CapabilityExecutionResolver, parent.capability_execution.resolver),
     admitted.model_bind,
     selection_lane=wire.selection_lane,
-    user_scope=parent_session.risk_user_id,
+    user_scope=parent_session.risk_user_id or None,
     base_config=parent_session.auth_config or {},
   )
   approval_route = child_approval_route(
@@ -832,6 +936,7 @@ async def learning_fork_host_runner(
   )
   # The fork's session resumes onto the journal it wrote, never a fresh one.
   child_session.resume_log_path = journal.path
+  child_session.autonomous_load_party_keys = None
   capture_job_context(child_session, child_context)
   execution_identity = execution_identity_from_session(
     parent_session, bind=admitted.model_bind,
@@ -873,7 +978,21 @@ async def learning_fork_host_runner(
     agent_session_log=config.child_session_log_builder(child_session),
     admitted_self_task=None,
     independent_accounting=True,
+    inherited_records=inherited_records,
   ).runner
+
+
+def _admitted_tool_definitions(admitted: AdmittedTask) -> list[dict[str, Any]]:
+  """The neutral provider definitions admission froze for this fork's grant.
+
+  The handoff's wire list is the provider's rendering of the parent's request,
+  not definitions: the child runner reads names from its tool list and the
+  fork's provider renders it once for the fork's own request.
+  """
+
+  snapshot = admitted.execution_snapshot
+  assert snapshot is not None and snapshot.provider_tool_definitions is not None
+  return [definition.definition for definition in snapshot.provider_tool_definitions]
 
 
 def spawn_fork_agent(
@@ -940,7 +1059,7 @@ def spawn_fork_agent(
     call_index=call_index,
     parent_turn_id=parent_turn_id,
     task_entry=task_entry,
-    tool_definitions=handoff.wire_tools,
+    tool_definitions=_admitted_tool_definitions(admitted),
     agent_session_log=parent._agent_session_log,
     admitted_self_task=None,
     child_cost_observer=child_cost_observer,
@@ -1000,6 +1119,7 @@ def spawn_fork_agent(
       external_terminal_signals=signals,
       # B-3: the authority frozen at admission, never the ambient catalog.
       admitted_task=admitted,
+      spill_sink=parent._spill_dir_provider,
     )
     if closure.cancelled_error is not None:
       task_entry.task_result = result
@@ -1023,20 +1143,21 @@ def _learning_receipt_text(event_entries: Sequence[Any]) -> str:
   """The owner's next-turn note: deterministic tool effects and turns run."""
 
   observed = 0
-  for raw in event_entries:
-    event = raw.event if hasattr(raw, "event") else raw
-    if not isinstance(event, Mapping):
+  drafts = 0
+  for event in _iter_learning_tool_completions(event_entries):
+    if bool(event.get("is_error")) or event.get("error") is not None:
       continue
-    if (
-      event.get("type") == "tool_call_complete"
-      and event.get("tool_name") == "memory_write"
-      and not bool(event.get("is_error"))
-      and event.get("error") is None
-    ):
+    tool_name = event.get("tool_name")
+    if tool_name == "memory_write":
       observed += 1
+    elif tool_name == "propose_learning_draft":
+      drafts += 1
   note_part = f"{observed} memory note" + ("" if observed == 1 else "s")
   turns = _count_events(event_entries, "turn_complete")
   turn_part = f"{turns} turn" + ("" if turns == 1 else "s")
+  if drafts > 0:
+    draft_part = f"{drafts} draft" + ("" if drafts == 1 else "s") + " proposed"
+    return f"Self-learning fork completed: {draft_part}, {note_part} written in {turn_part}"
   return f"Self-learning fork completed: {note_part} written in {turn_part}"
 
 
@@ -1051,6 +1172,29 @@ def _inherited_catalog(
   )
 
 
+def _launch_load_cut(session: GatewaySession) -> ForkLoadCut | None:
+  """The cut point a fork launched from ``session`` inherits up to, when the session can name it.
+
+  The run's id, the reporter's ``last_load_seq()`` and the party keys the
+  session's fold holds. A session with no reporter, no run id or no party-key
+  lineage names no cut: nothing is guessed, and a cold rebuild refuses.
+  """
+
+  reporter = session.autonomous_call_row_reporter
+  run_id = session.autonomous_control_run_id
+  party_keys = session.autonomous_load_party_keys
+  if reporter is None or run_id is None or party_keys is None:
+    return None
+  return ForkLoadCut(run_id, reporter.last_load_seq(), party_keys)
+
+
+class ForkParentToolAnswerRequired(ValueError):
+  code = "fork_parent_tool_answer_required"
+
+  def __init__(self) -> None:
+    super().__init__("learning fork requires its parent's tool answer")
+
+
 def spawn_learning_fork(
   fork_id: str,
   raw_work_item: Any,
@@ -1059,8 +1203,8 @@ def spawn_learning_fork(
 
   The registry calls this at submission, before ``create_task``: admission,
   bind materialization and registration read the parent's authority as the
-  turn left it. A root parent offers its turn's wire tools minus the turn's
-  withheld set and the session catalog's callable operations; a child parent
+  turn left it. A root parent offers its last request's advertised tools minus
+  the turn's withheld set and the session catalog's callable operations; a child parent
   offers its own canonical admitted task. ``admit`` issues the fork's grant.
   The child runs as its own top-level writer session on its own journal; its
   admitted self task settles the returned entry before the writer lease is
@@ -1076,7 +1220,22 @@ def spawn_learning_fork(
   config = work_item.config
   parent_session = cast(GatewaySession, parent._gateway_session)
   parent_context = current_parent_context(parent_session)
+  tool_answerer = parent_session.learning_fork_tool_answerer
+  if tool_answerer is None:
+    raise ToolAnswererRequired()
   registry_owner = cast(RegistryOwner, parent._task_registry.owner)
+  root_turn = None
+  if registry_owner.parent is None:
+    root_turn = cast(RootTurnAdmission, current_root_turn(parent_session))
+    if "tool_answer" not in root_turn.tool_grant:
+      raise ForkParentToolAnswerRequired()
+    parent_answer = ToolAnswer.from_json(
+      root_turn.tool_grant["tool_answer"], source="learning fork root turn",
+    )
+  else:
+    parent_answer = parent_context.tool_answer
+    if parent_answer is None:
+      raise ForkParentToolAnswerRequired()
   resolver = cast(
     CapabilityExecutionResolver, parent.capability_execution.resolver,
   )
@@ -1089,14 +1248,16 @@ def spawn_learning_fork(
   # Read before the child session exists: that session holds no credential.
   identity = execution_identity_from_session(parent_session, bind=fork_bind)
   if registry_owner.parent is None:
-    root_turn = cast(RootTurnAdmission, current_root_turn(parent_session))
+    assert root_turn is not None
     # The ceiling is the parent's effective surface: the tools its last request
     # advertised, less the turn's withheld set.  The wire list is not that: it
     # also carries anchor tools the session stopped advertising and definitions
     # kept only so a history reference stays valid.
-    route_ceiling = frozenset(
-      parent._last_request_advertised_tool_names
-    ) - frozenset(cast(Sequence[str], root_turn.tool_grant["withheld_tools"]))
+    route_ceiling = (
+      frozenset(parent._last_request_advertised_tool_names)
+      - frozenset(cast(Sequence[str], root_turn.tool_grant["withheld_tools"]))
+      - config.excluded_tools
+    )
     catalog = _inherited_catalog(parent, route_ceiling)
     declaration = inherited_operation_declaration(
       catalog,
@@ -1119,9 +1280,18 @@ def spawn_learning_fork(
       TaskEntry, registry_owner.parent.get(registry_owner.job_id),
     )
     parent_task = cast(AdmittedTask, parent_entry.admitted_task)
+    # The fork carries its parent's availability as last advertised: the
+    # parent's grant less what it still has on demand (TA9; a sealed parent's
+    # tools array is its grant less its on-demand set, plus its loads).
+    sealed = getattr(parent, "sealed_tools", None)
+    still_on_demand = (
+      sealed.on_demand - frozenset(sealed.loaded)
+      if sealed is not None
+      else frozenset()
+    )
     route_ceiling = frozenset(
       entry.tool_id for entry in parent_task.tool_grant.tools
-    )
+    ) - still_on_demand - config.excluded_tools
     catalog = _inherited_catalog(parent, route_ceiling)
     required_capabilities = parent_task.operation.required_capabilities
     workspace_scope = parent_task.operation.workspace_scope
@@ -1129,16 +1299,36 @@ def spawn_learning_fork(
   operation = config.operation_snapshot_builder(
     config.directive, required_capabilities, workspace_scope,
   )
+  tool_answer = tool_answerer(ToolQuestion(
+    run_kind="operation_child",
+    agent_type=parent_answer.situation.agent_type,
+    authority_session=parent_session,
+    tenant=parent_context.tenant.storage_id if parent_context.tenant is not None else None,
+    skills=(SkillDeclaration(name=operation.operation.name, tools=tuple(sorted(route_ceiling))),),
+    placement_servers=frozenset(
+      tool_id.split("__", 2)[1]
+      for tool_id in route_ceiling if tool_id.startswith("mcp__")
+    ),
+    local_routes=frozenset(route_ceiling & parent._dispatcher.local_tool_handlers().keys()),
+    parent_answer=parent_answer,
+  ))
 
   def resolve_tool_authority(
     granted: frozenset[str],
   ) -> ResolvedAuthority | OperationUnavailable:
+    granted_catalog = _inherited_catalog(parent, granted)
+    granted_capabilities = inherited_operation_declaration(
+      granted_catalog,
+      operation_name=operation.operation.name,
+      grant_id=grant_id,
+      tool_ceiling=granted,
+    ).required_capabilities
     return resolve_operation_authority(
       OperationDeclaration(
         operation_name=operation.operation.name,
         grant_id=grant_id,
         workspace_scope=workspace_scope,
-        required_capabilities=required_capabilities,
+        required_capabilities=granted_capabilities,
         tool_ceiling=granted,
       ),
       catalog=catalog,
@@ -1152,12 +1342,17 @@ def spawn_learning_fork(
       operation=OperationRegistration(
         name=operation.operation.name,
         execution_class=operation.execution_class,
-        route_ceiling=route_ceiling,
+        route_ceiling=tool_answer.available,
         operation_routes=frozenset(),
         children=children,
+        declared_tool_ids=route_ceiling,
+        declared_tools_not_held=declared_not_here_entries(tool_answer, route_ceiling),
+        on_demand=frozenset(
+          tool_id for tools in tool_answer.on_demand.values() for tool_id in tools
+        ),
+        tool_answer=tool_answer,
       ),
       capability_execution_resolver=resolver,
-      session=parent_session,
       route_registered=frozenset(
         entry.tool_id for entry in catalog.tools
       ).__contains__,
@@ -1176,13 +1371,14 @@ def spawn_learning_fork(
     terminal_narrative="required",
     outcome=OutcomeRequirement(required=False, source="none"),
   )
-  # The wire's `defer_loading` flags describe the parent's request prefix; the
-  # fork's grant is a different tool set with its own first request.
+  # A granted tool's definition is the runner's catalog entry, the one source
+  # its advertised surface (and so this grant's ceiling) was drawn from. The
+  # handoff's wire list is not: it is the provider's rendering of the parent's
+  # request (function-shaped for non-Anthropic protocols, prefix-reordered and
+  # deferred for Anthropic), so it can neither be matched by name nor stand in
+  # for a tool the parent's request left unloaded.
   provider_tool_definitions = provider_tool_definitions_for_grant(
-    [
-      {key: value for key, value in definition.items() if key != "defer_loading"}
-      for definition in handoff.wire_tools
-    ],
+    parent._default_tool_definitions(),
     grant=authority.grant,
   )
   execution_snapshot = build_agent_execution_snapshot(
@@ -1220,10 +1416,47 @@ def spawn_learning_fork(
     user_id=parent_session.user_id,
     user_email=parent_session.user_email,
   )
+  # A learning fork's fold is its parent's launch snapshot, not a party lineage.
+  child_session.autonomous_load_party_keys = None
   capture_job_context(child_session, child_context)
+  # The cut point its inherited records end at, recorded with its registration
+  # so a cold rebuild can take its parent's rows up to it and no further.
+  launch_cut = _launch_load_cut(parent_session)
+  if launch_cut is not None:
+    entry.metadata[FORK_LOAD_CUT_METADATA_KEY] = launch_cut.to_json()
+  fork_directive = config.directive
+  if config.session_signals_builder is not None:
+    try:
+      signals_summary = config.session_signals_builder(
+        owner=work_item.owner,
+        session_id=work_item.session_id,
+      )
+      if signals_summary:
+        fork_directive = f"{fork_directive}\n\n{signals_summary}"
+    except Exception:
+      pass
+
+  fork_extra_handlers: dict[str, LocalToolHandler] = {}
+  fork_tool_defs: list[Mapping[str, Any]] = [
+    definition.definition
+    for definition in provider_tool_definitions
+    if str(definition.definition.get("name") or "") not in config.excluded_tools
+  ]
+  if (
+    config.propose_learning_draft_tool_def is not None
+    and config.build_propose_learning_draft_handler is not None
+  ):
+    fork_extra_handlers["propose_learning_draft"] = config.build_propose_learning_draft_handler(
+      fork_id=fork_id,
+      user_id=work_item.owner,
+      source_session_id=work_item.session_id,
+    )
+    if not any(d.get("name") == "propose_learning_draft" for d in fork_tool_defs):
+      fork_tool_defs.append(dict(config.propose_learning_draft_tool_def))
+
   child = _prepare_fork_child(
     parent,
-    config.directive,
+    fork_directive,
     handoff=handoff,
     capability_execution=execution,
     attempt=admitted.attempt,
@@ -1247,13 +1480,13 @@ def spawn_learning_fork(
     call_index=0,
     parent_turn_id=str(getattr(parent, "_request_id", "") or ""),
     task_entry=entry,
-    tool_definitions=[
-      definition.definition for definition in provider_tool_definitions
-    ],
+    tool_definitions=fork_tool_defs,
     agent_session_log=config.child_session_log_builder(child_session),
     admitted_self_task=entry,
     child_cost_observer=None,
     independent_accounting=True,
+    extra_local_handlers=fork_extra_handlers,
+    excluded_tools=config.excluded_tools,
   )
 
   async def run() -> TaskEntry:
@@ -1261,13 +1494,20 @@ def spawn_learning_fork(
     work_item.fork_events = child.log.entries
     if closure.cancelled_error is not None:
       raise closure.cancelled_error
-    return cast(TaskEntry, child.runner._admitted_self_task)
+    admitted_entry = cast(TaskEntry, child.runner._admitted_self_task)
+    if isinstance(admitted_entry.result, Mapping) and "memory_writes" in admitted_entry.result:
+      admitted_entry.result = cross_check_learning_memory_writes(
+        admitted_entry.result,
+        child.log.entries,
+      )
+    return admitted_entry
 
   return run()
 
 
 __all__ = [
   "FORK_PLACEHOLDER",
+  "LEARNING_FORK_EXCLUDED_TOOLS",
   "LearningForkConfig",
   "LearningForkWorkItem",
   "build_fork_messages",

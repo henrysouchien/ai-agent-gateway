@@ -22,6 +22,9 @@ import agent_gateway.runner_stream_turn as runner_stream_turn
 import agent_gateway.server as gateway_server
 import agent_gateway.server_chat_helpers as chat_helpers
 import agent_gateway.server_models as server_models
+from agent_gateway.agent_session_log import AgentSessionLog
+import agent_gateway.context_builder as context_builder
+from agent_gateway.context_builder import SessionContextBuilder
 from agent_gateway.event_log import EventLog, LogEntry
 from agent_gateway.mcp_client import McpClientManager
 from hank_model_transport.providers import AnthropicProvider, OpenAIProvider
@@ -32,6 +35,7 @@ from hank_model_transport.runtime_helpers import merge_refreshed_auth_config
 from agent_gateway.sdk_runner import AgentSDKRunner
 from agent_gateway.server import ChatRuntime
 from agent_gateway.session import GatewaySession, SessionStream, StreamSubscriber
+from agent_gateway.session import SlotReservedOutcome
 from agent_gateway.tool_dispatcher import ToolDispatcher, _SpawningTurn
 from agent_gateway.runner_tool_audit import redact_tool_input_for_event
 from agent_gateway.tool_dispatch_classification import (
@@ -718,7 +722,7 @@ def test_disconnect_cleanup_removes_subscriber_without_cancelling_turn(
 
       assert elapsed < 1.0
       assert session.active_turn.client_disconnect_handle is not None
-      assert session.stream_active is True
+      assert session.turn_phase() != "idle"
       assert app.state.test_state.disconnect_hook_calls == 0
       assert getattr(app.state.test_state.runner, "cancelled_calls", 0) == 0
       assert provider.close_calls == 0
@@ -765,7 +769,7 @@ def test_disconnect_cleanup_removes_subscriber_without_cancelling_turn(
       assert app.state.test_state.disconnect_hook_calls == 1
       assert getattr(app.state.test_state.runner, "cancelled_calls", 0) == 1
       assert provider.close_calls >= 1
-      assert session.stream_active is False
+      assert session.turn_phase() == "idle"
       assert session.active_turn is None
 
   _run(case())
@@ -827,11 +831,11 @@ def test_chat_cancel_endpoint_cancels_backend_turn(make_test_app) -> None:
       )
       assert cancel_response.status_code == 200
       assert cancel_response.json() == {
-        "status": "cancelled", "session_id": session_info["session_id"],
+        "cancelled": True, "cancelled_approval_ids": [], "turn_state": "interrupted", "background_work": [],
       }
       assert session.active_turn is None
       assert len(disconnect_results) == 1
-      assert session.stream_active is False
+      assert session.turn_phase() == "idle"
       assert app.state.test_state.disconnect_hook_calls == 1
       assert getattr(app.state.test_state.runner, "cancelled_calls", 0) == 1
       assert provider.close_calls >= 1
@@ -940,7 +944,7 @@ def test_disconnected_pending_client_call_settles_and_accepts_next_turn(
       assert session.result_queue.empty()
       assert active_turn.event_log.has_terminal
       assert not active_turn.is_running
-      assert session.stream_active is False
+      assert session.turn_phase() == "idle"
       assert runner.cancelled_calls == 0
 
       async with client.stream("POST", "/api/chat", headers=headers, json=_chat_payload()) as response:
@@ -1020,7 +1024,9 @@ def test_control_bearer_cancels_same_owner_chat_session(make_test_app) -> None:
       )
 
       assert cancel_response.status_code == 200
-      assert cancel_response.json() == {"status": "cancelled", "session_id": session_info["session_id"]}
+      assert cancel_response.json() == {
+        "cancelled": True, "cancelled_approval_ids": [], "turn_state": "interrupted", "background_work": [],
+      }
       assert session.active_turn is None
       assert getattr(app.state.test_state.runner, "cancelled_calls", 0) == 1
       await app.state.user_event_bus.shutdown()
@@ -1157,9 +1163,367 @@ def test_chat_cancel_does_not_persist_assistant_message(make_test_app) -> None:
       )
 
       assert cancel_response.status_code == 200
-      assert cancel_response.json() == {"status": "cancelled", "session_id": session_info["session_id"]}
+      assert cancel_response.json() == {
+        "cancelled": True, "cancelled_approval_ids": [], "turn_state": "interrupted", "background_work": [],
+      }
       event_types = [entry.event.get("type") for entry in app.state.test_state.event_log.entries]
       assert "assistant_message" not in event_types
+      await app.state.user_event_bus.shutdown()
+
+  _run(case())
+
+
+class _CloseDrainsStreamProvider(_HangingProvider):
+  """A model call that never ends by itself, on a client whose close returns only once the stream has ended."""
+
+  def __init__(self) -> None:
+    super().__init__(retry_on_close=False)
+    self.stream_calls = 0
+    self.stream_ended = asyncio.Event()
+
+  async def close_client(self, client: Any, timeout: float = 2.0) -> None:
+    _ = timeout
+    self.close_calls += 1
+    await self.stream_ended.wait()
+    client.closed = True
+
+  async def stream(self, client: Any, params: dict[str, Any]):
+    _ = client, params
+    self.stream_calls += 1
+    try:
+      yield StreamEvent(type="message_start", input_tokens=1)
+      yield StreamEvent(type="text_delta", text=self.text)
+      await asyncio.Event().wait()
+    finally:
+      self.stream_ended.set()
+
+
+def test_chat_cancel_ends_a_model_call_in_flight_without_waiting_on_the_provider(make_test_app) -> None:
+  # R10-05, 2026-11-17: the stop waited on the provider client's close before it
+  # cancelled the runner, so the model call in flight ran on behind the stop.
+  async def case() -> None:
+    provider = _CloseDrainsStreamProvider()
+    app = make_test_app(provider=provider, runner_class=_ObservedAgentRunner)
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+      session_info = await _init_session(client)
+      headers = {"Authorization": f"Bearer {session_info['session_token']}"}
+      async with client.stream("POST", "/api/chat", headers=headers, json=_chat_payload()) as response:
+        assert response.status_code == 200
+        assert (await _read_sse_event(response))["type"] == "text_delta"
+
+      # The bound only stops a hung test: before the repair this request never returned.
+      cancel_response = await asyncio.wait_for(
+        client.post("/api/chat/cancel", headers=headers, json={"session_id": session_info["session_id"]}),
+        timeout=10.0,
+      )
+
+      assert cancel_response.status_code == 200
+      assert cancel_response.json() == {
+        "cancelled": True, "cancelled_approval_ids": [], "turn_state": "interrupted", "background_work": [],
+      }
+      assert provider.stream_ended.is_set()
+      assert provider.stream_calls == 1
+      assert getattr(app.state.test_state.runner, "cancelled_calls", 0) == 1
+      events = [entry.event for entry in app.state.test_state.event_log.entries]
+      assert [
+        event["terminal_disposition"] for event in events if event.get("type") == "stream_complete"
+      ] == ["interrupted"]
+      assert not [event for event in events if event.get("type") in {"tool_call_start", "assistant_message"}]
+      await app.state.user_event_bus.shutdown()
+
+  _run(case())
+
+
+def test_chat_cancel_does_not_wait_past_its_bound_on_a_disconnect_hook_that_never_returns(
+  make_test_app, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  # The stop's teardown hook is bounded (`_STOP_DISCONNECT_HOOK_SECONDS`): a hook
+  # that never returns is cancelled, and the stop still answers for the runner it ended.
+  monkeypatch.setattr(chat_helpers, "_STOP_DISCONNECT_HOOK_SECONDS", 0.05)
+
+  async def case() -> None:
+    hook_entered = asyncio.Event()
+    hook_cancelled = asyncio.Event()
+
+    async def stuck_teardown(_state: Any) -> None:
+      hook_entered.set()
+      try:
+        await asyncio.Event().wait()
+      except asyncio.CancelledError:
+        hook_cancelled.set()
+        raise
+
+    app = make_test_app(provider=_HangingProvider(retry_on_close=False), on_disconnect=stuck_teardown)
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+      session_info = await _init_session(client)
+      headers = {"Authorization": f"Bearer {session_info['session_token']}"}
+      async with client.stream("POST", "/api/chat", headers=headers, json=_chat_payload()) as response:
+        assert response.status_code == 200
+        assert (await _read_sse_event(response))["type"] == "text_delta"
+
+      # The bound only stops a hung test: without the hook bound this request never returns.
+      cancel_response = await asyncio.wait_for(
+        client.post("/api/chat/cancel", headers=headers, json={"session_id": session_info["session_id"]}),
+        timeout=10.0,
+      )
+
+      assert hook_entered.is_set()
+      assert hook_cancelled.is_set()
+      assert cancel_response.status_code == 200
+      assert cancel_response.json() == {
+        "cancelled": True, "cancelled_approval_ids": [], "turn_state": "interrupted", "background_work": [],
+      }
+      await app.state.user_event_bus.shutdown()
+
+  _run(case())
+
+
+def test_a_stop_marks_the_runner_stopped_before_its_task_sees_the_cancel() -> None:
+  # Stop order: the mark lands in the step that learns of the stop, so the
+  # runner's own task never resumes into a planned tool or model request unmarked.
+  async def case() -> list[bool]:
+    class Owner:
+      stopped = False
+
+      def request_stop(self) -> None:
+        self.stopped = True
+
+    owner = Owner()
+    seen: list[bool] = []
+
+    async def runner() -> None:
+      try:
+        await asyncio.Event().wait()
+      except asyncio.CancelledError:
+        seen.append(owner.stopped)
+        raise
+
+    task = asyncio.create_task(runner())
+    await asyncio.sleep(0)
+    active_turn = types.SimpleNamespace(
+      client_disconnect_handle=None, runner_task=task, runtime_owner=owner,
+    )
+    await chat_helpers._cancel_active_turn_runner(active_turn)  # pyright: ignore[reportArgumentType]
+    return seen
+
+  assert _run(case()) == [True]
+
+
+def test_chat_cancel_after_the_turn_completed_leaves_it_completed_with_its_answer(make_test_app) -> None:
+  # R10-05, 2026-11-17: a stop that reached a turn already finished was answered
+  # "cancelled", and the client dropped an answer the gateway had kept.
+  async def case() -> None:
+    app = make_test_app(provider=_CompletingProvider(text="the answer"))
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+      session_info = await _init_session(client)
+      headers = {"Authorization": f"Bearer {session_info['session_token']}"}
+      async with client.stream("POST", "/api/chat", headers=headers, json=_chat_payload()) as response:
+        assert response.status_code == 200
+        streamed = await _collect_sse_events(response)
+      assert [
+        event["terminal_disposition"] for event in streamed if event.get("type") == "stream_complete"
+      ] == ["completed"]
+      session = app.state.auth.session_store.get_session(session_info["session_id"])
+      assert session is not None
+      await _wait_for(lambda: session.turn_phase() == "idle", timeout=5.0)
+
+      cancel_response = await client.post(
+        "/api/chat/cancel", headers=headers, json={"session_id": session_info["session_id"]},
+      )
+
+      assert cancel_response.status_code == 200
+      assert cancel_response.json() == {
+        "cancelled": False, "cancelled_approval_ids": [], "turn_state": "completed", "background_work": [],
+      }
+      events = [entry.event for entry in app.state.test_state.event_log.entries]
+      assert [
+        event["terminal_disposition"] for event in events if event.get("type") == "stream_complete"
+      ] == ["completed"]
+      assert not [event for event in events if event.get("type") == "interrupted"]
+      assert "the answer" in "".join(
+        str(event.get("text", "")) for event in events if event.get("type") == "text_delta"
+      )
+      await app.state.user_event_bus.shutdown()
+
+  _run(case())
+
+
+class _TwoToolCallProvider(_ToolCallProvider):
+  name = "two-tool-call"
+
+  def __init__(self) -> None:
+    self.stream_calls = 0
+
+  async def stream(self, client: Any, params: dict[str, Any]):
+    _ = client, params
+    self.stream_calls += 1
+    yield StreamEvent(type="message_start", input_tokens=1)
+    yield StreamEvent(type="tool_use_end", tool_id="tool_1", tool_name="hang_tool", tool_input={})
+    yield StreamEvent(type="tool_use_end", tool_id="tool_2", tool_name="hang_tool", tool_input={})
+    yield StreamEvent(type="message_end", stop_reason="end_turn")
+
+
+class _WriteInFlightDispatcher(_HangingDispatcher):
+  """A tool call that has been sent and does not watch the abort event: only its task's cancel ends it."""
+
+  async def dispatch(
+    self,
+    tool_call_id: str,
+    tool_name: str,
+    tool_input: dict[str, Any],
+    *,
+    call_index: int = 0,
+    allow_uncertain_mcp_replay: bool = True,
+    on_executed_prepared_call: Any | None = None,
+    abort_event: asyncio.Event | None = None,
+  ) -> tuple[Any, dict[str, Any] | None]:
+    _ = tool_call_id, tool_name, tool_input, call_index, allow_uncertain_mcp_replay
+    _ = on_executed_prepared_call, abort_event
+    self.dispatch_calls += 1
+    try:
+      await asyncio.Future()
+    except asyncio.CancelledError:
+      self.cancelled_calls += 1
+      raise
+    raise AssertionError("a never-resolved future cannot complete")
+
+
+def test_a_repeated_chat_cancel_still_ends_the_tool_call_in_flight_and_records_its_outcome(make_test_app) -> None:
+  # A second stop (a second press, the first cancel request's connection dropping)
+  # arrived while the first was still in its teardown and cancelled the dispatch
+  # task again: the runner was never cancelled, the tool call in flight ran on
+  # with no outcome recorded, and the turn was closed as a stream error.
+  async def case() -> None:
+    provider = _TwoToolCallProvider()
+    dispatcher = _WriteInFlightDispatcher(cancel_delay=0.0)
+    hook_entered = asyncio.Event()
+    hook_release = asyncio.Event()
+
+    async def slow_teardown(_state: Any) -> None:
+      hook_entered.set()
+      await hook_release.wait()
+
+    app = make_test_app(
+      provider=provider,
+      dispatcher=dispatcher,
+      on_disconnect=slow_teardown,
+      tool_definitions=[
+        {
+          "name": "hang_tool",
+          "description": "Runs until cancelled",
+          "input_schema": {"type": "object", "properties": {}},
+        }
+      ],
+    )
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+      session_info = await _init_session(client)
+      headers = {"Authorization": f"Bearer {session_info['session_token']}"}
+      body = {"session_id": session_info["session_id"]}
+      async with client.stream("POST", "/api/chat", headers=headers, json=_chat_payload()) as response:
+        assert response.status_code == 200
+        await _read_until_event_type(response, "tool_call_start")
+
+      first = asyncio.create_task(client.post("/api/chat/cancel", headers=headers, json=body))
+      await asyncio.wait_for(hook_entered.wait(), timeout=10.0)
+      second = asyncio.create_task(client.post("/api/chat/cancel", headers=headers, json=body))
+      for _ in range(20):
+        await asyncio.sleep(0)
+      hook_release.set()
+      first_response, second_response = await asyncio.wait_for(asyncio.gather(first, second), timeout=10.0)
+
+      assert first_response.status_code == 200
+      assert second_response.status_code in {200, 404}
+      assert dispatcher.dispatch_calls == 1
+      assert dispatcher.cancelled_calls == 1
+      assert provider.stream_calls == 1
+      events = [entry.event for entry in app.state.test_state.event_log.entries]
+      assert [event["tool_call_id"] for event in events if event.get("type") == "tool_call_start"] == ["tool_1"]
+      [tool_complete] = [event for event in events if event.get("type") == "tool_call_complete"]
+      assert tool_complete["tool_call_id"] == "tool_1"
+      assert tool_complete["is_error"] is True
+      assert tool_complete["error"]["code"] == "cancelled"
+      assert [
+        event["terminal_disposition"] for event in events if event.get("type") == "stream_complete"
+      ] == ["interrupted"]
+      assert not [event for event in events if event.get("type") == "error"]
+      assert first_response.json() == {
+        "cancelled": True, "cancelled_approval_ids": [], "turn_state": "interrupted", "background_work": [],
+      }
+      await app.state.user_event_bus.shutdown()
+
+  _run(case())
+
+
+@pytest.mark.parametrize("stopped_during", ["model_call", "tool_call", "tool_call_ended_by_its_abort"])
+def test_chat_cancel_is_recorded_in_the_session_log_as_the_callers_stop(
+  make_test_app, tmp_path: Path, stopped_during: str,
+) -> None:
+  # R10 rerun, 2026-11-17: the stop cancelled the runner without its cause, so the
+  # session log recorded a person's Stop as `graceful_shutdown`, and the next
+  # turn's history could not say that the person had stopped the turn.
+  # R10-02 run 3, 2026-11-18 (press 3): a tool call that watches the abort event
+  # (every MCP call) ends with its own bare `CancelledError()` before the task's
+  # cancel lands, and the turn was still recorded `graceful_shutdown`.
+  async def case() -> None:
+    session_log = AgentSessionLog(path=tmp_path / "sessions" / "stopped.jsonl")
+    hang_tool = {
+      "name": "hang_tool",
+      "description": "Runs until cancelled",
+      "input_schema": {"type": "object", "properties": {}},
+    }
+    app = (
+      make_test_app(provider=_HangingProvider(), runner_kwargs={"agent_session_log": session_log})
+      if stopped_during == "model_call"
+      else make_test_app(
+        provider=_TwoToolCallProvider(),
+        dispatcher=(
+          _WriteInFlightDispatcher(cancel_delay=0.0)
+          if stopped_during == "tool_call"
+          else _HangingDispatcher(cancel_delay=0.0)
+        ),
+        tool_definitions=[hang_tool],
+        runner_kwargs={"agent_session_log": session_log},
+      )
+    )
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+      session_info = await _init_session(client)
+      headers = {"Authorization": f"Bearer {session_info['session_token']}"}
+      async with client.stream("POST", "/api/chat", headers=headers, json=_chat_payload()) as response:
+        assert response.status_code == 200
+        await _read_until_event_type(
+          response, "text_delta" if stopped_during == "model_call" else "tool_call_start",
+        )
+
+      cancel_response = await asyncio.wait_for(
+        client.post("/api/chat/cancel", headers=headers, json={"session_id": session_info["session_id"]}),
+        timeout=10.0,
+      )
+
+      assert cancel_response.json() == {
+        "cancelled": True, "cancelled_approval_ids": [], "turn_state": "interrupted", "background_work": [],
+      }
+      interruptions, _ = await session_log.query(event_types={"interrupted"})
+      assert [entry.event["reason"] for entry in interruptions] == ["caller_aborted"]
+      # The stopped turn replays as closed: the closed-turn line, where it ended.
+      replay = await SessionContextBuilder(agent_session_log=session_log).build()
+      assert replay[-1] == {
+        "role": "assistant",
+        "content": [{"type": "text", "text": context_builder._STOPPED_TURN_MARKER}],
+      }
+      # The turn's own event log ends every call it started, as the session log
+      # does, so a reader of either never has a call left open.
+      wire = [entry.event for entry in app.state.test_state.event_log.entries]
+      started = {event["tool_call_id"] for event in wire if event.get("type") == "tool_call_start"}
+      ended = {
+        event["tool_call_id"] for event in wire
+        if event.get("type") in {"tool_call_complete", "tool_call_interrupted"}
+      }
+      assert started == ended == (set() if stopped_during == "model_call" else {"tool_1"})
       await app.state.user_event_bus.shutdown()
 
   _run(case())
@@ -1328,7 +1692,7 @@ def test_client_disconnect_keeps_turn_running_and_rejects_new_post(make_test_app
       )
 
       assert elapsed < 2.0
-      assert session.stream_active is True
+      assert session.turn_phase() != "idle"
 
       conflict = await client.post(
         "/api/chat",
@@ -1374,7 +1738,7 @@ def test_disconnect_works_with_externally_built_runtime_no_handler(make_test_app
       )
 
       assert elapsed < 2.0
-      assert session.stream_active is True
+      assert session.turn_phase() != "idle"
       assert provider.close_calls == 0
       assert getattr(app.state.test_state.runner, "cancelled_calls", 0) == 0
       assert getattr(app.state.test_state.runner, "_disconnected", False) is False
@@ -1771,11 +2135,6 @@ def test_slow_subscriber_pump_is_flow_controlled_through_terminal(monkeypatch: p
 
 
 _NVDA_SESSION_ID = "sess_0fe7f8faf35648baaade82d44984381e"
-_NVDA_JOURNAL = (
-  Path.home()
-  / ".local/state/hank/evidence/isolated-gateways/20261024T111109Z-p8485-ai79db99836665"
-  / f"state/logs/chat/{_NVDA_SESSION_ID}.jsonl"
-)
 _NVDA_TOTAL_ENTRIES = 646_255
 _NVDA_AFTER_SEQ = 187_720
 
@@ -1783,28 +2142,12 @@ _NVDA_AFTER_SEQ = 187_720
 def _nvda_event_log() -> EventLog:
   """The NVDA B turn's log: seq == journal line number, 646,255 entries ending in `stream_complete`.
 
-  The 257th entry past the cursor (seq 187,977) and the tail are the journal's own
-  lines when it is on disk; every other entry is a light placeholder, which the
-  subscriber pump treats identically. Without the journal the same shape is synthesised.
+  Every entry is a light placeholder except the terminal `stream_complete`, which the
+  subscriber pump treats identically to the recorded journal's lines.
   """
-  boundary_seqs = {
-    _NVDA_AFTER_SEQ + 1,
-    _NVDA_AFTER_SEQ + 256,
-    _NVDA_AFTER_SEQ + 257,
-    *range(_NVDA_TOTAL_ENTRIES - 10, _NVDA_TOTAL_ENTRIES + 1),
+  real_events: dict[int, dict[str, Any]] = {
+    _NVDA_TOTAL_ENTRIES: {"type": "stream_complete", "terminal_disposition": "completed"}
   }
-  real_events: dict[int, dict[str, Any]] = {}
-  if _NVDA_JOURNAL.is_file():
-    line_count = 0
-    with _NVDA_JOURNAL.open(encoding="utf-8") as journal:
-      for line_count, line in enumerate(journal, start=1):
-        if line_count in boundary_seqs:
-          event = json.loads(line)
-          event.pop("seq", None)
-          real_events[line_count] = event
-    assert line_count == _NVDA_TOTAL_ENTRIES
-  else:
-    real_events[_NVDA_TOTAL_ENTRIES] = {"type": "stream_complete", "terminal_disposition": "completed"}
   interior = {"type": "thinking_delta", "text": "x"}
   event_log = EventLog(session_id=_NVDA_SESSION_ID)
   event_log._entries = [
@@ -1875,7 +2218,9 @@ def test_clear_active_turn_during_backlog_drain_preserves_inflight_subscriber_th
       expires_at=2,
       user_id="alice",
     )
-    session.active_turn = active_turn
+    res = session.reserve_turn("chat")
+    assert isinstance(res, SlotReservedOutcome)
+    session.attach_turn(res.claim, active_turn)
 
     subscriber = gateway_server._register_stream_subscriber(
       active_turn,
@@ -1887,14 +2232,14 @@ def test_clear_active_turn_during_backlog_drain_preserves_inflight_subscriber_th
     first = await asyncio.wait_for(subscriber.queue.get(), timeout=1.0)
     second = await asyncio.wait_for(subscriber.queue.get(), timeout=1.0)
     assert (first.seq, second.seq) == (1, 2)
-    # The pump is parked on the full queue, mid-backlog, when the grace timer fires.
+    # The pump is parked on the full queue, mid-backlog, when the turn finishes.
     await asyncio.sleep(0.05)
     assert subscriber.pump_task is not None and not subscriber.pump_task.done()
 
-    chat_helpers._clear_active_turn(session, active_turn)
+    chat_helpers.finish_attached_turn(session, active_turn)
 
     assert session.active_turn is None
-    assert session.last_completed_turn is active_turn
+    assert session.last_replayable_turn is active_turn
     assert not subscriber.pump_task.done()
 
     drained: list[LogEntry] = []
@@ -1976,7 +2321,7 @@ def test_explicit_cancel_delivers_terminal_to_attached_and_late_subscribers(make
         attached = await asyncio.wait_for(_drain_sse_payloads(lines), timeout=5.0)
 
       assert session.active_turn is None
-      assert session.last_completed_turn is active_turn
+      assert session.last_replayable_turn is active_turn
       _assert_interrupted_terminal(attached)
 
       late = await _subscribe_payloads(client, headers, session_info["session_id"], 1)
@@ -2009,7 +2354,7 @@ def test_session_expiry_delivers_terminal_to_attached_and_late_subscribers(make_
         attached = await asyncio.wait_for(_drain_sse_payloads(lines), timeout=5.0)
 
       assert session.active_turn is None
-      assert session.last_completed_turn is active_turn
+      assert session.last_replayable_turn is active_turn
       _assert_interrupted_terminal(attached)
 
       subscriber = gateway_server._register_stream_subscriber(
@@ -2335,7 +2680,7 @@ def test_subscribe_after_grace_clear_replays_completed_turn(make_test_app, monke
       last_seq = payloads[-1]["seq"]
 
       await _wait_for(lambda: session.active_turn is None, timeout=2.0)
-      assert session.last_completed_turn is not None
+      assert session.last_replayable_turn is not None
 
       async with client.stream(
         "GET",
@@ -2359,7 +2704,6 @@ def test_subscribe_after_grace_clear_replays_completed_turn(make_test_app, monke
         json=_chat_payload(),
       ) as response:
         assert response.status_code == 200
-        assert session.last_completed_turn is None
         async for _line in response.aiter_lines():
           pass
 
@@ -2711,7 +3055,7 @@ def test_sdk_runner_client_disconnect_keeps_turn_running(make_test_app, monkeypa
       )
 
       assert elapsed < 2.0
-      assert session.stream_active is True
+      assert session.turn_phase() != "idle"
       assert iterators and iterators[0].close_calls == 0
 
       await _expire_session_and_shutdown_bus(app, session_info["session_id"])
@@ -2807,7 +3151,7 @@ def test_tool_call_in_flight_disconnect_preserves_running_turn(make_test_app) ->
 
       assert elapsed < 1.0
       assert dispatcher.cancelled_calls == 0
-      assert session.stream_active is True
+      assert session.turn_phase() != "idle"
       assert session.active_turn is not None
       assert session.active_turn.is_running
       assert session.active_turn.subscribers == {}
@@ -2822,20 +3166,30 @@ def test_tool_call_in_flight_disconnect_preserves_running_turn(make_test_app) ->
 
       await _expire_session_and_shutdown_bus(app, session_info["session_id"])
       assert dispatcher.cancelled_calls == 1
-      assert session.stream_active is False
+      assert session.turn_phase() == "idle"
       assert session.active_turn is None
 
   _run(case())
 
 
-def _settling_session(*, terminal: bool) -> tuple[Any, SessionStream]:
+def _settling_session(*, terminal: bool) -> tuple[GatewaySession, Any, SessionStream]:
   event_log = EventLog(session_id="sess-settling")
   event_log.append({"type": "text_delta", "text": "answer"})
   if terminal:
     event_log.append({"type": "stream_complete", "usage": {}})
   active_turn = SessionStream(event_log=event_log, runner_task=None)
-  session = types.SimpleNamespace(active_turn=active_turn)
-  return session, active_turn
+  session = GatewaySession(
+    session_id="sess-settling",
+    api_key_hash="hash",
+    created_at=1,
+    expires_at=3700,
+    user_id="alice",
+    owner_user_id="alice",
+  )
+  res = session.reserve_turn("chat")
+  assert isinstance(res, SlotReservedOutcome)
+  session.attach_turn(res.claim, active_turn)
+  return session, res.claim, active_turn
 
 
 def test_follow_up_waits_for_a_terminated_turn_to_release_the_session() -> None:
@@ -2843,16 +3197,17 @@ def test_follow_up_waits_for_a_terminated_turn_to_release_the_session() -> None:
   # is already running" and lost, because the heavy turn's teardown was still
   # running after its terminal event had already reached the client.
   async def case() -> None:
-    session, active_turn = _settling_session(terminal=True)
+    session, claim, _active_turn = _settling_session(terminal=True)
     waiter = asyncio.ensure_future(
-      chat_helpers._await_settling_active_turn(session)
+      chat_helpers.reserve_turn_with_settle_wait(session, kind="chat")
     )
     await asyncio.sleep(0)
     assert not waiter.done()
 
-    active_turn.settled.set()
+    session.finish_turn(claim)
 
-    assert await asyncio.wait_for(waiter, timeout=1.0) is True
+    outcome = await asyncio.wait_for(waiter, timeout=1.0)
+    assert isinstance(outcome, SlotReservedOutcome)
 
   _run(case())
 
@@ -2861,12 +3216,13 @@ def test_follow_up_does_not_wait_for_a_turn_that_is_still_answering() -> None:
   # No terminal event yet: the turn is genuinely running and admission still
   # refuses it rather than queueing behind it.
   async def case() -> None:
-    session, _active_turn = _settling_session(terminal=False)
+    session, _claim, _active_turn = _settling_session(terminal=False)
 
-    assert await asyncio.wait_for(
-      chat_helpers._await_settling_active_turn(session),
+    outcome = await asyncio.wait_for(
+      chat_helpers.reserve_turn_with_settle_wait(session, kind="chat"),
       timeout=1.0,
-    ) is True
+    )
+    assert getattr(outcome, "phase", None) == "answering"
 
   _run(case())
 
@@ -2875,14 +3231,12 @@ def test_follow_up_reports_a_turn_that_never_releases_the_session(
   monkeypatch: pytest.MonkeyPatch,
 ) -> None:
   async def case() -> None:
-    monkeypatch.setattr(
-      chat_helpers,
-      "_ACTIVE_TURN_SETTLE_WAIT_SECONDS",
-      0.05,
-    )
-    session, _active_turn = _settling_session(terminal=True)
+    session, _claim, _active_turn = _settling_session(terminal=True)
 
-    assert await chat_helpers._await_settling_active_turn(session) is False
+    outcome = await chat_helpers.reserve_turn_with_settle_wait(
+      session, kind="chat", timeout=0.05,
+    )
+    assert getattr(outcome, "phase", None) == "settling"
 
   _run(case())
 
@@ -3028,8 +3382,9 @@ def test_chat_record_after_terminal_reaches_stream_and_transcript(
       stream_types = [event.get("type") for event in events]
       assert stream_types[-2:] == ["stream_complete", "citation_validation"]
       session = app.state.auth.session_store.get_session(session_info["session_id"])
-      assert session.active_turn is not None
-      assert session.active_turn.event_log.closed is True
+      replayable = session.replayable_turn()
+      assert replayable is not None
+      assert replayable.event_log.closed is True
 
       transcript_path = tmp_path / f"{session_info['session_id']}.jsonl"
       transcript_types = [

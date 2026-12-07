@@ -173,6 +173,7 @@ def test_payload_wrong_typed_fields_have_declared_refusals(payload_changes, expe
   (
     ({"schema_version": 2}, {}, NOW + 1, "unknown_schema"),
     ({"environment": "staging"}, {}, NOW + 1, "environment_mismatch"),
+    ({"manifest_version": "mcp_exposure@2026-08-01"}, {}, NOW + 1, "manifest_skew"),
     ({"agreement_terms_revision": 3}, {}, NOW + 1, "agreement_terms_stale"),
     ({"effective_scopes": ["trade-preview", "read"]}, {}, NOW + 1, "invalid_scopes"),
     ({"iat": NOW + 60, "exp": NOW + 300}, {}, NOW + 1, "claim_not_yet_valid"),
@@ -188,6 +189,53 @@ def test_verifier_fails_closed_on_skew_stale_and_unknown_lineage(
     verifier.verify_for_work_start(
       _token(private, _payload(**payload_changes)), now=now
     )
+
+
+def test_verifier_checks_manifest_version_against_trust_both_ways() -> None:
+  private, public = _keypair()
+  token = _token(private, _payload(manifest_version="mcp_exposure@2026-11-12"))
+  untrusted = CommercialClaimVerifier(_trust(
+    public,
+    manifest_versions=frozenset({"mcp_exposure@2026-09-01"}),
+    resolve_context_state=lambda _: CommercialContextState(
+      active=True, entitlement_revision=42
+    ),
+  ))
+
+  with pytest.raises(CommercialClaimError) as work_start_error:
+    untrusted.verify_for_work_start(token, now=NOW + 1)
+  assert work_start_error.value.code == "manifest_skew"
+  with pytest.raises(CommercialClaimError) as irreversible_error:
+    untrusted.verify_for_irreversible_submission(token, now=NOW + 1)
+  assert irreversible_error.value.code == "manifest_skew"
+
+  trusted = CommercialClaimVerifier(_trust(
+    public,
+    manifest_versions=frozenset({
+      "mcp_exposure@2026-09-01", "mcp_exposure@2026-11-12",
+    }),
+    resolve_context_state=lambda _: CommercialContextState(
+      active=True, entitlement_revision=42
+    ),
+  ))
+  claim = trusted.verify_for_work_start(token, now=NOW + 1)
+  assert claim.manifest_version == "mcp_exposure@2026-11-12"
+  irrev = trusted.verify_for_irreversible_submission(token, now=NOW + 1)
+  assert irrev.manifest_version == "mcp_exposure@2026-11-12"
+  assert trusted.recheck_verified_for_irreversible_submission(
+    claim, now=NOW + 2
+  ) is None
+
+  rotated = CommercialClaimVerifier(_trust(
+    public,
+    manifest_versions=frozenset({"mcp_exposure@2026-12-01"}),
+    resolve_context_state=lambda _: CommercialContextState(
+      active=True, entitlement_revision=42
+    ),
+  ))
+  with pytest.raises(CommercialClaimError) as rotated_error:
+    rotated.recheck_verified_for_irreversible_submission(claim, now=NOW + 2)
+  assert rotated_error.value.code == "manifest_skew"
 
 
 def test_verifier_accepts_long_signed_claim_and_records_its_window() -> None:

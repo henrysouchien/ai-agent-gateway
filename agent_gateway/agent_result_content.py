@@ -32,7 +32,13 @@ from .task_registry import job_output_handles
 from .text_paging import json_bounded_text_prefix
 
 
-AGENT_RESULT_CONTENT_CHUNK_MAX_BYTES = 24_000
+AGENT_RESULT_CONTENT_CHUNK_MAX_WIRE_CHARS = 24_000
+# A page that would stop this close to the end carries the rest instead. Child
+# reports run 20-35k characters, so a fixed 24k page left tails of 3-7k, and in
+# three of seven live reads the reader took the first page for the whole report,
+# once with `remaining_chars` in front of it. Page plus tail stays well inside
+# the model-bound result cap (`MODEL_TOOL_RESULT_MAX_CHARS`).
+AGENT_RESULT_CONTENT_TAIL_MAX_WIRE_CHARS = 12_000
 AGENT_RESULT_CONTENT_MAX_SEQUENCE = 9_007_199_254_740_991
 _CONTENT_ID_RE = re.compile(r"sha256:[0-9a-f]{64}")
 
@@ -50,6 +56,7 @@ class _AuthorizedResultContent:
 def make_get_agent_result_content_tool_def() -> dict[str, Any]:
   return {
     "name": "get_agent_result_content",
+    "title": "Read agent result",
     "description": (
       "Read exact canonical result content of an agent job by its content "
       "handle: a result of a job you started (or its descendants), or a "
@@ -153,6 +160,7 @@ def _result_content_handler(runner_ref: list[Any], caller: CallerContext):
       durable_log,
       content_id=content_id,
       read_grant_id=read_grant_id,
+      after_char=after_char,
     )
     if authorization_error is not None:
       return None, authorization_error
@@ -247,6 +255,7 @@ async def _durable_result_content(
   *,
   content_id: str,
   read_grant_id: str | None,
+  after_char: int = 0,
 ) -> tuple[_AuthorizedResultContent | None, dict[str, Any] | None]:
   """Locate the one durable ordinary materialization of ``content_id``.
 
@@ -254,6 +263,7 @@ async def _durable_result_content(
   this resolves and verifies the producing completion only.
   """
   candidates: list[_AuthorizedResultContent] = []
+  unfiltered_candidates: list[tuple[_AuthorizedResultContent, str | None]] = []
   completion_entries, _ = await durable_log.query(
     event_types={"agent_completion"},
     contains_text=content_id,
@@ -279,10 +289,6 @@ async def _durable_result_content(
     if (
       content.content_id != content_id
       or (grant is not None and grant.content_id != content_id)
-      or (
-        read_grant_id is not None
-        and (grant is None or grant.grant_id != read_grant_id)
-      )
     ):
       continue
     registration_entries, _ = await durable_log.query(
@@ -310,14 +316,69 @@ async def _durable_result_content(
     value_kind = _result_content_kind(task_result, content)
     if value_kind is None:
       continue
-    candidates.append(_AuthorizedResultContent(
+    candidate = _AuthorizedResultContent(
       handle=content,
       task_result=task_result,
       value_kind=value_kind,
       task_id=task_id,
-    ))
+    )
+    unfiltered_candidates.append((candidate, grant.grant_id if grant is not None else None))
+    if read_grant_id is None or (grant is not None and grant.grant_id == read_grant_id):
+      candidates.append(candidate)
 
   if not candidates:
+    if read_grant_id is not None and unfiltered_candidates:
+      other_grant_entries, _ = await durable_log.query(
+        event_types={"agent_completion"},
+        contains_text=read_grant_id,
+        order="desc",
+      )
+      belongs_to_other = False
+      for other_entry in other_grant_entries:
+        try:
+          other_envelope = AgentCompletionEnvelope.model_validate(
+            other_entry.event.get("envelope")
+          )
+        except Exception:
+          continue
+        other_pair = _completion_handle_and_grant(other_envelope)
+        if other_pair is not None:
+          other_content, other_grant = other_pair
+          if (
+            other_grant is not None
+            and other_grant.grant_id == read_grant_id
+            and other_content.content_id != content_id
+          ):
+            belongs_to_other = True
+            break
+      next_args: dict[str, Any] = {"content_id": content_id}
+      if after_char:
+        next_args["after_char"] = after_char
+      if belongs_to_other:
+        detail = (
+          f"read_grant_id '{read_grant_id}' belongs to a different agent result "
+          f"(not content_id '{content_id}'); omit read_grant_id to read this authorized content."
+        )
+      else:
+        known_grants = sorted({gid for _, gid in unfiltered_candidates if gid})
+        if known_grants:
+          detail = (
+            f"read_grant_id '{read_grant_id}' does not match content_id '{content_id}' "
+            f"(expected {known_grants[0]!r}, or omit read_grant_id to read this authorized content)."
+          )
+        else:
+          detail = (
+            f"read_grant_id '{read_grant_id}' does not match inline content_id '{content_id}' "
+            "(which has no read_grant_id); omit read_grant_id to read this authorized content."
+          )
+      return None, {
+        "code": "result_content_unavailable",
+        "message": detail,
+        "next_call": {
+          "tool_name": "get_agent_result_content",
+          "arguments": next_args,
+        },
+      }
     return None, {
       "code": "result_content_unavailable",
       "message": "No ordinary agent completion materializes this content",
@@ -476,14 +537,21 @@ def _page_result_content(
 ) -> dict[str, Any]:
   if after_char > len(text):
     raise ValueError("after_char is outside the result content")
+  rest = text[after_char:]
   content = json_bounded_text_prefix(
-    text[after_char:],
-    max_bytes=AGENT_RESULT_CONTENT_CHUNK_MAX_BYTES,
+    rest,
+    max_wire_chars=AGENT_RESULT_CONTENT_CHUNK_MAX_WIRE_CHARS + AGENT_RESULT_CONTENT_TAIL_MAX_WIRE_CHARS,
   )
+  if len(content) < len(rest):
+    content = json_bounded_text_prefix(rest, max_wire_chars=AGENT_RESULT_CONTENT_CHUNK_MAX_WIRE_CHARS)
   delivered_end = after_char + len(content)
   end = delivered_end == len(text)
   page: dict[str, Any] = {
     "kind": "agent_result_content",
+    # The task whose result this is: the notice that carried the handle is
+    # shown on one request, and a reader looking back for where the handle
+    # came from otherwise finds only its own call.
+    "task_id": authorized.task_id,
     "value_kind": authorized.value_kind,
     "content_id": authorized.handle.content_id,
     "contract": authorized.handle.contract.model_dump(mode="json"),
@@ -494,6 +562,9 @@ def _page_result_content(
     "content_sha256": authorized.handle.content_sha256,
     "content_chars": authorized.handle.content_chars,
     "content_bytes": authorized.handle.content_bytes,
+    # How much of the report this page did not deliver: `end: false` alone
+    # was read as a finished report with a quarter of it unread.
+    "remaining_chars": len(text) - delivered_end,
     "next_cursor": None if end else {"after_char": delivered_end},
     "end": end,
   }
@@ -544,7 +615,7 @@ async def read_admitted_result_content(
 
 
 __all__ = [
-  "AGENT_RESULT_CONTENT_CHUNK_MAX_BYTES",
+  "AGENT_RESULT_CONTENT_CHUNK_MAX_WIRE_CHARS",
   "AGENT_RESULT_CONTENT_MAX_SEQUENCE",
   "ResultContentUnavailable",
   "make_get_agent_result_content_handler",

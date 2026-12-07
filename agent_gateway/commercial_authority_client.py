@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+from datetime import datetime, timezone
 import hmac
 import json
 import secrets
@@ -13,13 +14,22 @@ import ipaddress
 from uuid import UUID
 
 import httpx
+from hank_contracts.commercial_work import (
+  LiveReservationSnapshot, LIVE_RESERVATION_RISK_REASON_CODES,
+  LIVE_RESERVATION_WORKFLOW_STATES, LIVE_RESERVATION_STATES,
+)
 
 from .commercial_authority_cache import CommercialAuthoritySnapshot
 
 
 LIVE_PATH = "/internal/commercial/live-context"
+LIVE_RESERVATION_PATH = "/internal/commercial/live-reservation"
 AGREEMENT_TERMS_PATH = "/internal/commercial/agreement-terms"
 FEED_PATH = "/internal/commercial/authority-invalidations"
+
+
+class CommercialAuthorityProtocolError(ValueError):
+  """The commercial authority returned malformed or unsupported authority."""
 
 
 class HttpCommercialAuthorityClient:
@@ -91,6 +101,67 @@ class HttpCommercialAuthorityClient:
       token_id=UUID(value["mcp_token_id"]) if value.get("mcp_token_id") else None,
     )
 
+  def load_live_reservation(
+    self, *, authorization_id: UUID, workflow_run_id: UUID,
+    execution_context_id: UUID, reservation_id: UUID,
+    request_id: str, session_id: str,
+  ) -> LiveReservationSnapshot:
+    try:
+      value = self._request(LIVE_RESERVATION_PATH, {
+        "environment": self.environment,
+        "authorization_id": str(authorization_id),
+        "workflow_run_id": str(workflow_run_id),
+        "execution_context_id": str(execution_context_id),
+        "reservation_id": str(reservation_id),
+        "request_id": request_id, "session_id": session_id,
+      })
+    except ValueError as exc:
+      raise CommercialAuthorityProtocolError("commercial live reservation response is invalid") from exc
+    if set(value) != {
+      "environment", "reservation_id", "workflow_run_id", "live",
+      "workflow_state", "reservation_state", "reason_code", "usable_until",
+    }:
+      raise CommercialAuthorityProtocolError("commercial live reservation schema is invalid")
+    try:
+      returned_reservation = UUID(value["reservation_id"])
+      returned_workflow = UUID(value["workflow_run_id"])
+    except (TypeError, ValueError, AttributeError) as exc:
+      raise CommercialAuthorityProtocolError("commercial live reservation identity is invalid") from exc
+    if (
+      value["environment"] != self.environment
+      or returned_reservation != reservation_id
+      or returned_workflow != workflow_run_id
+      or type(value["live"]) is not bool
+    ):
+      raise CommercialAuthorityProtocolError("commercial live reservation identity or state is invalid")
+    for name, allowed in (
+      ("workflow_state", LIVE_RESERVATION_WORKFLOW_STATES),
+      ("reservation_state", LIVE_RESERVATION_STATES),
+    ):
+      if value[name] is not None and (type(value[name]) is not str or value[name] not in allowed):
+        raise CommercialAuthorityProtocolError("commercial live reservation state is invalid")
+    usable_until = None
+    if value["usable_until"] is not None:
+      try:
+        usable_until = datetime.fromisoformat(value["usable_until"])
+        if usable_until.tzinfo is None or usable_until.utcoffset() is None:
+          raise ValueError("naive reservation deadline")
+        usable_until = usable_until.astimezone(timezone.utc)
+      except (TypeError, ValueError) as exc:
+        raise CommercialAuthorityProtocolError("commercial live reservation deadline is invalid") from exc
+    if value["live"]:
+      if usable_until is None or value["reason_code"] is not None:
+        raise CommercialAuthorityProtocolError("commercial live reservation authority is incomplete")
+    elif type(value["reason_code"]) is not str or value["reason_code"] not in LIVE_RESERVATION_RISK_REASON_CODES:
+      raise CommercialAuthorityProtocolError("commercial live reservation refusal reason is invalid")
+    return LiveReservationSnapshot(
+      environment=self.environment, reservation_id=returned_reservation,
+      workflow_run_id=returned_workflow, live=value["live"],
+      workflow_state=value["workflow_state"],
+      reservation_state=value["reservation_state"],
+      reason_code=value["reason_code"], usable_until=usable_until,
+    )
+
   def fetch(self, after_sequence: int, *, limit: int = 100) -> dict:
     return self._request(FEED_PATH, {
       "after_sequence": after_sequence, "limit": limit,
@@ -145,4 +216,4 @@ class HttpCommercialAuthorityClient:
     return value
 
 
-__all__ = ["AGREEMENT_TERMS_PATH", "HttpCommercialAuthorityClient"]
+__all__ = ["AGREEMENT_TERMS_PATH", "LIVE_RESERVATION_PATH", "HttpCommercialAuthorityClient", "CommercialAuthorityProtocolError"]

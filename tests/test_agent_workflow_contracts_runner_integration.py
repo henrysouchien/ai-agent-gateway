@@ -160,7 +160,7 @@ def test_registry_replays_exact_task_result_and_completion_idempotently() -> Non
   events.append(dict(events[-1]))
 
   registry = TaskRegistry()
-  registry.load_from_events(events)
+  registry.load_from_events(events, complete=False)
   entry = registry.get("bg_7")
   assert entry is not None
   assert entry.state == TaskState.COMPLETED
@@ -180,7 +180,7 @@ def test_registry_quarantines_conflicting_completion_identity() -> None:
   )
 
   registry = TaskRegistry()
-  registry.load_from_events(events)
+  registry.load_from_events(events, complete=False)
   entry = registry.get("bg_7")
   assert entry is not None
   assert entry.state == TaskState.FAILED

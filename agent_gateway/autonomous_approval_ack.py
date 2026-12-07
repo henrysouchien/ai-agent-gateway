@@ -1,13 +1,17 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
+from .autonomous_runner_state import autonomous_child_channel
 from .autonomous_approval_channel import (
   AutonomousApprovalChannelAuthority,
   AutonomousApprovalChannelParent,
   AutonomousApprovalDecision,
 )
+
+if TYPE_CHECKING:
+  from .approval_policy import ApprovalRequest
 
 
 _ACK_FIELDS = frozenset({
@@ -60,6 +64,10 @@ class _AutonomousApprovalAckStore(Protocol):
   ) -> dict[str, Any] | None: ...
 
   async def get(self, approval_id: str) -> object | None: ...
+
+  async def get_for_run(
+    self, approval_id: str, *, owner_user_id: str, request_id: str,
+  ) -> ApprovalRequest | None: ...
 
   async def acknowledge_autonomous_approval_delivery(
     self,
@@ -229,7 +237,7 @@ async def require_durable_autonomous_approval_acknowledgement(
     "request_id": getattr(record, "control_run_id", None),
     "run_id": getattr(record, "control_run_id", None),
     "session_id": getattr(record, "session_id", None),
-    "channel": getattr(record, "channel", None),
+    "channel": autonomous_child_channel(record),
     "decider_id": owner_user_id,
     "state": expected_state,
     "decision": expected_state,

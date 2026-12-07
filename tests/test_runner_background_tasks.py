@@ -410,6 +410,7 @@ def test_runner_background_registration_resolves_parent_module_helpers(monkeypat
     "type": "interceptor_measurement",
     "measurement": {"concurrent_sub_agents": 1},
   }]
+  assert workflow_metadata_seen == [workflow_task_metadata]
 
 
 
@@ -777,6 +778,47 @@ def test_wait_for_background_tasks_short_circuits_or_waits_for_pending_handles()
 
   asyncio.run(wait_for_background_tasks(entries, wait=True, timeout=3.5, wait_fn=wait_fn))
   assert calls == [([task_a], 3.5)]
+
+
+def test_a_wait_spans_a_settlement_overrun_until_the_child_reads_completed() -> None:
+  # R35 POOL: a child's skill-result settlement outlasted the 5 s wait, its
+  # finalizer detached and its asyncio task ended while the entry still read
+  # RUNNING; a get_background_result(wait=true) released there and returned
+  # `running` 4 s before the late commit. The wait spans that window.
+  async def _case() -> None:
+    entry = _task(
+      task_id="bg_overrun",
+      asyncio_task=object(),
+      completion_finalizer_detached=True,
+      completion_persistence_state="committed",
+    )
+
+    async def wait_fn(pending: list[Any], *, timeout: float) -> None:
+      return None
+
+    async def late_commit() -> None:
+      await asyncio.sleep(0.2)
+      entry.state = TaskState.COMPLETED
+      entry.completion_finalizer_detached = False
+
+    committer = asyncio.create_task(late_commit())
+    await wait_for_background_tasks([entry], wait=True, timeout=5.0, wait_fn=wait_fn)
+    assert entry.state is TaskState.COMPLETED
+    await committer
+
+    stuck = _task(
+      task_id="bg_stuck",
+      asyncio_task=object(),
+      completion_finalizer_detached=True,
+      completion_persistence_state="committed",
+    )
+    await asyncio.wait_for(
+      wait_for_background_tasks([stuck], wait=True, timeout=0.2, wait_fn=wait_fn),
+      timeout=2.0,
+    )
+    assert stuck.state is TaskState.RUNNING
+
+  asyncio.run(_case())
 
 
 def test_background_result_task_uses_registry_before_log_fallback() -> None:
@@ -1220,6 +1262,27 @@ def test_background_task_payload_formats_interrupted_and_killed_states() -> None
     "warning": None,
   }
 
+def test_a_completed_child_payload_counts_observed_sources_instead_of_listing_them() -> None:
+  # The records are provenance the runtime keeps; a parent reading the reply
+  # needs the handle in `values`, which used to sit behind them on page two.
+  records = [
+    {"document_id": f"edgar:{index:04d}", "source_kind": "filing", "produced_by_tool": "get_filings"}
+    for index in range(3)
+  ]
+  result = {
+    "evidence": {"observed_sources": records, "tools_used": ["get_filings"]},
+    "values": {"terminal_narrative": {"content_id": "sha256:abc"}},
+  }
+  completed = _task(state=TaskState.COMPLETED, result=result)
+
+  payload = background_task_payload(completed, elapsed_seconds=8, now=120.0)
+
+  assert payload["evidence"] == {"tools_used": ["get_filings"], "observed_source_count": 3}
+  assert payload["values"] == {"terminal_narrative": {"content_id": "sha256:abc"}}
+  # The durable result is not changed by what the model is shown.
+  assert result["evidence"]["observed_sources"] == records
+
+
 
 def test_background_task_payload_formats_parked_state() -> None:
   parked = _task(
@@ -1271,6 +1334,79 @@ def test_approval_park_payload_is_not_yet_terminal() -> None:
   assert "not a final outcome" in payload["message"]
   assert "never persisted" not in payload["message"]
   assert "error" not in payload
+
+def test_an_approved_park_read_names_its_successor_not_a_pending_approval() -> None:
+  # c77204218d75 audit P2: once the human decides, the work continues as a
+  # successor and the source keeps its park state. A read of the source that
+  # still said "awaiting approval" told the parent a decision was pending.
+  for state in (TaskState.AWAITING_APPROVAL, TaskState.PARKED):
+    parked = _task(
+      task_id="c896",
+      state=state,
+      agent_name="postcompile-valuation",
+      metadata={"owner_runner_id": "runner-1", "resume_chain_depth": 0},
+    )
+
+    payload = background_task_payload(
+      parked,
+      elapsed_seconds=30,
+      resumed_task_ids=["c896_r1", "c896_r2"],
+      now=120.0,
+    )
+
+    assert payload["completed"] is False
+    assert payload["latest_resume_task_id"] == "c896_r2"
+    assert "awaiting approval" not in payload["message"]
+    assert "resume_background_agent continues it" not in payload["message"]
+    assert "c896_r2" in payload["message"]
+
+def test_a_read_inside_the_settlement_window_says_completing_not_running() -> None:
+  # R36 runner-f0129-b1231-r36: a wait=true read whose caller timeout ran out
+  # while the child's skill-result settlement overran the completion wait
+  # returned `running` 41 s after task_completed, and the parent narrated
+  # "still running". The work ended; only its terminal commit is pending.
+  entry = _task(
+    task_id="bg_settling",
+    asyncio_task=None,
+    completion_finalizer_detached=True,
+    completion_persistence_state="committed",
+  )
+
+  payload = background_task_payload(entry, elapsed_seconds=150, now=120.0)
+
+  assert payload["status"] == "completing"
+  assert payload["completed"] is False
+  assert "read again" in payload["message"]
+
+
+def test_f6_wildcard_read_inside_settlement_window_says_completing_not_running() -> None:
+  async def case() -> None:
+    runner = object.__new__(AgentRunner)
+    runner._task_registry = TaskRegistry()
+    runner._task_registry_rebuilt = True
+    runner._agent_session_log = None
+    runner._background_result_page_state = None
+    entry = runner._task_registry.register("background_agent", task_id="bg_settling")
+    entry.agent_name = "analyst"
+    runner._task_registry.transition(entry.task_id, TaskState.RUNNING)
+    entry.completion_finalizer_detached = True
+    entry.completion_persistence_state = "committed"
+
+    exact, exact_err = await AgentRunner.get_background_result(
+      runner, {"task_id": "bg_settling", "wait": False},
+    )
+    wildcard, wildcard_err = await AgentRunner.get_background_result(
+      runner, {"task_id": "*", "wait": False},
+    )
+    assert exact_err is None and exact is not None
+    assert wildcard_err is None and wildcard is not None
+    assert exact["status"] == "completing"
+    assert wildcard["tasks"][0]["task_id"] == "bg_settling"
+    assert wildcard["tasks"][0]["status"] == "completing"
+
+  asyncio.run(case())
+
+
 
 def test_get_background_result_wait_on_approval_park_returns_promptly() -> None:
   async def case() -> None:

@@ -11,10 +11,11 @@ from typing import Any
 
 from hank_model_transport.capability_execution import BoundCapabilityExecution
 from .child_result_trust import UNTRUSTED_CHILD_RESULTS_POLICY
-from .provider_summarize import provider_summarize
+from .provider_summarize import ProviderSummarizeResult, provider_summarize
 from hank_model_transport.providers.base import ModelProvider
 from hank_model_transport.runtime_helpers import select_run_max_tokens
 from .runner_limits import compressible_message_tokens, estimate_tokens
+from .runner_run_loop_defaults import CONTINUE_NUDGE
 from model_authority.thinking import ThinkingLevel, parse_effort
 
 
@@ -23,7 +24,11 @@ LOGGER = logging.getLogger("agent_gateway.server_compaction")
 TAIL_TOKEN_BUDGET = 24_000
 MIN_COMPACT_GAIN_TOKENS = 60_000
 SUMMARY_MAX_TOKENS = 8_192
+# Output a summariser that spent SUMMARY_MAX_TOKENS reasoning gets on its one
+# retry, on top of SUMMARY_MAX_TOKENS, fitted to the model's output ceiling.
+SUMMARY_REASONING_ALLOWANCE_TOKENS = 16_384
 RENDER_CHAR_BUDGET = 600_000
+ACTIVE_INSTRUCTIONS_MAX_CHARS = 24_000
 MIN_SUMMARY_CHARS = 200
 CONTINUATION_NUDGE = "[History was compacted into the summary above. Continue the task from that summary.]"
 PORTABLE_COMPACTION_ENV = "AGENT_GATEWAY_PORTABLE_COMPACTION"
@@ -37,14 +42,16 @@ Write the durable summary inside a <summary>...</summary> block.
 The summary must preserve:
 - the original root user deliverable on the very first line (never narrow the overall task deliverable to an in-flight invoke_skill stage's local output format such as a '## Skill Summary' receipt; an inline skill is one step inside the root deliverable)
 - current working state and unfinished work across the full root deliverable
+- if the conversation has been in a read-only inspection or diagnostic loop without yet committing a mutation/write batch (e.g., persisting correspondence, editing a model document, or rebuilding), explicitly state that no write has been committed yet and name the concrete next write/mutation call to execute immediately instead of re-reading the same state
 - open tool threads, tool names, tool call ids, and expected next tool results
 - decisions made, the rationale for those decisions, and rejected alternatives
 - errors encountered and how they were fixed
 - explicit user feedback and constraints
 - exact identifiers, file paths, commands, URLs, tickers, dates, numbers, and code snippets that are needed to continue
+- every number, quote or fact kept from a tool result keeps the `[S<n>]` source-map marker that result issued for it, written as it was shown; a fact kept without its marker is no longer citable
 
 Prefer conclusions and state over raw bulk data. Include raw data only when it is necessary for the next step.
-The <summary> content is the only text that will remain in the model context after compaction."""
+The <summary> content replaces the conversation you are compacting: after compaction it is the only record of that conversation left in the model context. The system prompt and any more recent messages not given to you here stay in context as they are."""
 
 _SUMMARY_STRING_LIMIT = 2_000
 _SUMMARY_LIST_PREVIEW_ITEMS = 3
@@ -77,7 +84,9 @@ class CompactResult:
   est_before: int
   est_after: int
   summary_chars: int
-  summarize_usage: dict[str, Any] | None
+  # One usage per summarising provider call, in request order, each under the
+  # bind that served it; empty when no summary was requested.
+  summarize_usages: tuple[dict[str, Any], ...]
 
 
 class SummaryResponseRejected(RuntimeError):
@@ -445,23 +454,53 @@ def apply_compaction_anchor(
     "model": model,
     "stop_reason": "compaction",
   }
-  if retained:
-    return [anchor, *retained]
-  return [anchor, {"role": "user", "content": CONTINUATION_NUDGE}]
+  # The summary is context, not the request: the nudge right after it tells the
+  # next request to continue the task, ahead of any verbatim tail.
+  return [anchor, {"role": "user", "content": CONTINUATION_NUDGE}, *retained]
 
 
 _ANALYSIS_RE = re.compile(r"<analysis\b[^>]*>.*?</analysis>", re.IGNORECASE | re.DOTALL)
 _UNCLOSED_ANALYSIS_RE = re.compile(r"<analysis\b[^>]*>.*\Z", re.IGNORECASE | re.DOTALL)
 _ANALYSIS_BODY_RE = re.compile(r"<analysis\b[^>]*>(.*?)(?:</analysis>|\Z)", re.IGNORECASE | re.DOTALL)
-_SUMMARY_RE = re.compile(r"<summary\b[^>]*>(.*?)</summary>", re.IGNORECASE | re.DOTALL)
+_SUMMARY_OPEN_TAG_RE = re.compile(r"<summary\b[^>]*>", re.IGNORECASE)
+_SUMMARY_CLOSE_TAG_RE = re.compile(r"</summary\s*>", re.IGNORECASE)
 _SUMMARY_OPEN_RE = re.compile(r"<summary\b", re.IGNORECASE)
+# A reply that is this module's summary document, not an answer.
+_SUMMARY_DOCUMENT_RE = re.compile(
+  r"\s*(?:<analysis\b[^>]*>.*?</analysis>\s*)?<summary\b[^>]*>",
+  re.IGNORECASE | re.DOTALL,
+)
+COMPACTION_SUMMARY_ANSWER_ERROR = (
+  "compaction_summary_answer: the conversation history was condensed during this turn "
+  "and the model replied with that condensed summary instead of continuing your request, "
+  "so the reply was not used as the answer. Ask again or say \"continue\" to resume "
+  "from the condensed history."
+)
+
+
+def is_compaction_summary_answer(text: str) -> bool:
+  """Whether a model reply is a compaction summary document rather than an answer.
+
+  The run loop asks this of a reply to the first request after a compaction;
+  such a reply ends the turn with ``COMPACTION_SUMMARY_ANSWER_ERROR`` instead
+  of becoming the answer.
+  """
+  return _SUMMARY_DOCUMENT_RE.match(str(text or "")) is not None
 
 
 def _extract_summary_body(text: str) -> str:
-  match = _SUMMARY_RE.search(text)
-  if match:
-    return match.group(1).strip()
-  return re.sub(r"</?summary\b[^>]*>", "", text, flags=re.IGNORECASE).strip()
+  """The body of the model's `<summary>` block.
+
+  The block runs from the last opener before the last close (or before the end,
+  when the output budget cut the block off): a tag the model only mentions
+  earlier, as reasoning about the requested format does, does not open it.
+  """
+  closes = list(_SUMMARY_CLOSE_TAG_RE.finditer(text))
+  end = closes[-1].start() if closes else len(text)
+  openers = list(_SUMMARY_OPEN_TAG_RE.finditer(text, 0, end))
+  if not openers:
+    return re.sub(r"</?summary\b[^>]*>", "", text, flags=re.IGNORECASE).strip()
+  return text[openers[-1].end():end].strip()
 
 
 def _strip_analysis_and_extract_summary(text: str) -> str:
@@ -489,24 +528,12 @@ def _strip_analysis_and_extract_summary(text: str) -> str:
   return salvaged if len(salvaged) >= MIN_SUMMARY_CHARS else extracted
 
 
-def _summary_response_text(result: Any) -> str:
-  """The response text to extract a summary from.
-
-  A reasoning model can spend the whole output budget in thinking and stop
-  before it writes `<summary>`; its thinking is then the only account of the
-  conversation it produced, and precedes whatever text it did write.
-  """
-  text = str(getattr(result, "text", "") or "")
-  thinking = str(getattr(result, "thinking_text", "") or "").strip()
-  if len(thinking) >= MIN_SUMMARY_CHARS and len(_strip_analysis_and_extract_summary(text)) < MIN_SUMMARY_CHARS:
-    return f"{thinking}\n{text}".strip()
-  return text
-
-
-
 _ROOT_DELIVERABLE_LINE_PREFIX = "Root deliverable: "
+# `(?<!\s)`: a match starts only where a whitespace run starts, which is where the leftmost
+# match starts anyway, so `.sub` still takes the leading whitespace with the receipt. Without
+# it every position of a long whitespace run retried `\s*` (quadratic: 1.8 s for 12,500 spaces).
 _STAGE_ONLY_RECEIPT_RE = re.compile(
-  r"(?i)\s*(?:final\s+|the\s+)?deliverable\s+of\s+(?:the\s+|this\s+)?(?:\*+)?current\s+stage(?:\*+)?[^.\n]*?##\s*Skill\s+Summary[^.\n]*?\.",
+  r"(?i)(?<!\s)\s*(?:final\s+|the\s+)?deliverable\s+of\s+(?:the\s+|this\s+)?(?:\*+)?current\s+stage(?:\*+)?[^.\n]*?##\s*Skill\s+Summary[^.\n]*?\.",
 )
 _TASK_HEADING_RE = re.compile(
   r"(?:^|\n)#+\s*Task[^\n]*\n+([^\n]+)",
@@ -529,7 +556,7 @@ _RUNNER_USER_TEXT_PREFIXES = (
   "[tool_result]",
   PREVIOUS_TURN_RECAP_HEADER,
 )
-_RUNNER_USER_TEXTS = frozenset({CONTINUATION_NUDGE, "Continue from where you left off."})
+_RUNNER_USER_TEXTS = frozenset({CONTINUATION_NUDGE, CONTINUE_NUDGE})
 
 
 def is_runner_injected_user_text(text: str) -> bool:
@@ -544,11 +571,27 @@ def is_runner_injected_user_text(text: str) -> bool:
   return stripped in _RUNNER_USER_TEXTS or stripped.startswith(_RUNNER_USER_TEXT_PREFIXES)
 
 
+def is_runner_injected_user_message(message: Mapping[str, Any]) -> bool:
+  """Whether a user message was injected by the runner rather than sent by the analyst.
+
+  Typed ``origin`` (``"runner"`` / ``"client"``) is authoritative whenever present
+  (stamped by ``user_turn_message`` and replayed from durable ``user_message``
+  rows). Prose-prefix sniffing is used only for unmarked legacy dicts.
+  """
+  origin = message.get("origin")
+  if origin == "runner":
+    return True
+  if origin == "client":
+    return False
+  return is_runner_injected_user_text(_content_text(message.get("content")).strip())
+
+
 def _real_user_prompt_text(message: dict[str, Any]) -> str | None:
   """The text of a user message that carries the analyst's request, else ``None``.
 
-  Continuation nudges, checklist reminders and analyst-edit notes are the
-  runner's own words, and a ``tool_result`` batch is a tool's.
+  Continuation nudges, checklist reminders, terminal-door reminders, citation
+  revise instructions and analyst-edit notes carry ``origin="runner"``, and a
+  ``tool_result`` batch is a tool's.
   """
   if str(message.get("role") or "") != "user":
     return None
@@ -557,17 +600,25 @@ def _real_user_prompt_text(message: dict[str, Any]) -> str | None:
     isinstance(block, dict) and block.get("type") == "tool_result" for block in content
   ):
     return None
+  if is_runner_injected_user_message(message):
+    return None
   text = _content_text(content).strip()
-  if not text or is_runner_injected_user_text(text):
+  if not text:
     return None
   return text
 
 
 def _latest_user_prompt_index(messages: list[dict[str, Any]]) -> int | None:
+  explicit_client_index: int | None = None
+  fallback_index: int | None = None
   for index in range(len(messages) - 1, -1, -1):
     if _real_user_prompt_text(messages[index]) is not None:
-      return index
-  return None
+      if messages[index].get("origin") == "client":
+        explicit_client_index = index
+        break
+      if fallback_index is None:
+        fallback_index = index
+  return explicit_client_index if explicit_client_index is not None else fallback_index
 
 
 def _current_turn_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -618,8 +669,17 @@ def _extract_root_deliverable(messages: list[dict[str, Any]]) -> str | None:
   if latest is not None:
     text = _real_user_prompt_text(messages[latest]) or ""
     head = text.split("\n\n## Current Session Context", 1)[0].strip()
-    first_line = next((ln.strip() for ln in head.splitlines() if ln.strip()), "")
-    if first_line:
+    non_empty_lines = [ln.strip() for ln in head.splitlines() if ln.strip()]
+    if non_empty_lines:
+      first_line = non_empty_lines[0]
+      if (
+        first_line in {"Operator update for this task:", "Operator evidence for this task:"}
+        and len(non_empty_lines) > 1
+      ):
+        steer_line = non_empty_lines[1]
+        steer_line = re.sub(r"^-\s*id=[^:]+:\s*", "", steer_line).strip()
+        if steer_line:
+          first_line = steer_line
       return first_line
   compactions = _compaction_texts(current_turn)
   for comp_text in compactions:
@@ -760,6 +820,12 @@ def _state_map_list(label: str, values: list[str]) -> str:
   return f"{label}=[{', '.join(values[-_STATE_MAP_LIST_LIMIT:])}]"
 
 
+_ISSUED_SOURCE_MARKER = re.compile(r"\[S(\d+)\]")
+# Financial-read tools inline `[S<n>]` cell markers directly into their
+# rendered `tool_result` body and omit those rows from `[citation envelope]`.
+_INLINE_ISSUED_SOURCE_TOOLS = frozenset({"read_statement", "read_line_item", "find_line_items"})
+
+
 def _extract_deterministic_state_map(
   messages: list[dict[str, Any]],
   *,
@@ -767,7 +833,12 @@ def _extract_deterministic_state_map(
 ) -> str | None:
   """One `[STATE MAP]` line of the identifiers a model cannot re-derive after
   compaction, read from the current turn's tool calls and results and the
-  kernel's live `user_ns` variable map. None when the turn carries none."""
+  kernel's live `user_ns` variable map. None when the turn carries none.
+
+  `issued_sources=S1..S<max>` is the session source registry's range as the
+  turn's tool results showed it: rows are minted contiguously, so the highest
+  marker is the range (R33 B2-7: 1,137 rows issued before the cut, none in the
+  summary, and the model told the analyst the chips were not surfaced)."""
   research_file_id: int | str | None = None
   context_ref: str | None = None
   revision: int | str | None = None
@@ -780,6 +851,7 @@ def _extract_deterministic_state_map(
       if str(name).strip() and text:
         live_locals[str(name).strip()] = text
   tool_names: dict[str, str] = {}
+  issued_max = 0
   for message in _current_turn_messages(messages):
     content = message.get("content")
     if not isinstance(content, list):
@@ -800,6 +872,14 @@ def _extract_deterministic_state_map(
         sources = _tool_payload_dicts(block.get("content"))
         is_model_document = name == "model_document"
         is_root_cause_tool = name in _ROOT_CAUSE_TOOLS
+      elif block_type == "text" and message.get("role") == "user":
+        # Only actual citation-envelope blocks issue `[S<n>]` source handles;
+        # never scan arbitrary user prose for `[S99999]` markers.
+        raw_text = str(block.get("text") or "")
+        if raw_text.lstrip().startswith("[citation envelope]"):
+          for index in _ISSUED_SOURCE_MARKER.findall(raw_text):
+            issued_max = max(issued_max, int(index))
+        continue
       else:
         continue
       if is_root_cause_tool:
@@ -825,6 +905,9 @@ def _extract_deterministic_state_map(
           for local_name, description in _payload_kernel_locals(source).items():
             if description:
               live_locals[local_name] = description
+      if block_type == "tool_result" and name.split("__")[-1] in _INLINE_ISSUED_SOURCE_TOOLS:
+        for index in _ISSUED_SOURCE_MARKER.findall(json.dumps(block.get("content"), ensure_ascii=False)):
+          issued_max = max(issued_max, int(index))
   parts: list[str] = []
   if research_file_id is not None:
     parts.append(f"research_file_id={research_file_id}")
@@ -838,6 +921,8 @@ def _extract_deterministic_state_map(
     parts.append(_state_map_list("open_root_causes", list(open_root_causes)))
   if live_locals:
     parts.append(_state_map_list("kernel_locals", [f"{name}:{kind}" for name, kind in live_locals.items()]))
+  if issued_max:
+    parts.append(f"issued_sources=S1..S{issued_max}")
   if not parts:
     return None
   return "[STATE MAP] " + " | ".join(parts)
@@ -863,11 +948,33 @@ def _with_root_deliverable_line(cleaned: str, messages: list[dict[str, Any]]) ->
 # carries the current request's instruction results verbatim after the summary,
 # and a later compaction carries that block forward from the anchor it replaces.
 _INSTRUCTION_TOOLS = frozenset({"invoke_skill", "docs_fetch"})
+_METHODOLOGY_DOC_PREFIXES = ("sia:methodology/", "methodology/")
 _ACTIVE_INSTRUCTIONS_HEADER = (
   "[ACTIVE INSTRUCTIONS] Skill and methodology text loaded for the current request, "
   "verbatim from its tool results; it still governs the remaining work."
 )
 _ACTIVE_INSTRUCTION_ENTRY_RE = re.compile(r"(?m)^<<< ((?:invoke_skill|docs_fetch) \{.*\}) >>>$")
+
+
+def _is_governing_instruction_call(tool_name: Any, tool_input: Any) -> bool:
+  if tool_name == "invoke_skill":
+    return True
+  if tool_name == "docs_fetch" and isinstance(tool_input, Mapping):
+    doc_id = str(tool_input.get("doc_id") or "").strip()
+    return doc_id.startswith(_METHODOLOGY_DOC_PREFIXES)
+  return False
+
+
+def _is_governing_carried_entry_key(entry_key: str) -> bool:
+  if entry_key.startswith("invoke_skill "):
+    return True
+  if entry_key.startswith("docs_fetch "):
+    try:
+      parsed = json.loads(entry_key[len("docs_fetch "):])
+    except Exception:
+      return False
+    return _is_governing_instruction_call("docs_fetch", parsed)
+  return False
 
 
 def _carried_instruction_entries(anchor_text: str) -> dict[str, str]:
@@ -883,15 +990,21 @@ def _carried_instruction_entries(anchor_text: str) -> dict[str, str]:
   }
 
 
+_OMITTED_INSTRUCTION_MARKER = "[omitted older instruction to bound compaction size; re-fetch if needed]"
+
+
 def _extract_active_instructions(
   messages: list[dict[str, Any]],
   *,
   tail_messages: list[dict[str, Any]] | None = None,
+  max_chars: int = ACTIVE_INSTRUCTIONS_MAX_CHARS,
 ) -> str | None:
   """The `[ACTIVE INSTRUCTIONS]` block for the current request, None when it loaded none.
 
   One entry per distinct call (tool name plus exact input); a repeated call keeps
-  its latest text.
+  its latest text. Total verbatim payload is bounded by ``max_chars`` (keeping
+  the most recently loaded entries verbatim and replacing older overflow entries
+  with a 1-line re-fetch pointer) so repeated compactions never suffer floor creep.
   """
   entries: dict[str, str] = {}
   calls: dict[str, str] = {}
@@ -908,8 +1021,13 @@ def _extract_active_instructions(
         continue
       block_type = block.get("type")
       if block_type == "compaction":
-        entries.update(_carried_instruction_entries(str(block.get("content") or "")))
-      elif block_type == "tool_use" and block.get("name") in _INSTRUCTION_TOOLS:
+        for carried_key, carried_text in _carried_instruction_entries(str(block.get("content") or "")).items():
+          if carried_text != _OMITTED_INSTRUCTION_MARKER and _is_governing_carried_entry_key(carried_key):
+            entries.pop(carried_key, None)
+            entries[carried_key] = carried_text
+      elif block_type == "tool_use" and _is_governing_instruction_call(
+        block.get("name"), block.get("input")
+      ):
         call_input = json.dumps(block.get("input") or {}, ensure_ascii=False, sort_keys=True, default=str)
         calls[str(block.get("id") or "")] = f"{block['name']} {call_input}"
       elif block_type == "tool_result" and str(block.get("tool_use_id") or "") in calls:
@@ -921,9 +1039,28 @@ def _extract_active_instructions(
             entries[key] = text.strip()
   if not entries:
     return None
+
+  budget = max(0, int(max_chars))
+  ordered_items = list(entries.items())
+  kept_reversed: list[tuple[str, str]] = []
+  used = 0
+  for idx, (key, text) in enumerate(reversed(ordered_items)):
+    entry_len = len(text)
+    if used + entry_len <= budget:
+      kept_reversed.append((key, text))
+      used += entry_len
+    elif idx == 0 and budget > 0:
+      # Always keep at least a bounded prefix of the most recently loaded instruction.
+      suffix = f"\n[instruction truncated at {budget} chars; re-fetch if needed]"
+      keep_len = max(0, budget - len(suffix))
+      kept_reversed.append((key, text[:keep_len].rstrip() + suffix))
+      used = budget
+    else:
+      kept_reversed.append((key, _OMITTED_INSTRUCTION_MARKER))
+
   return "\n\n".join([
     _ACTIVE_INSTRUCTIONS_HEADER,
-    *(f"<<< {key} >>>\n{text}" for key, text in entries.items()),
+    *(f"<<< {key} >>>\n{text}" for key, text in reversed(kept_reversed)),
   ])
 
 
@@ -1009,17 +1146,49 @@ def _require_exact_summary_effort(
   return requested
 
 
+def _reasoning_retry_max_tokens(
+  result: ProviderSummarizeResult,
+  summary: str,
+  capability_execution: BoundCapabilityExecution,
+) -> int | None:
+  """The output limit for one retry when reasoning spent the summary's limit, else None.
+
+  Only a reply that reasoned, stopped at its output limit and wrote less than
+  MIN_SUMMARY_CHARS of summary retries, and only when the model's output
+  ceiling leaves room above the limit it already had.
+  """
+  if not (
+    result.saw_reasoning
+    and result.stop_reason == "max_tokens"
+    and len(summary.strip()) < MIN_SUMMARY_CHARS
+  ):
+    return None
+  model_info = capability_execution.provider.get_model_info(capability_execution.bind.upstream_model)
+  retry = select_run_max_tokens(
+    dict(capability_execution.auth_config),
+    model_info=model_info,
+    requested=SUMMARY_MAX_TOKENS + SUMMARY_REASONING_ALLOWANCE_TOKENS,
+  ).value
+  return retry if retry > result.max_tokens else None
+
+
 async def summarize_messages(
   messages: list[dict[str, Any]],
   instructions: str | None,
   *,
   capability_execution: BoundCapabilityExecution,
   tools: list[dict[str, Any]] | None = None,
+  system_prompt: str | None = None,
   on_event: Callable[[dict[str, Any]], object] | None = None,
   session_id: str | None = None,
   kernel_locals: Mapping[str, Any] | None = None,
   tail_messages: list[dict[str, Any]] | None = None,
-) -> tuple[str, dict[str, Any]]:
+) -> tuple[str, list[dict[str, Any]]]:
+  """The summary and each provider call's own usage, in request order.
+
+  Every element is one summarising request, under the bind that served it; a
+  consumer prices and publishes each as its own call, never their sum.
+  """
   if not isinstance(capability_execution, BoundCapabilityExecution):
     raise TypeError(
       "portable compaction requires a BoundCapabilityExecution"
@@ -1038,47 +1207,105 @@ async def summarize_messages(
     capability_execution=capability_execution,
   )
 
-  async def _summarize_raw() -> tuple[str, dict[str, Any]]:
+  # Preserve the session's byte-identical system prompt on the raw path so
+  # provider KV prompt caches hit across the shared (system + tools + history)
+  # prefix; fall back to UNTRUSTED_CHILD_RESULTS_POLICY when absent or on the
+  # rendered-transcript fallback path.
+  raw_system_prompt = (
+    system_prompt
+    if isinstance(system_prompt, str) and system_prompt.strip()
+    else UNTRUSTED_CHILD_RESULTS_POLICY
+  )
+
+  # The summary is the text the model wrote, never its reasoning: reasoning
+  # restates this summarising instruction, and an anchor built from it reads to
+  # the next request as a request to summarise. A reply cut off before it wrote
+  # enough text is summary_too_short.
+  async def _summarize(
+    request: dict[str, Any],
+    *,
+    effective_system_prompt: str = UNTRUSTED_CHILD_RESULTS_POLICY,
+  ) -> tuple[str, list[dict[str, Any]]]:
+    result = await provider_summarize(
+      capability_execution=capability_execution,
+      system_prompt=effective_system_prompt,
+      max_tokens=SUMMARY_MAX_TOKENS,
+      on_event=on_event,
+      session_id=session_id,
+      **request,
+    )
+    if result.saw_tool_use:
+      raise SummaryResponseRejected("Summary generation returned tool_use", usage=result.usage)
+    usages = [result.usage]
+    summary = _strip_analysis_and_extract_summary(result.text)
+    retry_max_tokens = _reasoning_retry_max_tokens(result, summary, capability_execution)
+    if retry_max_tokens is not None:
+      # Where reasoning shares the output limit, a summariser can spend all of
+      # SUMMARY_MAX_TOKENS thinking and stop before it writes the summary; one
+      # retry carries a reasoning allowance on top. The retry only adds a
+      # chance: when it fails, the first reply stands (summary_too_short).
+      try:
+        retry = await provider_summarize(
+          capability_execution=capability_execution,
+          system_prompt=effective_system_prompt,
+          max_tokens=retry_max_tokens,
+          on_event=on_event,
+          session_id=session_id,
+          **request,
+        )
+      except Exception as exc:
+        LOGGER.warning(
+          "portable compaction reasoning-allowance retry failed | exception_type=%s",
+          type(exc).__name__,
+        )
+      else:
+        usages.append({
+          **retry.usage,
+          "reasoning_allowance_retry": {
+            "first_max_tokens": result.max_tokens,
+            "max_tokens": retry.max_tokens,
+          },
+        })
+        if retry.saw_tool_use:
+          LOGGER.warning("portable compaction reasoning-allowance retry returned tool_use; ignored")
+        else:
+          summary = _strip_analysis_and_extract_summary(retry.text)
+    # Never let deterministic header/state-map/active-instruction augmentation
+    # inflate an unusably short model summary past MIN_SUMMARY_CHARS.
+    if len(summary.strip()) < MIN_SUMMARY_CHARS:
+      return summary.strip(), usages
+    return _ensure_root_deliverable_header(summary, messages, kernel_locals=kernel_locals, tail_messages=tail_messages), usages
+
+  prior_usages: list[dict[str, Any]] = []
+  if _json_chars(messages) <= RENDER_CHAR_BUDGET:
     raw_messages = [dict(message) for message in messages]
     raw_messages.append({"role": "user", "content": compact_instructions})
-    result = await provider_summarize(
-      capability_execution=capability_execution,
-      messages=raw_messages,
-      system_prompt=UNTRUSTED_CHILD_RESULTS_POLICY,
-      tools=summarize_tools,
-      max_tokens=SUMMARY_MAX_TOKENS,
-      request_kwargs=request_kwargs,
-      on_event=on_event,
-      session_id=session_id,
-    )
-    if result.saw_tool_use:
-      raise SummaryResponseRejected("Summary generation returned tool_use", usage=result.usage)
-    return _ensure_root_deliverable_header(_strip_analysis_and_extract_summary(_summary_response_text(result)), messages, kernel_locals=kernel_locals, tail_messages=tail_messages), result.usage
-
-  async def _summarize_rendered() -> tuple[str, dict[str, Any]]:
-    rendered = render_messages_for_summary(messages)
-    prompt = build_summary_prompt(rendered, compact_instructions)
-    result = await provider_summarize(
-      capability_execution=capability_execution,
-      messages=[{"role": "user", "content": prompt}],
-      system_prompt=UNTRUSTED_CHILD_RESULTS_POLICY,
-      tools=[],
-      max_tokens=SUMMARY_MAX_TOKENS,
-      on_event=on_event,
-      session_id=session_id,
-    )
-    if result.saw_tool_use:
-      raise SummaryResponseRejected("Summary generation returned tool_use", usage=result.usage)
-    return _ensure_root_deliverable_header(_strip_analysis_and_extract_summary(_summary_response_text(result)), messages, kernel_locals=kernel_locals, tail_messages=tail_messages), result.usage
-
-  if _json_chars(messages) <= RENDER_CHAR_BUDGET:
     try:
-      return await _summarize_raw()
+      return await _summarize(
+        {
+          "messages": raw_messages,
+          "tools": summarize_tools,
+          "request_kwargs": request_kwargs,
+        },
+        effective_system_prompt=raw_system_prompt,
+      )
+    except SummaryResponseRejected as exc:
+      if exc.usage is not None:
+        prior_usages.append(exc.usage)
+      LOGGER.warning(
+        "Raw portable compaction summarize returned tool_use; retrying rendered fallback without tools"
+      )
     except Exception as exc:
       if not provider.is_context_length_error(exc):
         raise
       LOGGER.warning("Raw portable compaction summarize exceeded context; retrying rendered fallback")
-  return await _summarize_rendered()
+  rendered = render_messages_for_summary(messages)
+  prompt = build_summary_prompt(rendered, compact_instructions)
+  summary, usages = await _summarize({
+    "messages": [{"role": "user", "content": prompt}],
+    "tools": [],
+  })
+  return summary, [*prior_usages, *usages]
 
 
 async def maybe_compact_current_messages(
@@ -1096,6 +1323,7 @@ async def maybe_compact_current_messages(
   tail_token_budget: int = TAIL_TOKEN_BUDGET,
   preserve_tool_result_ids: frozenset[str] | set[str] = frozenset(),
   tools: list[dict[str, Any]] | None = None,
+  system_prompt: str | None = None,
   force: bool = False,
   on_event: Callable[[dict[str, Any]], object] | None = None,
   session_id: str | None = None,
@@ -1148,14 +1376,15 @@ async def maybe_compact_current_messages(
       est_before=est_total_tokens,
       est_after=est_total_tokens,
       summary_chars=0,
-      summarize_usage=None,
+      summarize_usages=(),
     )
 
-  summary, usage = await summarize_messages(
+  summary, usages = await summarize_messages(
     to_summarize,
     instructions,
     capability_execution=capability_execution,
     tools=tools,
+    system_prompt=system_prompt,
     on_event=on_event,
     session_id=session_id,
     kernel_locals=kernel_locals,
@@ -1172,7 +1401,7 @@ async def maybe_compact_current_messages(
       est_before=est_total_tokens,
       est_after=est_total_tokens,
       summary_chars=summary_chars,
-      summarize_usage=usage,
+      summarize_usages=tuple(usages),
     )
 
   compacted_messages = apply_compaction_anchor(
@@ -1196,17 +1425,20 @@ async def maybe_compact_current_messages(
     est_before=est_total_tokens,
     est_after=est_after,
     summary_chars=summary_chars,
-    summarize_usage=usage,
+    summarize_usages=tuple(usages),
   )
 
 __all__ = [
   "TAIL_TOKEN_BUDGET",
   "MIN_COMPACT_GAIN_TOKENS",
   "SUMMARY_MAX_TOKENS",
+  "SUMMARY_REASONING_ALLOWANCE_TOKENS",
   "RENDER_CHAR_BUDGET",
+  "ACTIVE_INSTRUCTIONS_MAX_CHARS",
   "MIN_SUMMARY_CHARS",
   "SummaryEffortUnsupported",
   "CONTINUATION_NUDGE",
+  "COMPACTION_SUMMARY_ANSWER_ERROR",
   "PORTABLE_COMPACTION_ENV",
   "DEFAULT_SERVER_COMPACTION_INSTRUCTIONS",
   "CompactResult",
@@ -1215,6 +1447,7 @@ __all__ = [
   "build_summary_prompt",
   "split_messages_for_compact",
   "apply_compaction_anchor",
+  "is_compaction_summary_answer",
   "summarize_messages",
   "maybe_compact_current_messages",
   "portable_compaction_enabled",

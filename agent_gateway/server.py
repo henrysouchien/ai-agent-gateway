@@ -11,13 +11,14 @@ authority for domain policy and resolved capabilities. See
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 import functools
 import logging
 import os
 import sys
 import time
 import uuid
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, TYPE_CHECKING
 
@@ -27,6 +28,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.background import BackgroundTask
+from agent_workflow_contracts import OperationUnavailable
 
 if TYPE_CHECKING:
   from .mcp_client import McpClientManager
@@ -39,6 +41,7 @@ from .auth import (
 )
 from .user_identity_mapping import StorageIdentityFinding
 from .autonomous_runner import AutonomousRegistry
+from .autonomous_capability_handoff import AutonomousLaunchAdmissionRefused
 from .skills import SkillLoader
 from .directory_control_skill_catalog import DirectoryControlSkillCatalog
 from .skill_limits import (
@@ -48,6 +51,14 @@ from .skill_limits import (
 )
 from .control_plane import create_control_plane_router
 from .control_plane.middleware import add_control_plane_version_header_middleware
+from .control_plane.tool_settings import (
+  tool_settings_store_unavailable_response,
+  tool_settings_unreadable_response,
+)
+from .tool_settings_store import (
+  ToolSettingsStoreUnavailable,
+  ToolSettingsUnreadable,
+)
 from .control_plane.session import _resolve_control_identity
 from hank_contracts.commercial_work import COMMERCIAL_CLAIM_HEADER, CommercialWorkStartError
 from model_authority.binding import CapabilityResolutionError, eligible_model_choices
@@ -55,8 +66,18 @@ from model_authority.capabilities import GATEWAY_EXECUTED_CAPABILITY_IDS
 from .event_log import EventLog, UserEventBus
 from .approval_route import bind_session_approval_route
 from .dispatcher_factory import GatewayDispatcherDeps
-from .approvals import ApprovalActionError, _record_vote_and_unblock  # noqa: F401
-from .approval_store import maintain_pending_loop
+from .approvals import (
+  ApprovalActionError,
+  _record_vote_and_unblock,  # noqa: F401
+  approval_ledger_unavailable_response,
+  caller_kind_from_presence,
+)
+from .approvals import PendingApprovalBlocksSendError, pending_approvals_blocking_send
+from .approval_store import (
+  APPROVAL_STORE_UNAVAILABLE_ERRORS,
+  ApprovalLedgerUnavailable,
+  maintain_pending_loop,
+)
 from .gateway_info import (
   CONTRACT_CHAT_ATTACHMENTS_V1,
   CONTRACT_INVESTMENT_SELECTED_CONTENT_V1,
@@ -65,6 +86,11 @@ from .gateway_info import (
 from .investment_capability_claim import (
   investment_capability_signing_available,
 )
+from hank_model_transport.user_runtime_credentials import (
+  USER_RUNTIME_CREDENTIALS_FILE_ENV, load_user_runtime_credentials,
+)
+from .completion_reads import HandedEpochFacts, handed_epoch_from_bundle, read_edge_clock
+from .runtime_placement import runtime_credential_files
 from hank_model_transport.providers import (
   ModelProvider,
   installed_adapter_providers,
@@ -75,9 +101,15 @@ from .session import (
   GatewaySession,
   SessionStore,
   SessionStream,
+  SlotAttachedOutcome,
+  SlotBusy,
+  SlotLost,
+  SlotRefused,
+  SlotSpendRefused,
   bind_session_credentials,
   session_owner_user_id,
-  caller_kind_for_channel,
+  init_context_run_attribution,
+  PresentRunMustBeMapping,
 )
 from .undo_token_lifetime import (
   UndoTokenLifetimeRegistry,
@@ -98,11 +130,14 @@ from . import server_chat_helpers as _server_chat_helpers  # noqa: F401 - dynami
 from . import server_chat_control_routes as _server_chat_control_routes
 from . import server_streaming as _server_streaming
 from . import server_tool_routes as _server_tool_routes
+from . import connection_ceremony as _connection_ceremony
+from . import passkey_ceremony as _passkey_ceremony
+from . import trade_decisions as _trade_decisions
 from . import server_workflow_output_routes as _server_workflow_output_routes
+from .decision_record import build_choice_card_decision_record
 from .server_models import (  # noqa: F401
   SystemPrompt,
   BuildChatRuntime,
-  RequestApproval,
   BuildRunner,
   _AGENT_API_CLAIM_AUDIENCE,
   _STREAM_SUBSCRIBER_QUEUE_MAX,
@@ -148,26 +183,31 @@ from .server_artifact_helpers import (  # noqa: F401
 from .server_chat_helpers import (  # noqa: F401
   _now_iso,
   _write_transcript,
+  _write_transcript_async,
   _cleanup_old_transcripts,
   _compute_session_recap_payload,
   _compute_cumulative_session_recap_payload,
   _redact_tool_input_for_event,
   _cleanup_sessions_loop,
   _maybe_await,
-  _clear_active_turn,
-  active_turn_is_running,
+  _close_turn_stream,
+  finish_attached_turn,
+  reserve_turn_with_settle_wait,
+  bind_commercial_work_start_to_request,
+  TurnAlreadyRunningError,
+  turn_already_running_payload,
+  chat_turn_end_state,
   _cancel_active_turn_runner,
   _cleanup_active_turn_on_expiry,
+  shutdown_session_background_tasks,
   _event_for_wire,
   _resolve_schema_version,
-  _make_request_approval,
   bind_init_capability_selections,
   build_capability_choices,
   user_key_service_unavailable_notice,
   _capability_execution_resolver_for_session,
   prepare_session_driver_turn,
   _dispatch_chat_turn,
-  _await_dispatched_turn,
   _init_approval_subsystem,
 )
 
@@ -178,7 +218,16 @@ def _generic_skill_admission_policy_resolver(
   loader = SkillLoader(skills_dir)
 
   def resolve(skill_name: str) -> AutonomousSkillAdmissionPolicy:
-    profile = loader.load(skill_name)
+    try:
+      profile = loader.load(skill_name)
+    except FileNotFoundError as exc:
+      raise AutonomousLaunchAdmissionRefused.from_unavailable(
+        OperationUnavailable(
+          operation_name=skill_name,
+          code="invalid_metadata",
+          detail=str(exc),
+        )
+      ) from exc
     return AutonomousSkillAdmissionPolicy(
       skill_resume_allowed=(
         bool(profile.resumable)
@@ -278,6 +327,16 @@ class _CapabilityAdapterFamilyMismatch(ValueError):
   """
 
 
+def handed_epoch_from_environment(environ: Mapping[str, str]) -> HandedEpochFacts | None:
+  """The epoch facts the placed runtime's bundle hands; None for an unplaced process."""
+  bundle = load_user_runtime_credentials(environ)
+  if bundle is None:
+    return None
+  # The edge clock file lies beside the bundle, in the placement root the bundle's path names.
+  root = Path(environ[USER_RUNTIME_CREDENTIALS_FILE_ENV]).parent
+  return handed_epoch_from_bundle(bundle, read_edge_clock(runtime_credential_files(root).edge_clock))
+
+
 def create_gateway_app(config: GatewayServerConfig) -> FastAPI:
   """Create a FastAPI gateway application from explicit runtime configuration.
 
@@ -287,6 +346,8 @@ def create_gateway_app(config: GatewayServerConfig) -> FastAPI:
   - `POST {prefix}/chat`
   - `POST {prefix}/chat/tool-result`
   - `POST {prefix}/chat/tool-approval`
+  - `GET  {prefix}/approval-policy`
+  - `PUT  {prefix}/approval-policy`
   - `POST {prefix}/control/session`
   - `GET  {prefix}/control/health`
   - `GET  {prefix}/control/runs`
@@ -464,6 +525,9 @@ def create_gateway_app(config: GatewayServerConfig) -> FastAPI:
     valid_keys=config.valid_api_keys,
     session_store=SessionStore(ttl=config.session_ttl),
   )
+  from .callback_bearer_registration import build_callback_bearer_registrar
+
+  auth.bind_tool_callback_registrar(build_callback_bearer_registrar(os.environ))
   from .control_plane.runs import cleanup_control_chat_tasks
   from .control_plane.batches import BatchTaskRegistry
 
@@ -472,15 +536,20 @@ def create_gateway_app(config: GatewayServerConfig) -> FastAPI:
     transcript_dir.mkdir(parents=True, exist_ok=True)
 
   async def _write_session_gc_recap_on_expiry(session: GatewaySession) -> None:
-    active_turn = session.active_turn
-    if active_turn is None:
+    attached = session.active_turn
+    if attached is not None:
+      try:
+        await _cancel_active_turn_runner(attached)
+      except Exception:
+        log.warning("session_recap GC cancel failed for %s", session.session_id, exc_info=True)
+    replayable = session.replayable_turn()
+    if replayable is None:
       return
     try:
-      await _cancel_active_turn_runner(active_turn)
-      if not active_turn.event_log.entries:
+      if not replayable.event_log.entries:
         return
-      recap_payload = _compute_session_recap_payload(session, active_turn, trigger="session_gc")
-      _write_transcript(
+      recap_payload = _compute_session_recap_payload(session, replayable, trigger="session_gc")
+      await _write_transcript_async(
         transcript_dir,
         session.session_id,
         recap_payload,
@@ -490,18 +559,36 @@ def create_gateway_app(config: GatewayServerConfig) -> FastAPI:
     except Exception:
       log.warning("session_recap GC write failed for %s", session.session_id, exc_info=True)
 
+  def _finalize_event_run_on_expiry(session: GatewaySession) -> None:
+    bus = getattr(app.state, "user_event_bus", None)
+    finalize = getattr(bus, "finalize", None)
+    if callable(finalize):
+      owner = session_owner_user_id(session, required=False)
+      if owner:
+        finalize(owner, session.session_id, incarnation=session.incarnation)
+
+  from .code_execution import cleanup_code_execution
+
   auth.session_store.add_on_expiry(_write_session_gc_recap_on_expiry)
   auth.session_store.add_on_expiry(_cleanup_active_turn_on_expiry)
   auth.session_store.add_on_expiry(cleanup_control_chat_tasks)
+  auth.session_store.add_on_expiry(_finalize_event_run_on_expiry)
+  auth.session_store.add_on_final_expiry(cleanup_code_execution)
   route_prefix = _normalize_prefix(config.prefix)
 
   @asynccontextmanager
   async def lifespan(app: FastAPI):
     # The product host installs its root hook on app.state after this app is built;
     # guard whatever it installed so a closed conversation cannot be cold-restored.
+    continuation_owner = getattr(app.state, "approval_continuation_owner", None)
+    raw_root_hook = app.state.root_continue_hook
+    if raw_root_hook is None and continuation_owner is not None:
+      raw_root_hook = continuation_owner.root_driver
     app.state.root_continue_hook = guard_root_continue(
-      app.state.root_continue_hook, app, config.tenant_id,
+      raw_root_hook, app, config.tenant_id,
     )
+    if continuation_owner is not None:
+      continuation_owner.root_driver = app.state.root_continue_hook
     cleanup_task = asyncio.create_task(
       _cleanup_sessions_loop(
         auth.session_store,
@@ -509,10 +596,7 @@ def create_gateway_app(config: GatewayServerConfig) -> FastAPI:
         transcript_retention_days=config.transcript_retention_days,
       )
     )
-    approval_maintenance_task = (
-      None if app.state.gateway_approval_remote
-      else asyncio.create_task(maintain_pending_loop(app.state.gateway_approval_store))
-    )
+    approval_maintenance_task: asyncio.Task[Any] | None = None
     retention_task: asyncio.Task[Any] | None = None
 
     async def _retention_loop() -> None:
@@ -571,19 +655,41 @@ def create_gateway_app(config: GatewayServerConfig) -> FastAPI:
         record_failure(phase, exc)
 
     async def _drain_active_turns_on_shutdown() -> None:
-      # Cancel and await every live turn's runner (and the child runners it
-      # awaits) while the MCP client is still up, so each reaches
-      # `_finalize_run` and writes its `on_session_summary` row.
+      # Cancel and await every live turn's runner and every session-owned
+      # background child while the MCP client is still up, so each reaches
+      # `_finalize_run` / `_shutdown_background_tasks` and writes its summary row.
       for session in list(auth.session_store.sessions.values()):
         active_turn = session.active_turn
-        if active_turn is None or not active_turn_is_running(active_turn):
-          continue
+        if active_turn is not None and active_turn.is_running:
+          try:
+            await _cancel_active_turn_runner(active_turn)
+            finish_attached_turn(session, active_turn)
+          except Exception:
+            log.warning(
+              "active turn shutdown drain failed for %s",
+              session.session_id,
+              exc_info=True,
+            )
         try:
-          await _cancel_active_turn_runner(active_turn)
-          _clear_active_turn(session, active_turn)
+          await shutdown_session_background_tasks(
+            session,
+            app_state=app.state,
+            was_cancelled=True,
+          )
         except Exception:
           log.warning(
-            "active turn shutdown drain failed for %s",
+            "session background task shutdown drain failed for %s",
+            session.session_id,
+            exc_info=True,
+          )
+
+    async def _drain_code_execution_on_shutdown() -> None:
+      for session in list(auth.session_store.sessions.values()):
+        try:
+          await cleanup_code_execution(session)
+        except Exception:
+          log.warning(
+            "code execution shutdown cleanup failed for %s",
             session.session_id,
             exc_info=True,
           )
@@ -592,6 +698,10 @@ def create_gateway_app(config: GatewayServerConfig) -> FastAPI:
       await cleanup_phase(
         "active session turns",
         _drain_active_turns_on_shutdown,
+      )
+      await cleanup_phase(
+        "session code execution",
+        _drain_code_execution_on_shutdown,
       )
       if config_started:
         await cleanup_phase(
@@ -678,10 +788,33 @@ def create_gateway_app(config: GatewayServerConfig) -> FastAPI:
           "user event bus",
           user_event_bus.shutdown,
         )
+      seen_custody_stores: set[int] = set()
+      for candidate_store in (
+        custodial_approval_store,
+        getattr(app.state, "gateway_approval_store", None),
+      ):
+        if candidate_store is None or id(candidate_store) in seen_custody_stores:
+          continue
+        seen_custody_stores.add(id(candidate_store))
+        close_custody = getattr(candidate_store, "close_custody", None)
+        if callable(close_custody):
+          close_custody()
 
+    custodial_approval_store: Any = None
     try:
+      custodial_approval_store = getattr(app.state, "gateway_approval_store", None)
+      acquire_custody = getattr(custodial_approval_store, "acquire_custody", None)
+      if callable(acquire_custody):
+        acquire_custody()
+      if not app.state.gateway_approval_remote:
+        approval_maintenance_task = asyncio.create_task(
+          maintain_pending_loop(app.state.gateway_approval_store)
+        )
       await _maybe_await(config.on_startup)
       config_started = True
+      # Before any vote is served: an ask whose run ended has no process to
+      # answer, so the approval owner closes it with the run's terminal reason.
+      await app.state.subprocess_registry.close_pending_approvals_of_terminal_runs()
       approval_delivery_coordinator = getattr(
         app.state,
         "autonomous_approval_delivery_coordinator",
@@ -773,14 +906,6 @@ def create_gateway_app(config: GatewayServerConfig) -> FastAPI:
     _ = auth_manager, storage_root
     if dispatcher_deps is not None:
       session._gateway_dispatcher_deps = dispatcher_deps
-    try:
-      from .control_plane.valuation_ready_tools import make_valuation_ready_skill_tool_bundle
-
-      session.gateway_local_skill_tools = [
-        make_valuation_ready_skill_tool_bundle(app_state=app.state, session=session)
-      ]
-    except Exception:
-      log.warning("Gateway-local skill tool injection failed", exc_info=True)
     runtime = await call_build_chat_runtime(
       build_chat_runtime,
       session=session,
@@ -794,6 +919,11 @@ def create_gateway_app(config: GatewayServerConfig) -> FastAPI:
     return runtime
 
   setattr(_build_chat_runtime_for_dispatch, "_gateway_auth_manager", auth)
+  setattr(
+    _build_chat_runtime_for_dispatch,
+    "_gateway_user_event_bus_getter",
+    lambda: getattr(app.state, "user_event_bus", None),
+  )
   setattr(
     _build_chat_runtime_for_dispatch,
     "_gateway_model_registry",
@@ -838,6 +968,9 @@ def create_gateway_app(config: GatewayServerConfig) -> FastAPI:
   )
   app.state.gateway_build_chat_runtime = _build_chat_runtime_for_dispatch
   app.state.user_event_bus = UserEventBus()
+  app.state.channel_profile_allowlist = config.channel_profile_allowlist
+  app.state.control_profile_names_provider = config.control_profile_names_provider
+  app.state.approval_continuation_owner = config.approval_continuation_owner
   app.state.root_continue_hook = config.root_continue_hook
   app.state.workflow_continue_hook = config.workflow_continue_hook
   app.state.child_continue_hook = config.child_continue_hook
@@ -852,6 +985,7 @@ def create_gateway_app(config: GatewayServerConfig) -> FastAPI:
     tool_registration_catalog=config.tool_registration_catalog,
     tool_policy_implementations=config.tool_policy_implementations,
     redaction_context_factory=config.redaction_context_factory,
+    tool_settings_store_for=config.tool_settings_store_for,
   )
   app.state.gateway_dispatcher_deps = dispatcher_deps
   app.state.gateway_claim_signing_authority = (
@@ -886,18 +1020,9 @@ def create_gateway_app(config: GatewayServerConfig) -> FastAPI:
       _generic_skill_admission_policy_resolver(control_skills_root)
     )
 
-  def _issue_autonomous_session_token(session) -> str:
-    auth.session_store.register_session(session)
-    try:
-      return auth.issue_token(session)
-    except BaseException:
-      auth.session_store.expire_session(session.session_id)
-      raise
-
-  async def _expire_autonomous_session(session_id: str) -> None:
-    await auth.session_store.expire_session_async(session_id)
-
   app.state.autonomous_storage_root = autonomous_storage_root
+  app.state.commercial_gateway_runtime = None
+  app.state.commercial_resume_verifier = None
   app.state.subprocess_registry = AutonomousRegistry(
     api_dir=(
       config.autonomous_api_dir
@@ -920,9 +1045,13 @@ def create_gateway_app(config: GatewayServerConfig) -> FastAPI:
     autonomous_skill_admission_policy_resolver=(
       autonomous_skill_admission_policy_resolver
     ),
+    autonomous_launch_prewarm=config.autonomous_launch_prewarm,
+    jobs_store_path=config.jobs_store_path,
     claim_signing_authority=config.claim_signing_authority,
-    autonomous_session_token_issuer=_issue_autonomous_session_token,
-    autonomous_session_expirer=_expire_autonomous_session,
+    handed_epoch=handed_epoch_from_environment(os.environ),
+    autonomous_session_token_issuer=auth.issue_autonomous_session_token,
+    autonomous_session_expirer=auth.expire_autonomous_session,
+    app_state=app.state,
   )
   app.state.undo_token_lifetimes = UndoTokenLifetimeRegistry(
     app.state.subprocess_registry._log_dir / "workbook-undo.sqlite3"
@@ -935,6 +1064,7 @@ def create_gateway_app(config: GatewayServerConfig) -> FastAPI:
     AutonomousApprovalDeliveryCoordinator(
       store=app.state.gateway_approval_store,
       registry=app.state.subprocess_registry,
+      app_state=app.state,
     )
   )
   from .control_plane.schedules import (
@@ -950,6 +1080,7 @@ def create_gateway_app(config: GatewayServerConfig) -> FastAPI:
     store_for=app.state.agent_run_schedule_store_for,
     users_root=agent_run_schedule_users_root(),
     autonomous_registry=app.state.subprocess_registry,
+    approval_store=app.state.gateway_approval_store,
     user_event_bus_factory=lambda: getattr(app.state, "user_event_bus", None),
   )
 
@@ -966,16 +1097,47 @@ def create_gateway_app(config: GatewayServerConfig) -> FastAPI:
       },
     )
 
+  @app.exception_handler(ApprovalLedgerUnavailable)
+  async def _approval_ledger_unavailable_handler(
+    _request: Request,
+    exc: ApprovalLedgerUnavailable,
+  ) -> JSONResponse:
+    # A door that does not catch the store's refusal still answers it by name.
+    return approval_ledger_unavailable_response(exc)
+
+  @app.exception_handler(ToolSettingsUnreadable)
+  async def _tool_settings_unreadable_handler(
+    _request: Request,
+    exc: ToolSettingsUnreadable,
+  ) -> JSONResponse:
+    return tool_settings_unreadable_response(exc)
+
+  @app.exception_handler(ToolSettingsStoreUnavailable)
+  async def _tool_settings_store_unavailable_handler(
+    _request: Request,
+    exc: ToolSettingsStoreUnavailable,
+  ) -> JSONResponse:
+    return tool_settings_store_unavailable_response(exc)
+
+  @app.exception_handler(TurnAlreadyRunningError)
+  async def _turn_already_running_handler(
+    _request: Request,
+    exc: TurnAlreadyRunningError,
+  ) -> JSONResponse:
+    return JSONResponse(turn_already_running_payload(exc.session_id), status_code=exc.status_code)
+
   def _stored_preference_refusal(
     exc: StoredPreferenceError,
     *,
     session_token: str | None = None,
+    expires_at: int | None = None,
   ) -> JSONResponse:
     # A mistyped stored row is data corruption in the caller's own saved
     # selection (or the firm's): name the column and the call that removes it.
     # `chat/init` has already created the session the repair call needs, so it
-    # hands back that session's token with the refusal; every other caller
-    # already holds one.
+    # hands back that session's token with the refusal, and the session's
+    # expiry as a 200 states it, so an edge that routes the token bounds it the
+    # same way; every other caller already holds one.
     retry = f"retry POST {_route_path(route_prefix, '/chat/init')}"
     bearer = (
       " with the session_token in this response as the Bearer token"
@@ -1007,6 +1169,7 @@ def create_gateway_app(config: GatewayServerConfig) -> FastAPI:
     headers: dict[str, str] = {}
     if session_token is not None:
       content["session_token"] = session_token
+      content["expires_at"] = expires_at
       headers["Cache-Control"] = "private, no-store"
     return JSONResponse(
       status_code=status.HTTP_409_CONFLICT,
@@ -1038,13 +1201,106 @@ def create_gateway_app(config: GatewayServerConfig) -> FastAPI:
   )
   router = APIRouter(prefix=route_prefix)
 
+  def _relay_chat_init(
+    payload: ChatInitRequest,
+    response: Response,
+    relay_identity: Mapping[str, Any],
+  ) -> ChatInitResponse | JSONResponse:
+    """Sign in the IBKR relay's own key: a `relay` session and nothing a chat session carries.
+
+    The key is in the relay set only (`AuthManager.relay_identity`), so it is no `valid_keys` member
+    and no resolver key. The session is the row's identity at role `invite` with no capabilities, no
+    model entitlements, no credential binding, no approval route and no resumed or forked log; its
+    only reader is `AuthManager.verify_relay_token`.
+    """
+    claimed = payload.context.get("channel") if isinstance(payload.context, dict) else None
+    claimed_channel = claimed.strip().lower() if isinstance(claimed, str) else None
+    if claimed_channel != "relay":
+      return JSONResponse(
+        {
+          "error": "channel_mismatch",
+          "message": (
+            f"context.channel={claimed_channel!r} does not match key channel='relay'. "
+            "A relay key must claim context.channel='relay'."
+          ),
+        },
+        status_code=401,
+      )
+    if payload.resume_session_id is not None or payload.fork_from_session_id is not None:
+      return JSONResponse(
+        {"error": "session_resume_refused", "reason": "relay_key"}, status_code=409,
+      )
+    try:
+      schema_version = _resolve_schema_version(payload.schema_version)
+    except HTTPException as exc:
+      return JSONResponse({"error": "unsupported_schema_version", "message": str(exc.detail)}, status_code=exc.status_code)
+    user_id = str(relay_identity["slug"])
+    try:
+      identity = _resolve_control_identity(
+        user_id=user_id,
+        risk_user_id=int(relay_identity["risk_user_id"]),
+        user_email=str(relay_identity["email"]),
+        role="invite",
+        channel="relay",
+        identity_resolver=config.identity_resolver,
+      )
+    except (ValueError, SystemExit) as exc:
+      status, error_payload = _resolver_contract_payload(str(exc), user_id=user_id)
+      return JSONResponse(error_payload, status_code=status)
+    try:
+      session = auth.session_store.create_session(
+        api_key_hash=AuthManager.hash_api_key(payload.api_key),
+        user_id=user_id,
+        user_email=identity.user_email,
+        risk_user_id=identity.risk_user_id,
+        role="invite",
+        kind="relay",
+        schema_version=schema_version,
+        owner_user_id=identity.owner_user_id,
+        raw_user_id=identity.raw_user_id,
+        user_slug=identity.user_slug,
+        user_aliases=tuple(str(alias) for alias in identity.aliases),
+        identity_status=str(identity.identity_status),
+      )
+    except StorageIdentityFinding as exc:
+      status, error_payload = _resolver_contract_payload(str(exc), user_id=user_id)
+      return JSONResponse(error_payload, status_code=status)
+    session.channel = "relay"
+    session.caller_kind = caller_kind_from_presence(signed_in_person=False)
+    token = auth.issue_token(session)
+    log.info("Relay session created: %s", session.session_id)
+    response.headers["Cache-Control"] = "private, no-store"
+    return ChatInitResponse(
+      user_id=user_id,
+      session_token=token,
+      session_id=session.session_id,
+      expires_at=session.expires_at,
+      schema_version=session.schema_version,
+      capability_choices={},
+    )
+
   @router.post("/chat/init", response_model=ChatInitResponse)
   async def chat_init(
     payload: ChatInitRequest,
     response: Response,
     request: Request,
   ) -> ChatInitResponse | JSONResponse:
+    # The relay set is asked before `validate_api_key`: a relay key is in no `valid_keys` set.
+    relay_identity = auth.relay_identity(payload.api_key)
+    if relay_identity is not None:
+      return _relay_chat_init(payload, response, relay_identity)
     auth.validate_api_key(payload.api_key)
+    # A present malformed run is refused before any session is expired or
+    # created, so a 422 leaves an idle prior session active and creates none.
+    try:
+      run_attribution = init_context_run_attribution(payload.context)
+    except PresentRunMustBeMapping as exc:
+      raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except ValueError as exc:
+      return JSONResponse(
+        {"error": "invalid_run_attribution", "message": str(exc)},
+        status_code=422,
+      )
     try:
       schema_version = _resolve_schema_version(payload.schema_version)
     except HTTPException as exc:
@@ -1081,6 +1337,14 @@ def create_gateway_app(config: GatewayServerConfig) -> FastAPI:
     )
     metered_pending: SessionDriverUserKeyMissing | None = None
     commercial_gate = config.commercial_work_start_gate
+    claimed_init_channel: str | None = None
+    if isinstance(payload.context, dict):
+      raw_claim = payload.context.get("channel")
+      if isinstance(raw_claim, str) and raw_claim.strip():
+        claimed_init_channel = raw_claim.strip().lower()
+    resolved_signed_in_person = False
+    resolved_sign_in_method = None
+    resolved_signed_in_at = None
     if resolver is not None:
       try:
         result = await resolver(payload.api_key, payload)
@@ -1111,6 +1375,9 @@ def create_gateway_app(config: GatewayServerConfig) -> FastAPI:
         )
         return JSONResponse(error_payload, status_code=status)
       resolved_channel = result.channel
+      resolved_signed_in_person = result.signed_in_person
+      resolved_sign_in_method = result.sign_in_method
+      resolved_signed_in_at = result.signed_in_at
       resolved_user_email = result.user_email or resolved_user_email
       try:
         resolved_risk_user_id = int(result.risk_user_id) if result.risk_user_id is not None else 0
@@ -1142,11 +1409,6 @@ def create_gateway_app(config: GatewayServerConfig) -> FastAPI:
       resolved_allow_service_for_interactive = (
         result.allow_service_for_interactive
       )
-      claimed_init_channel: str | None = None
-      if isinstance(payload.context, dict):
-        raw_claim = payload.context.get("channel")
-        if isinstance(raw_claim, str) and raw_claim.strip():
-          claimed_init_channel = raw_claim.strip().lower()
       if (
         claimed_init_channel is not None
         and resolved_channel is not None
@@ -1198,100 +1460,178 @@ def create_gateway_app(config: GatewayServerConfig) -> FastAPI:
       if payload.resume_session_id is not None
       else payload.fork_from_session_id
     )
-    if presented_log_session_id is not None:
-      # Resolve, check and bind with no await in between: two inits presenting
-      # one log cannot both pass the live-session check.
-      resume_resolver = config.session_resume_resolver
-      resume_outcome: Path | SessionResumeRefusalReason = (
-        resume_resolver(
-          resume_session_id=presented_log_session_id,
-          user_id=resolved_user_id,
-          channel=resolved_channel,
-          api_key_hash=api_key_hash,
+    reattach_session: GatewaySession | None = None
+    session: GatewaySession | None = None
+    async with AsyncExitStack() as resume_stack:
+      if presented_log_session_id is not None:
+        # Resolve the log, then hold the per-log resume lock across the
+        # live-session check, prior-session expiry hook wait, and new-session
+        # binding so two concurrent resumes of one log cannot both bind.
+        resume_resolver = config.session_resume_resolver
+        resume_outcome: Path | SessionResumeRefusalReason = (
+          resume_resolver(
+            resume_session_id=presented_log_session_id,
+            user_id=resolved_user_id,
+            channel=resolved_channel,
+            api_key_hash=api_key_hash,
+          )
+          if resume_resolver is not None
+          else "not_found"
         )
-        if resume_resolver is not None
-        else "not_found"
-      )
-      if isinstance(resume_outcome, Path) and payload.resume_session_id is not None:
-        prior_session = auth.session_store.live_session_bound_to_log(
-          resume_outcome
-        )
-        if prior_session is not None:
-          # The resolver proved this log is the caller's (same user and api
-          # key), so the session holding it is the caller's own: a turn still
-          # answering keeps it; an idle one is retired as the new one binds,
-          # so two live sessions never hold one log.
-          prior_turn = prior_session.active_turn
-          if prior_turn is not None and prior_turn.in_progress:
-            # The caller cannot resume onto an answering turn; the turn ends
-            # through the cancel route on the session that holds it, never
-            # through a resume (R5 2026-11-04: a stuck pipeline was "cancelled"
-            # by resume and refused here with no way named).
-            return JSONResponse(
-              {
-                "error": "session_resume_refused",
-                "reason": "in_use",
-                "in_use_session_id": prior_session.session_id,
-                "next_call": {
-                  "method": "POST",
-                  "path": "/chat/cancel",
-                  "body": {"session_id": prior_session.session_id},
-                },
-              },
-              status_code=409,
-            )
-          auth.session_store.expire_session(prior_session.session_id)
-      if not isinstance(resume_outcome, Path):
-        return JSONResponse(
-          {"error": "session_resume_refused", "reason": resume_outcome},
-          status_code=409,
-        )
-      if payload.resume_session_id is not None:
-        resume_log_path = resume_outcome
-      else:
-        # A fork only reads the caller's log as its starting history, so the
-        # session holding that log keeps it, idle or answering.
-        fork_source_log_path = resume_outcome
+        if not isinstance(resume_outcome, Path):
+          return JSONResponse(
+            {"error": "session_resume_refused", "reason": resume_outcome},
+            status_code=409,
+          )
+        if payload.resume_session_id is not None:
+          await resume_stack.enter_async_context(
+            auth.session_store.hold_log_resume(resume_outcome)
+          )
+          prior_session = auth.session_store.live_session_bound_to_log(
+            resume_outcome
+          )
+          if prior_session is not None:
+            # The resolver proved this log is the caller's (same user and api
+            # key), so the session holding it is the caller's own: a turn still
+            # answering keeps it; an idle one is retired as the new one binds,
+            # so two live sessions never hold one log.
+            if prior_session.turn_phase() != "idle":
+              if payload.attach_if_in_use:
+                reattach_session = prior_session
+              else:
+                # Strict single-writer callers (`attach_if_in_use=False`) cannot
+                # resume onto an answering turn; the turn ends through /chat/cancel.
+                return JSONResponse(
+                  {
+                    "error": "session_resume_refused",
+                    "reason": "in_use",
+                    "in_use_session_id": prior_session.session_id,
+                    "next_call": {
+                      "method": "POST",
+                      "path": "/chat/cancel",
+                      "body": {"session_id": prior_session.session_id},
+                    },
+                  },
+                  status_code=409,
+                )
+            else:
+              auth.session_store.expire_session(prior_session.session_id)
+              await prior_session.await_expiry_hooks_done()
+          if reattach_session is None:
+            resume_log_path = resume_outcome
+        else:
+          # A fork only reads the caller's log as its starting history, so the
+          # session holding that log keeps it, idle or answering.
+          fork_source_log_path = resume_outcome
 
-    try:
-      session = auth.session_store.create_session(
-        api_key_hash=api_key_hash,
-        user_id=resolved_user_id,
-        user_email=identity.user_email,
-        risk_user_id=identity.risk_user_id,
-        role=resolved_role,
-        capabilities=resolved_capabilities,
-        model_entitled_capabilities=resolved_model_entitled_capabilities,
-        model_entitled_keys=resolved_model_entitled_keys,
-        enrolled_user_key_providers=resolved_enrolled_user_key_providers,
-        unavailable_user_key_providers=resolved_unavailable_user_key_providers,
-        kind="chat",
-        auth_config=resolved_auth_config,
-        schema_version=schema_version,
-        owner_user_id=identity.owner_user_id,
-        raw_user_id=identity.raw_user_id,
-        user_slug=identity.user_slug,
-        user_aliases=tuple(str(alias) for alias in identity.aliases),
-        identity_status=str(identity.identity_status),
-        tenant_id=config.tenant_id,
-        allow_service_for_interactive=resolved_allow_service_for_interactive,
+      if reattach_session is None:
+        try:
+          session = auth.session_store.create_session(
+            api_key_hash=api_key_hash,
+            user_id=resolved_user_id,
+            user_email=identity.user_email,
+            risk_user_id=identity.risk_user_id,
+            role=resolved_role,
+            capabilities=resolved_capabilities,
+            model_entitled_capabilities=resolved_model_entitled_capabilities,
+            model_entitled_keys=resolved_model_entitled_keys,
+            enrolled_user_key_providers=resolved_enrolled_user_key_providers,
+            unavailable_user_key_providers=resolved_unavailable_user_key_providers,
+            kind="chat",
+            auth_config=resolved_auth_config,
+            schema_version=schema_version,
+            owner_user_id=identity.owner_user_id,
+            raw_user_id=identity.raw_user_id,
+            user_slug=identity.user_slug,
+            user_aliases=tuple(str(alias) for alias in identity.aliases),
+            identity_status=str(identity.identity_status),
+            tenant_id=config.tenant_id,
+            allow_service_for_interactive=resolved_allow_service_for_interactive,
+          )
+        except StorageIdentityFinding as exc:
+          status, error_payload = _resolver_contract_payload(str(exc), user_id=resolved_user_id)
+          return JSONResponse(error_payload, status_code=status)
+        session.resume_log_path = resume_log_path
+        session.resumed_from_session_id = (
+          payload.resume_session_id if resume_log_path is not None else None
+        )
+        session.fork_source_log_path = fork_source_log_path
+
+    if reattach_session is not None:
+      # Interactive panes re-attach to their own running turn instead of
+      # polling on 409 in_use: mint a fresh bearer bound to reattach_session
+      # without expiring it or interrupting the active turn.
+      await _connection_ceremony.bind_terminal_connection(
+        request,
+        reattach_session,
+        app_state=app.state,
+        claimed_channel=claimed_init_channel,
+        context=payload.context if isinstance(payload.context, Mapping) else None,
       )
-    except StorageIdentityFinding as exc:
-      status, error_payload = _resolver_contract_payload(str(exc), user_id=resolved_user_id)
-      return JSONResponse(error_payload, status_code=status)
+      token = auth.issue_token(reattach_session)
+      try:
+        capability_choices = build_capability_choices(
+          session=reattach_session,
+          build_chat_runtime=app.state.gateway_build_chat_runtime,
+        )
+      except StoredPreferenceError as exc:
+        return _stored_preference_refusal(
+          exc, session_token=token, expires_at=reattach_session.expires_at,
+        )
+      raw_rf_id = (
+        payload.context.get("research_file_id")
+        if isinstance(payload.context, dict)
+        else None
+      )
+      try:
+        attach_snapshot = await _server_chat_control_routes.build_conversation_snapshot(
+          reattach_session,
+          app_state=app.state,
+          research_file_id=raw_rf_id if isinstance(raw_rf_id, int) else None,
+          turn_end_state=chat_turn_end_state,
+        )
+      except APPROVAL_STORE_UNAVAILABLE_ERRORS:
+        attach_snapshot = None
+      log.info(
+        "Session re-attached mid-turn: %s (resumed from %s)",
+        reattach_session.session_id,
+        payload.resume_session_id,
+      )
+      response.headers["Cache-Control"] = "private, no-store"
+      return ChatInitResponse(
+        user_id=resolved_user_id,
+        session_token=token,
+        unknown_model_entitled_capabilities=sorted(
+          resolved_unknown_model_entitled_capabilities
+        ),
+        session_id=reattach_session.session_id,
+        expires_at=reattach_session.expires_at,
+        schema_version=reattach_session.schema_version,
+        capability_choices=capability_choices,
+        resumed_from_session_id=(
+          reattach_session.resumed_from_session_id or payload.resume_session_id
+        ),
+        forked_from_session_id=None,
+        snapshot=attach_snapshot,
+      )
+    assert session is not None
     session.channel = resolved_channel
+    # Parsed above, before this session or a prior one was touched. Recorded
+    # beside `channel` on the attach event, never part of resume ownership.
+    session.run_attribution = run_attribution
     # Who this session is for is minted here, positively: a human client channel
     # or an agent program; a product door that needs the caller's kind reads it
     # and refuses a session no door classified. (`purpose` is the turn's context
-    # purpose, rewritten per /api/chat turn; this is a different fact.)
-    session.caller_kind = caller_kind_for_channel(resolved_channel)
+    # purpose, rewritten per /api/chat turn; this is a different fact.) The person's
+    # presence decides (`signed_in_person`; a key is access only). With no credentials
+    # resolver there is one shared key and no presence to read: `resolved_signed_in_person`
+    # stays False and the session is an agent's, as at the control session door.
+    session.caller_kind = caller_kind_from_presence(signed_in_person=resolved_signed_in_person)
+    session.signed_in_person = resolved_signed_in_person
+    session.sign_in_method = resolved_sign_in_method
+    session.signed_in_at = resolved_signed_in_at
     if metered_pending is not None:
       session.metered_pending_provider = metered_pending.provider
-    session.resume_log_path = resume_log_path
-    session.resumed_from_session_id = (
-      payload.resume_session_id if resume_log_path is not None else None
-    )
-    session.fork_source_log_path = fork_source_log_path
     if app.state.undo_token_lifetimes.is_closed(
       owner=undo_owner_id(session), conversation=undo_conversation_id(session),
     ):
@@ -1305,6 +1645,13 @@ def create_gateway_app(config: GatewayServerConfig) -> FastAPI:
       session,
       app.state.gateway_approval_store,
       app.state.gateway_approval_policy,
+    )
+    await _connection_ceremony.bind_terminal_connection(
+      request,
+      session,
+      app_state=app.state,
+      claimed_channel=claimed_init_channel,
+      context=payload.context if isinstance(payload.context, Mapping) else None,
     )
     try:
       if config.on_session_created is not None:
@@ -1348,7 +1695,9 @@ def create_gateway_app(config: GatewayServerConfig) -> FastAPI:
         build_chat_runtime=app.state.gateway_build_chat_runtime,
       )
     except StoredPreferenceError as exc:
-      return _stored_preference_refusal(exc, session_token=token)
+      return _stored_preference_refusal(
+        exc, session_token=token, expires_at=session.expires_at,
+      )
     log.info(
       "Session created: %s%s",
       session.session_id,
@@ -1361,6 +1710,24 @@ def create_gateway_app(config: GatewayServerConfig) -> FastAPI:
       ),
     )
     response.headers["Cache-Control"] = "private, no-store"
+    app.state.undo_token_lifetimes.attach_session(
+      owner=undo_owner_id(session), session_id=session.session_id,
+      conversation=undo_conversation_id(session),
+    )
+    raw_rf_id = (
+      payload.context.get("research_file_id")
+      if isinstance(payload.context, dict)
+      else None
+    )
+    try:
+      init_snapshot = await _server_chat_control_routes.build_conversation_snapshot(
+        session,
+        app_state=app.state,
+        research_file_id=raw_rf_id if isinstance(raw_rf_id, int) else None,
+        turn_end_state=chat_turn_end_state,
+      )
+    except APPROVAL_STORE_UNAVAILABLE_ERRORS:
+      init_snapshot = None
     return ChatInitResponse(
       user_id=resolved_user_id,
       session_token=token,
@@ -1375,6 +1742,7 @@ def create_gateway_app(config: GatewayServerConfig) -> FastAPI:
       forked_from_session_id=(
         payload.fork_from_session_id if fork_source_log_path is not None else None
       ),
+      snapshot=init_snapshot,
     )
 
   def _model_preference_session(request: Request) -> GatewaySession:
@@ -1702,8 +2070,6 @@ def create_gateway_app(config: GatewayServerConfig) -> FastAPI:
     elif claimed_channel and claimed_channel != channel:
       log.warning("Client claimed channel=%s; session bound to %s; using session", claimed_channel, channel)
     sid = session.session_id
-    commercial_work_start = None
-    commercial_dispatch_owner = None
     prepared_turn: PreparedChatTurn | None = None
     inputs = ChatTurnInputs(
       messages=list(body.messages),
@@ -1717,45 +2083,56 @@ def create_gateway_app(config: GatewayServerConfig) -> FastAPI:
       attachments=tuple(body.attachments),
       investment_artifact_selection=body.investment_artifact_selection,
     )
+    if body.choice_card_selection is not None:
+      selection = body.choice_card_selection
+      choice_card_record = build_choice_card_decision_record(
+        actor="human",
+        decision_kind=selection.decision_kind,
+        options=selection.options,
+        hank_recommended_option_id=selection.hank_recommended_option_id,
+        human_chosen_option_id=selection.human_chosen_option_id,
+        chosen_note=selection.chosen_note,
+        context=selection.context,
+        ui_blocks_id=selection.ui_blocks_id,
+        block_id=selection.block_id,
+        run={"session_id": sid, "request_id": body.request_id},
+      )
+      if inputs.metadata is None:
+        inputs.metadata = {}
+      inputs.metadata["choice_card_decision_record"] = choice_card_record
+    # Step 1: Reserve the single turn slot BEFORE slow preparation (and before
+    # consuming any one-time commercial work authorization), waiting out a
+    # settling prior turn up to the settle timeout.
+    reserve_outcome = await reserve_turn_with_settle_wait(session, kind="chat")
+    if isinstance(reserve_outcome, SlotRefused):
+      return JSONResponse({"detail": "Session expired"}, status_code=401)
+    if isinstance(reserve_outcome, SlotBusy):
+      return JSONResponse(turn_already_running_payload(session.session_id), status_code=409)
+    claim = reserve_outcome.claim
+    handoff_to_runner = False
     commercial_gate = config.commercial_work_start_gate
-    # A session admits one active turn (its transcript and runner state take
-    # one writer); under commercial gating this is checked before consume so a
-    # one-time work authorization is never spent on a turn that cannot attach.
-    if (
-      commercial_gate is not None
-      and commercial_gate.enabled
-      and (
-        active_turn_is_running(session.active_turn)
-        or session.stream_active
-        or session._commercial_dispatch_owner is not None
-      )
-    ):
-      return JSONResponse(
-        {
-          "error": "turn_already_running",
-          "message": "A turn is already running; subscribe via /chat/subscribe",
-        },
-        status_code=409,
-      )
-    raw_purpose = (body.context or {}).get("purpose")
-    session.purpose = (
-      raw_purpose.strip().lower()
-      if isinstance(raw_purpose, str) and raw_purpose.strip()
-      else None
-    )
+    pending_work_start = None
     try:
+      # Step 2: Under the held claim, make every refusal that spends nothing.
+      pending_approvals = await pending_approvals_blocking_send(
+        session=session, app_state=app.state,
+      )
+      if pending_approvals:
+        return JSONResponse(
+          PendingApprovalBlocksSendError(pending_approvals).to_payload(), status_code=409,
+        )
+      raw_purpose = (body.context or {}).get("purpose")
+      session.purpose = (
+        raw_purpose.strip().lower()
+        if isinstance(raw_purpose, str) and raw_purpose.strip()
+        else None
+      )
       verified_commercial_claim = None
       if commercial_gate is not None:
         verified_commercial_claim = commercial_gate.verify_claim(
           request.headers,
           session=session,
         )
-        if commercial_gate.enabled:
-          commercial_dispatch_owner = object()
-          session._commercial_dispatch_owner = commercial_dispatch_owner
-      # A verified metered V4 decides this turn's credential before it binds:
-      # its seat is the only service handle it mints, and the authorization
-      # attaches below only to a bind on that seat.
       metered_seat = (
         commercial_gate.metered_seat(
           verified_commercial_claim,
@@ -1787,85 +2164,55 @@ def create_gateway_app(config: GatewayServerConfig) -> FastAPI:
           channel=prepared_turn.channel,
           metered_seat=metered_seat,
         )
-        # Keep the bounded local attach synchronous while this opaque owner is
-        # held. A detached worker cannot be cancelled safely after SQLite has
-        # begun committing the one-time consumption record.
-        commercial_work_start = commercial_gate.consume(pending_work_start)
-      inputs.commercial_work_start = commercial_work_start
-      inputs.commercial_dispatch_owner = commercial_dispatch_owner
-    except CapabilityResolutionError as exc:
-      if session._commercial_dispatch_owner is commercial_dispatch_owner:
-        session._commercial_dispatch_owner = None
-      return JSONResponse(
-        {
-          **exc.to_error(),
-          "message": str(exc),
-        },
-        status_code=400,
-      )
-    except CommercialWorkStartError as exc:
-      if session._commercial_dispatch_owner is commercial_dispatch_owner:
-        session._commercial_dispatch_owner = None
-      log.warning(
-        "Commercial work start rejected | session=%s | code=%s",
-        sid,
-        exc.code,
-      )
-      return JSONResponse(
-        {"error": exc.code, "message": str(exc)},
-        status_code=exc.status_code,
-      )
-    except HTTPException as exc:
-      if session._commercial_dispatch_owner is commercial_dispatch_owner:
-        session._commercial_dispatch_owner = None
-      return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
-    except BaseException:
-      if session._commercial_dispatch_owner is commercial_dispatch_owner:
-        session._commercial_dispatch_owner = None
-      raise
 
-    headers = {
-      "Content-Type": "text/event-stream",
-      "Cache-Control": "no-cache, no-store, must-revalidate",
-      "X-Accel-Buffering": "no",
-      "Connection": "keep-alive",
-    }
-    user_event_bus: UserEventBus = app.state.user_event_bus
-    event_owner_user_id = session_owner_user_id(session)
-    if TYPE_CHECKING:
-      publish_event = user_event_bus.publish
-      cleanup_event_run = user_event_bus.cleanup_run
-    else:
-      publish_event = getattr(user_event_bus, "publish", None)
-      cleanup_event_run = getattr(user_event_bus, "cleanup_run", None)
-    if not callable(publish_event) or not callable(cleanup_event_run):
-      raise RuntimeError(
-        "session event delivery bus does not implement its bound domain"
-      )
-
-    async def _on_chat_event(event: dict[str, Any]) -> None:
-      event_dict = dict(event)
-      event_dict.setdefault("run_id", sid)
-      try:
-        await publish_event(
-          user_id=event_owner_user_id,
-          control_run_id=sid,
-          event=event_dict,
+      headers = {
+        "Content-Type": "text/event-stream",
+        "Cache-Control": "no-cache, no-store, must-revalidate",
+        "X-Accel-Buffering": "no",
+        "Connection": "keep-alive",
+      }
+      user_event_bus: UserEventBus = app.state.user_event_bus
+      event_owner_user_id = session_owner_user_id(session)
+      if TYPE_CHECKING:
+        publish_event = user_event_bus.publish
+      else:
+        publish_event = getattr(user_event_bus, "publish", None)
+      if not callable(publish_event):
+        raise RuntimeError(
+          "session event delivery bus does not implement its bound domain"
         )
-      except Exception as exc:
-        log.warning("UserEventBus publish failed for %s: %s", sid, exc)
-      if config.on_event is not None:
-        try:
-          config.on_event(event_dict, sid)
-        except Exception:
-          pass
+      scoped_bus = isinstance(user_event_bus, UserEventBus)
 
-    # A chat turn keeps its log open past the terminal until the turn ends, so
-    # the answer turn's citation_validation record still lands after the client
-    # is released (RunnerWithCitationValidation); the dispatch closes the log.
-    event_log = EventLog(session_id=sid, defer_terminal_close=True)
-    active_turn = SessionStream(event_log=event_log, runner_task=None)
-    try:
+      async def _on_chat_event(event: dict[str, Any]) -> None:
+        event_dict = dict(event)
+        event_dict.setdefault("run_id", sid)
+        try:
+          if scoped_bus:
+            await user_event_bus.publish_scoped(
+              user_id=event_owner_user_id,
+              control_run_id=sid,
+              event=event_dict,
+              scope=claim.ref,
+            )
+          else:
+            await publish_event(
+              user_id=event_owner_user_id,
+              control_run_id=sid,
+              event=event_dict,
+            )
+        except Exception as exc:
+          log.warning("UserEventBus publish failed for %s: %s", sid, exc)
+        if config.on_event is not None:
+          try:
+            config.on_event(event_dict, sid)
+          except Exception:
+            pass
+
+      # Step 3: Create the runner task gated on start_signal with a done
+      # callback that owns finish_turn(claim) and close_turn(claim.ref).
+      event_log = EventLog(session_id=sid, defer_terminal_close=True)
+      active_turn = SessionStream(event_log=event_log, runner_task=None)
+      start_signal = asyncio.Event()
       dispatch_task = asyncio.create_task(
         _dispatch_chat_turn(
           session,
@@ -1877,13 +2224,95 @@ def create_gateway_app(config: GatewayServerConfig) -> FastAPI:
           publish_lifecycle_events=True,
           prepared_turn=prepared_turn,
           required_event_delivery=False,
+          start_signal=start_signal,
         )
       )
-    except BaseException:
-      if session._commercial_dispatch_owner is commercial_dispatch_owner:
-        session._commercial_dispatch_owner = None
-      raise
-    await _await_dispatched_turn(active_turn, dispatch_task)
+      active_turn.runner_task = dispatch_task
+
+      def _on_runner_done(_task: asyncio.Task[Any]) -> None:
+        try:
+          session.finish_turn(claim, close_stream=_close_turn_stream)
+        finally:
+          close_turn = getattr(user_event_bus, "close_turn", None)
+          if callable(close_turn):
+            close_turn(event_owner_user_id, sid, claim.ref)
+
+      dispatch_task.add_done_callback(_on_runner_done)
+      handoff_to_runner = True
+
+      # Step 4: In one event-loop step, attach (spending if commercial).
+      # Any unexpected exception before start_signal.set() must synchronously
+      # finish the claim and cancel the gated task so the slot never wedges.
+      try:
+        if commercial_gate is not None and pending_work_start is not None:
+          attach_outcome = session.attach_turn_spending(
+            claim,
+            active_turn,
+            lambda: commercial_gate.consume_outcome(pending_work_start),
+          )
+        else:
+          attach_outcome = session.attach_turn(claim, active_turn)
+
+        if not isinstance(attach_outcome, SlotAttachedOutcome):
+          # Synchronous finish(claim) before cancel() so the slot is VACANT
+          # before the HTTP response returns (done_callback is an idempotent no-op).
+          session.finish_turn(claim, close_stream=_close_turn_stream)
+          dispatch_task.cancel()
+          if isinstance(attach_outcome, SlotLost):
+            if attach_outcome.reason == "session_retired":
+              return JSONResponse({"detail": "Session expired"}, status_code=401)
+            return JSONResponse(turn_already_running_payload(session.session_id), status_code=409)
+          assert isinstance(attach_outcome, SlotSpendRefused)
+          log.warning(
+            "Commercial work start rejected | session=%s | code=%s | outcome=%s",
+            sid,
+            attach_outcome.code,
+            attach_outcome.kind,
+          )
+          return JSONResponse(
+            {
+              "error": attach_outcome.code,
+              "message": attach_outcome.message,
+              "spend_outcome": attach_outcome.kind,
+            },
+            status_code=attach_outcome.status_code,
+          )
+
+        open_turn = getattr(user_event_bus, "open_turn", None)
+        if callable(open_turn):
+          open_turn(event_owner_user_id, sid, claim.ref)
+        if attach_outcome.context is not None:
+          inputs.commercial_work_start = attach_outcome.context
+          bind_commercial_work_start_to_request(prepared_turn.request, attach_outcome.context)
+        start_signal.set()
+      except BaseException:
+        session.finish_turn(claim, close_stream=_close_turn_stream)
+        dispatch_task.cancel()
+        raise
+    except CapabilityResolutionError as exc:
+      return JSONResponse(
+        {
+          **exc.to_error(),
+          "message": str(exc),
+        },
+        status_code=400,
+      )
+    except CommercialWorkStartError as exc:
+      log.warning(
+        "Commercial work start rejected | session=%s | code=%s",
+        sid,
+        exc.code,
+      )
+      return JSONResponse(
+        {"error": exc.code, "message": str(exc)},
+        status_code=exc.status_code,
+      )
+    except HTTPException as exc:
+      return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
+    finally:
+      if not handoff_to_runner:
+        session.finish_turn(claim)
+
     subscriber = _register_stream_subscriber(
       active_turn,
       after_seq=0,
@@ -1902,8 +2331,6 @@ def create_gateway_app(config: GatewayServerConfig) -> FastAPI:
           exc,
           exc_info=None if exception_traceback_already_logged(exc) else exc,
         )
-      finally:
-        await cleanup_event_run(event_owner_user_id, sid)
 
     asyncio.create_task(finalize_dispatch_task())
 
@@ -1947,6 +2374,80 @@ def create_gateway_app(config: GatewayServerConfig) -> FastAPI:
     if active is not None and getattr(active, "event_log", None) is not None:
       active.event_log.append(event)
 
+  @router.get("/chat/snapshot")
+  async def chat_snapshot(request: Request) -> JSONResponse:
+    return await _server_chat_control_routes.chat_snapshot_response(
+      request,
+      auth=auth,
+      get_bearer_token=AuthManager.get_bearer_token,
+      turn_end_state=chat_turn_end_state,
+    )
+
+  @router.get("/chat/pending-approvals")
+  async def chat_pending_approvals(request: Request) -> JSONResponse:
+    return await _server_chat_control_routes.chat_pending_approvals_response(
+      request, auth=auth, get_bearer_token=AuthManager.get_bearer_token,
+    )
+
+  def _shutdown_session_team(expired_session: GatewaySession) -> None:
+    coord = getattr(expired_session, "_adaptive_team_coordinator", None)
+    if coord is not None and hasattr(coord, "shutdown"):
+      try:
+        loop = asyncio.get_running_loop()
+        loop.create_task(coord.shutdown())
+      except RuntimeError:
+        pass
+
+  auth.session_store.add_on_expiry(_shutdown_session_team)
+
+  @router.get("/sessions/{session_id}/teams/{team_run_id}/board")
+  async def get_session_team_board(
+    session_id: str,
+    team_run_id: str,
+    request: Request,
+    since_seq: int = 0,
+    limit: int = 50,
+  ) -> JSONResponse:
+    token = AuthManager.get_bearer_token(request.headers.get("Authorization"))
+    caller_session, _claims = auth.verify_token_with_payload(token)
+    target = (
+      caller_session
+      if session_id == "current" or session_id == caller_session.session_id
+      else auth.session_store.get_session(session_id)
+    )
+    if target is None or target.user_id != caller_session.user_id:
+      return JSONResponse({"error": "team_session_not_found"}, status_code=404)
+    coord = getattr(target, "_adaptive_team_coordinator", None)
+    if coord is not None and getattr(coord, "team_run_id", None) == team_run_id:
+      return JSONResponse({
+        "team_run_id": team_run_id,
+        "posts": coord.read_team_board(since_seq=since_seq, limit=limit),
+      })
+    # Replay from durable AgentSessionLog / team_<id>.jsonl when coordinator is retired.
+    import json as _json
+    from .team_board import TeamBoard
+
+    events: list[dict[str, Any]] = []
+    session_log = getattr(target, "agent_session_log", None)
+    log_path = getattr(session_log, "path", None)
+    if isinstance(log_path, (str, Path)):
+      team_file = Path(log_path).parent / f"team_{team_run_id}.jsonl"
+      for candidate in (team_file, Path(log_path)):
+        if candidate.is_file():
+          for ln in candidate.read_text(encoding="utf-8", errors="replace").splitlines():
+            if not ln.strip():
+              continue
+            try:
+              row = _json.loads(ln)
+            except _json.JSONDecodeError:
+              continue
+            ev = row.get("event") if isinstance(row, dict) and isinstance(row.get("event"), dict) else row
+            if isinstance(ev, dict):
+              events.append(ev)
+    rebuilt = TeamBoard.from_session_events(team_run_id, events)
+    posts = [p.model_dump(mode="json") for p in rebuilt.read(since_seq=since_seq, limit=limit)]
+    return JSONResponse({"team_run_id": team_run_id, "posts": posts})
+
   @router.get("/chat/history")
   async def chat_history(request: Request) -> JSONResponse:
     return await _server_chat_control_routes.chat_history_response(
@@ -1977,8 +2478,9 @@ def create_gateway_app(config: GatewayServerConfig) -> FastAPI:
       auth=auth,
       get_bearer_token=AuthManager.get_bearer_token,
       cancel_active_turn_runner=_cancel_active_turn_runner,
-      clear_active_turn=_clear_active_turn,
+      clear_active_turn=finish_attached_turn,
       get_session=auth.session_store.get_session,
+      turn_end_state=chat_turn_end_state,
     )
 
   @router.post("/chat/background/{task_id}/interrupt")
@@ -2049,6 +2551,7 @@ def create_gateway_app(config: GatewayServerConfig) -> FastAPI:
       payload,
       auth=auth,
       log=log,
+      on_client_tool_result=config.on_client_tool_result,
     )
 
   @router.post("/chat/tool-approval")
@@ -2059,6 +2562,72 @@ def create_gateway_app(config: GatewayServerConfig) -> FastAPI:
       auth=auth,
       record_vote_and_unblock=_record_vote_and_unblock,
     )
+
+  @router.post("/approvals/connections/codes", status_code=201)
+  async def mint_connection_code(request: Request) -> JSONResponse:
+    return await _connection_ceremony.mint_code_response(request, auth=auth)
+
+  @router.post("/approvals/connections/redeem", status_code=201)
+  async def redeem_connection_code(request: Request) -> JSONResponse:
+    return await _connection_ceremony.redeem_cli_response(request, auth=auth)
+
+  @router.get("/approvals/connections")
+  async def list_connections(request: Request) -> JSONResponse:
+    return await _connection_ceremony.list_response(request, auth=auth)
+
+  @router.patch("/approvals/connections/{connection_id}")
+  async def set_connection_level(request: Request, connection_id: str) -> JSONResponse:
+    return await _connection_ceremony.set_level_response(
+      request, connection_id, auth=auth,
+    )
+
+  @router.delete("/approvals/connections/{connection_id}")
+  async def revoke_connection(request: Request, connection_id: str) -> JSONResponse:
+    return await _connection_ceremony.revoke_response(request, connection_id, auth=auth)
+
+  @router.post("/approvals/trade-decisions")
+  async def record_trade_decision(request: Request) -> JSONResponse:
+    return await _trade_decisions.trade_decision_response(request, auth=auth)
+
+  @router.get("/approvals/passkeys")
+  async def list_passkeys(request: Request) -> JSONResponse:
+    return await _passkey_ceremony.list_passkeys_response(request, auth=auth)
+
+  @router.post("/approvals/passkeys/register/begin")
+  async def passkey_register_begin(request: Request) -> JSONResponse:
+    return await _passkey_ceremony.register_begin_response(request, auth=auth)
+
+  @router.post("/approvals/passkeys/register/finish", status_code=201)
+  async def passkey_register_finish(request: Request) -> JSONResponse:
+    return await _passkey_ceremony.register_finish_response(request, auth=auth)
+
+  @router.post("/approvals/passkeys/ceremony/begin")
+  async def passkey_ceremony_begin(request: Request) -> JSONResponse:
+    return await _passkey_ceremony.ceremony_begin_response(request, auth=auth)
+
+  @router.post("/approvals/passkeys/vouch/finish")
+  async def passkey_vouch_finish(request: Request) -> JSONResponse:
+    return await _passkey_ceremony.vouch_finish_response(request, auth=auth)
+
+  @router.post("/approvals/passkeys/{credential_id}/revoke")
+  async def passkey_revoke(request: Request, credential_id: str) -> JSONResponse:
+    return await _passkey_ceremony.revoke_passkey_response(request, credential_id, auth=auth)
+
+  @router.post("/approvals/{approval_id}/passkey-challenge")
+  async def approval_passkey_challenge(request: Request, approval_id: str) -> JSONResponse:
+    return await _passkey_ceremony.approval_passkey_challenge_response(
+      request, approval_id, auth=auth,
+    )
+
+  @router.get("/approval-policy")
+  async def get_approval_policy(request: Request) -> JSONResponse:
+    return await _server_tool_routes.approval_policy_response(request, None, auth=auth)
+
+  @router.put("/approval-policy")
+  async def put_approval_policy(
+    request: Request, payload: _server_tool_routes.ApprovalPolicyRequest,
+  ) -> JSONResponse:
+    return await _server_tool_routes.approval_policy_response(request, payload, auth=auth)
 
   @router.get("/health")
   async def health() -> JSONResponse:
@@ -2108,6 +2677,11 @@ def create_gateway_app(config: GatewayServerConfig) -> FastAPI:
         session_ids.add(candidate.session_id)
         if candidate.active_turn is not None:
           await _cancel_active_turn_runner(candidate.active_turn)
+        await shutdown_session_background_tasks(
+          candidate,
+          app_state=app.state,
+          was_cancelled=True,
+        )
         await auth.session_store.expire_session_async(candidate.session_id)
     # After turns are cancelled nothing can park a new approval; deny the parked ones.
     await cancel_parked_approvals(
@@ -2123,8 +2697,10 @@ def create_gateway_app(config: GatewayServerConfig) -> FastAPI:
 
   app.include_router(router)
   from .autonomous_user_keys import build_autonomous_user_keys_router
+  from .server_accounts_routes import build_accounts_router
 
   app.include_router(build_autonomous_user_keys_router(auth=auth))
+  app.include_router(build_accounts_router(auth=auth))
   app.include_router(
     create_control_plane_router(
       auth=auth,
@@ -2145,6 +2721,7 @@ def create_gateway_app(config: GatewayServerConfig) -> FastAPI:
       approval_store=app.state.gateway_approval_store,
       approval_policy=app.state.gateway_approval_policy,
       dispatch_scope_validator=config.dispatch_scope_validator,
+      tool_settings_store_for=config.tool_settings_store_for,
     ),
     prefix=control_prefix,
   )

@@ -18,6 +18,7 @@ from typing import (
   Callable,
   Literal,
   Mapping,
+  Protocol,
   TypeAlias,
   get_args,
 )
@@ -54,6 +55,124 @@ GATE_CODES: frozenset[str] = frozenset(get_args(GateCode))
 # door did not declare. A batch run row stores only a decisive code; UNKNOWN
 # is recorded as an absent gate, not the token.
 DECISIVE_GATE_CODES: frozenset[str] = GATE_CODES - {"UNKNOWN"}
+
+
+def _gate_text(value: Any) -> str | None:
+  if value is None:
+    return None
+  text = str(value).strip()
+  return text or None
+
+
+def _explicit_gate_from_verdict(
+  verdict_echo: Mapping[str, Any] | None,
+) -> str | None:
+  if not isinstance(verdict_echo, Mapping):
+    return None
+  for refusal in ("STOP", "INSUFFICIENT_DATA"):
+    for key in ("verdict", "verdict_token", "gate_code"):
+      normalized = str(_gate_text(verdict_echo.get(key)) or "").upper()
+      if normalized == refusal:
+        return refusal
+  for key in ("gate_code", "verdict", "verdict_token"):
+    normalized = str(_gate_text(verdict_echo.get(key)) or "").upper()
+    if normalized in DECISIVE_GATE_CODES:
+      return normalized
+  return None
+
+
+def hard_refusal_gate_code(
+  *,
+  gate_code: Any = None,
+  verdict_echo: Mapping[str, Any] | None = None,
+  successor: Any = None,
+  blocking_root_causes: Any = None,
+) -> str | None:
+  """Return ``STOP`` when a hard refusal or blocked successor is present.
+
+  Hard refusals take precedence over model-positive shortcuts so a stage or
+  door that explicitly emitted ``STOP`` or a blocked successor with root causes
+  can never shortcut to ``PROCEED`` or weaken to ``INSUFFICIENT_DATA``.
+  """
+  if (
+    isinstance(successor, Mapping)
+    and str(successor.get("status") or "").strip().lower() == "blocked"
+    and blocking_root_causes
+  ):
+    return "STOP"
+  normalized_raw_gate = str(_gate_text(gate_code) or "").upper()
+  explicit_verdict_gate = _explicit_gate_from_verdict(verdict_echo)
+  if normalized_raw_gate == "STOP" or explicit_verdict_gate == "STOP":
+    return "STOP"
+  return None
+
+
+def resolve_canonical_gate_code(
+  *,
+  status: Any = None,
+  gate_code: Any = None,
+  verdict_echo: Mapping[str, Any] | None = None,
+  subcommand: Any = None,
+  primary_is_authoritative: bool = True,
+  successor: Any = None,
+  blocking_root_causes: Any = None,
+  normalize_gate_code: Callable[..., str] | None = None,
+) -> str | None:
+  """Single canonical stage/door gate-code derivation shared by gateway,
+  pipeline, and skill capture.
+
+  Precedence (strictest wins):
+  1. Blocked successor with blocking root causes -> ``STOP``
+  2. Explicit ``STOP`` in either raw ``gate_code`` or ``verdict_echo`` -> ``STOP``
+  3. Explicit ``INSUFFICIENT_DATA`` in raw ``gate_code`` or ``verdict_echo`` ->
+     ``INSUFFICIENT_DATA``
+  4. Unrecognized authoritative raw gate -> ``FLAG``
+  5. Normalized gate via ``normalize_gate_code`` (when supplied), else decisive
+     raw/verdict gate; authoritative ``status == "error"`` -> ``STOP``.
+  """
+  hard_refusal = hard_refusal_gate_code(
+    gate_code=gate_code,
+    verdict_echo=verdict_echo,
+    successor=successor,
+    blocking_root_causes=blocking_root_causes,
+  )
+  if hard_refusal is not None:
+    return hard_refusal
+  raw_gate_code = gate_code
+  normalized_raw_gate = str(_gate_text(raw_gate_code) or "").upper()
+  explicit_verdict_gate = _explicit_gate_from_verdict(verdict_echo)
+  if (
+    normalized_raw_gate == "INSUFFICIENT_DATA"
+    or explicit_verdict_gate == "INSUFFICIENT_DATA"
+  ):
+    return "INSUFFICIENT_DATA"
+  effective_gate_code = gate_code
+  if effective_gate_code is None and explicit_verdict_gate is not None:
+    effective_gate_code = explicit_verdict_gate
+  if (
+    primary_is_authoritative
+    and _gate_text(raw_gate_code)
+    and normalized_raw_gate not in GATE_CODES
+  ):
+    return "FLAG"
+  if normalize_gate_code is not None:
+    gate = normalize_gate_code(
+      status=status,
+      verdict_echo=dict(verdict_echo) if isinstance(verdict_echo, Mapping) else None,
+      gate_code=effective_gate_code,
+      subcommand=subcommand,
+    )
+    if gate in DECISIVE_GATE_CODES:
+      return gate
+  else:
+    normalized_effective = str(_gate_text(effective_gate_code) or "").upper()
+    if normalized_effective in DECISIVE_GATE_CODES:
+      return normalized_effective
+  if primary_is_authoritative:
+    normalized_status = str(status or "").strip().lower()
+    if normalized_status == "error":
+      return "STOP"
+  return None
 TopLevelServerTerminalCause = Literal[
   "caller_cancellation",
   "shutdown",
@@ -129,6 +248,18 @@ class WriterLeaseAlreadyHeldError(NamedRefusal):
 
   def __init__(self, message: str) -> None:
     super().__init__("writer_lease_already_held", message, transport="conflict")
+
+
+class AdmittedSessionLog(Protocol):
+  """The session log an admission transfers to: owner of its active inode."""
+
+  @property
+  def path(self) -> Path: ...
+
+  @property
+  def write_lease_path(self) -> Path: ...
+
+  def bound_active_identity(self) -> tuple[int, int]: ...
 
 
 def _normalized_absolute_path(path: str | Path) -> Path:
@@ -214,9 +345,16 @@ class TopLevelSkillAdmission:
   # Size of the fence history after this admission's append: a measurement
   # reported on skill_run_started, never a bound on the next admission.
   lease_fence_bytes: int
+  # The log inode seen at acquire: the fence's log identity until transfer,
+  # after which the admitted session log owns it (it rotates the file).
   _initial_log_identity: tuple[int, int] | None = field(
     repr=False,
     default=None,
+  )
+  _session_log: AdmittedSessionLog | None = field(
+    init=False,
+    default=None,
+    repr=False,
   )
   _state: TopLevelSkillAdmissionState = field(
     init=False,
@@ -484,25 +622,34 @@ class TopLevelSkillAdmission:
           "Top-level skill admission lease identity changed"
         )
 
-      current_log_stat = os.stat(
-        self.log_path.name,
-        dir_fd=parent_fd,
-        follow_symlinks=False,
-      )
-      if (
-        not stat.S_ISREG(current_log_stat.st_mode)
-        or current_log_stat.st_uid != self._owner_uid
-        or current_log_stat.st_nlink != 1
-        or stat.S_IMODE(current_log_stat.st_mode) & 0o022
-        or (
-          self._initial_log_identity is not None
-          and (current_log_stat.st_dev, current_log_stat.st_ino)
-          != self._initial_log_identity
+      if self._session_log is not None:
+        # The admitted log rotates its own active file: one read under the
+        # mutex its rotating appends hold, never a second lookup a rotation
+        # can land between.
+        current_log_identity = self._session_log.bound_active_identity()
+      else:
+        current_log_stat = os.stat(
+          self.log_path.name,
+          dir_fd=parent_fd,
+          follow_symlinks=False,
         )
-      ):
-        raise RuntimeError(
-          "Top-level skill admission log identity changed"
+        current_log_identity = (
+          current_log_stat.st_dev,
+          current_log_stat.st_ino,
         )
+        if (
+          not stat.S_ISREG(current_log_stat.st_mode)
+          or current_log_stat.st_uid != self._owner_uid
+          or current_log_stat.st_nlink != 1
+          or stat.S_IMODE(current_log_stat.st_mode) & 0o022
+          or (
+            self._initial_log_identity is not None
+            and current_log_identity != self._initial_log_identity
+          )
+        ):
+          raise RuntimeError(
+            "Top-level skill admission log identity changed"
+          )
     except FileNotFoundError as exc:
       raise RuntimeError(
         "Top-level skill admission path disappeared"
@@ -535,10 +682,7 @@ class TopLevelSkillAdmission:
         "Top-level skill admission lease descriptor identity changed"
       )
     if self._initial_log_identity is None:
-      self._initial_log_identity = (
-        current_log_stat.st_dev,
-        current_log_stat.st_ino,
-      )
+      self._initial_log_identity = current_log_identity
 
   def validate_fence(self) -> None:
     """Prove the exact held descriptor still owns the latest generation."""
@@ -564,21 +708,25 @@ class TopLevelSkillAdmission:
   def transfer(
     self,
     *,
-    log_path: str | Path,
-    write_lease_path: str | Path,
+    session_log: AdmittedSessionLog,
   ) -> BinaryIO:
-    """Transfer the held descriptor once to the exact admitted runner."""
+    """Transfer the held descriptor once to the exact admitted runner.
+
+    The runner's session log takes custody of the log identity: it rotates
+    its active file into segments while the lease is held, so from here the
+    fence checks the log file against that log's binding.
+    """
 
     if self._state != "held":
       raise RuntimeError(
         "Top-level skill admission can transfer only from held state"
       )
-    if _normalized_absolute_path(log_path) != self.log_path:
+    if _normalized_absolute_path(session_log.path) != self.log_path:
       raise RuntimeError(
         "AgentRunner session log does not match top-level admission"
       )
     if (
-      _normalized_absolute_path(write_lease_path)
+      _normalized_absolute_path(session_log.write_lease_path)
       != self.write_lease_path
     ):
       raise RuntimeError(
@@ -586,6 +734,11 @@ class TopLevelSkillAdmission:
       )
     self._validate_storage_identity()
     self.validate_fence()
+    if session_log.bound_active_identity() != self._initial_log_identity:
+      raise RuntimeError(
+        "AgentRunner session log is not bound to the admitted log"
+      )
+    self._session_log = session_log
     self._state = "transferred"
     return self._lease_file
 
@@ -1064,6 +1217,9 @@ class TopLevelSkillResultPolicy:
   prepare_provider: TopLevelSkillProviderPreparer
   prepare_completion: TopLevelSkillCompletionPreparer
   terminal_tool_result_observer: TopLevelSkillTerminalToolObserver | None = None
+  # The result tools the skill declares; a text-only end without one called
+  # earns one corrective message (the run loop's terminal-door branch).
+  declared_terminal_doors: frozenset[str] = frozenset()
   _completion_task: asyncio.Task[TopLevelSkillCompletionPlan] | None = field(
     init=False,
     default=None,
@@ -1116,6 +1272,13 @@ class TopLevelSkillResultPolicy:
       and not callable(self.terminal_tool_result_observer)
     ):
       raise TypeError("terminal_tool_result_observer must be callable")
+    if type(self.declared_terminal_doors) is not frozenset or any(
+      type(door) is not str or not door or door != door.strip()
+      for door in self.declared_terminal_doors
+    ):
+      raise TypeError(
+        "declared_terminal_doors must be a frozenset of canonical tool IDs"
+      )
 
   async def prepare_system_prompt(self, proposed_prompt: Any) -> Any:
     """Run admitted pre-provider preparation exactly once."""
@@ -1300,6 +1463,9 @@ async def drain_owned_lifecycle_task(
 
 
 __all__ = [
+  "DECISIVE_GATE_CODES",
+  "GATE_CODES",
+  "GateCode",
   "SKILL_RESULT_CORE_FIELDS",
   "SKILL_RESULT_OPTIONAL_FIELDS",
   "SkillLifecycleArtifactIdentity",
@@ -1316,5 +1482,7 @@ __all__ = [
   "TopLevelSkillTerminalToolDisposition",
   "WriterLeaseAlreadyHeldError",
   "drain_owned_lifecycle_task",
+  "hard_refusal_gate_code",
+  "resolve_canonical_gate_code",
   "resolve_skill_lifecycle_artifact_identity",
 ]

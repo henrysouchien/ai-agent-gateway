@@ -8,6 +8,7 @@ import re
 from typing import Any
 
 from .auth import PUBLIC_AUTH_CONFIG_FIELDS
+from .code_execution._tool_defs import CODE_JOB_COMPLETE_EVENT_TYPE
 from hank_model_transport.capability_execution import BoundCapabilityExecution
 from hank_model_transport.providers.anthropic_oauth import ANTHROPIC_PUBLIC_AUTH_CONFIG_FIELDS
 from hank_model_transport.providers.credential_pool import POOL_PUBLIC_AUTH_CONFIG_FIELDS
@@ -456,7 +457,7 @@ def sanitize_tool_event(
       else:
         safe_calls.append(call)
     projected["calls"] = safe_calls
-  elif event_type == "tool_call_complete":
+  elif event_type in {"tool_call_complete", CODE_JOB_COMPLETE_EVENT_TYPE}:
     # A server authors `error`/`semantic_error`, and `dispatch` carries source
     # URLs this process lifted out of the payload — a token in a query string
     # is the shape here. `result` and its serialized copy in

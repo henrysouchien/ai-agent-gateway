@@ -3,9 +3,52 @@ from __future__ import annotations
 import re
 from typing import Any, Dict
 
-from ._config import CodeExecutionConfig
+from ._config import CodeExecutionConfig, effective_default_host_wait_ms
 CODE_EXECUTE_TOOL_NAME = "code_execute"
 CODE_EXECUTION_TOOL_NAMES: frozenset[str] = frozenset({CODE_EXECUTE_TOOL_NAME})
+CODE_JOB_COMPLETE_EVENT_TYPE = "code_job_complete"
+
+
+def is_code_cell_ledger_event(event: Any) -> bool:
+  """Whether ``event`` is a code-execution ledger event carrying nested calls."""
+  from collections.abc import Mapping
+
+  if not isinstance(event, Mapping):
+    return False
+  event_type = event.get("type")
+  if event_type == CODE_JOB_COMPLETE_EVENT_TYPE:
+    return True
+  return (
+    event_type == "tool_call_complete"
+    and event.get("tool_name") in CODE_EXECUTION_TOOL_NAMES
+  )
+
+
+def code_cell_nested_calls(event: Any) -> tuple[dict[str, Any], ...]:
+  """Return ordered nested-call records from one code-execution ledger event."""
+  from collections.abc import Mapping
+
+  if not is_code_cell_ledger_event(event):
+    return ()
+  result = event.get("result")
+  if not isinstance(result, Mapping):
+    return ()
+  nested = result.get("nested_calls")
+  if not isinstance(nested, list):
+    return ()
+  return tuple(dict(item) for item in nested if isinstance(item, Mapping))
+
+
+def code_cell_nested_completions(event: Any) -> tuple[dict[str, Any], ...]:
+  """Return ordered nested ``tool_call_complete`` events from one code-cell event."""
+  from collections.abc import Mapping
+
+  completions: list[dict[str, Any]] = []
+  for nested_call in code_cell_nested_calls(event):
+    completion = nested_call.get("completion")
+    if isinstance(completion, Mapping):
+      completions.append(dict(completion))
+  return tuple(completions)
 
 _STR = {"type": "string"}
 _STR_LIST = {"type": "array", "items": {"type": "string"}}
@@ -19,6 +62,7 @@ _NUM = {"type": "number"}
 CODE_EXECUTION_DELEGATION_TOOL_DEFS: tuple[Dict[str, Any], ...] = (
   {
     "name": "agent",
+    "title": "Start sub-agent job",
     "description": (
       "Submit a delegated job through the same admission as run_agent; "
       "returns its task_id at once. Wait on it with hank.wait."
@@ -39,6 +83,7 @@ CODE_EXECUTION_DELEGATION_TOOL_DEFS: tuple[Dict[str, Any], ...] = (
   },
   {
     "name": "wait",
+    "title": "Wait for jobs",
     "description": (
       "Block until the named jobs settle or timeout (seconds) elapses; "
       "returns each job's state and, once completed, its error and "
@@ -54,6 +99,7 @@ CODE_EXECUTION_DELEGATION_TOOL_DEFS: tuple[Dict[str, Any], ...] = (
   },
   {
     "name": "completion",
+    "title": "Request model completion",
     "description": (
       "Unsupported: no gateway-executed completion capability is defined. "
       "Raises unsupported_operation with no next_call; no model call is launched."
@@ -72,6 +118,7 @@ CODE_EXECUTION_DELEGATION_TOOL_DEFS: tuple[Dict[str, Any], ...] = (
   },
   {
     "name": "judge",
+    "title": "Judge a question",
     "description": (
       "Submit a leaf judgment under a registered judgment operation and questions; "
       "returns its task_id at once. Wait on it with hank.wait."
@@ -91,8 +138,9 @@ CODE_EXECUTION_DELEGATION_TOOL_DEFS: tuple[Dict[str, Any], ...] = (
   },
   {
     "name": "workpool",
+    "title": "Run batch job",
     "description": (
-      "Submit a batch of items as one P4 controller job drawing from the per-runner six-slot queue; "
+      "Submit a batch of items as one controller job drawing from the per-runner six-slot queue; "
       "returns the controller task_id, submitted item keys, and item task_ids. Wait on it with hank.wait."
     ),
     "input_schema": {
@@ -111,6 +159,7 @@ CODE_EXECUTION_DELEGATION_TOOL_DEFS: tuple[Dict[str, Any], ...] = (
   },
   {
     "name": "judge_batch",
+    "title": "Judge batch of questions",
     "description": (
       "Apply questions across keyed states under a registered judgment operation; "
       "returns keyed judgments under the registered model-call operation. Wait on it with hank.wait when wait=false."
@@ -171,6 +220,7 @@ def make_code_execute_tool_def(config: CodeExecutionConfig) -> Dict[str, Any]:
   description_suffix = f" {config.tool_description_suffix.strip()}" if config.tool_description_suffix.strip() else ""
   return {
     "name": CODE_EXECUTE_TOOL_NAME,
+    "title": "Run calculation",
     "description": (
       "Execute Python for computation and composable data analysis; return compact output and plots. "
       "Use for computation, data transformation, visualization, and analysis. "
@@ -207,20 +257,23 @@ def make_code_execute_tool_def(config: CodeExecutionConfig) -> Dict[str, Any]:
       "Full parsed dict/list results arrive in kernel memory untruncated: retain fetched data "
       "in Python locals across cells, filter and compute in Python, and print only compact "
       "summaries so only the printed summary enters the transcript. "
-      "Tool dict/list results retain their producer reference, including nested objects, arrays "
-      "and slices kept across cells. Select each actual operand with hank.input(container, key), "
-      "then publish a computed figure with hank.derive(name, value, expression=..., inputs=[...]). "
-      "The result's derived rows retain the expression, selected observations and their original "
-      "source rows; literals or unissued references publish input_unsourced findings rather than "
-      "refusing the computation. Derived values are not primary sources. Ordinary arithmetic "
-      "does not propagate lineage automatically. "
+      "Numbers read from a hank.<tool>(...) result or hank.source(n) carry their source row "
+      "through Python arithmetic (+, -, *, /, //, %, **, abs, round, sum, min, max) across "
+      "cells; each computed figure you print gets its own [Sn] row in the citation block. "
+      "If a tool result is already in this conversation as [Sn], read it with hank.source(n) "
+      "(returns the tagged int/float directly for single-fact and computed rows — do not index "
+      "['value'] — or the tagged dict/list payload for multi-field vendor/model rows) "
+      "or read any retained direct tool result by call id with hank.result(tool_call_id) "
+      "(or list retained call ids with hank.results(tool=...)) "
+      "rather than retyping its numbers — typed literals carry no row. Use "
+      "hank.input(container, key) and hank.derive(name, value, expression=..., inputs=[...]) "
+      "only for numpy, pandas or scipy reductions where array operations drop Python scalar tags. "
       "For figures stored in a model, keep model lineage on the model door as well: derived lines "
       "use model_document formulas; historical inputs use sourced historical foundation or "
       "correspondence; off-sheet judgments use an analyst note naming the method and inputs. "
       "Granted domain reads run through the gateway, which holds credentials and returns source "
-      "identities; do not copy secrets into Python. "
-      f"{_placement_description(config)}"
-      "Direct MCP tools remain useful for simple lookups."
+      "identities; the kernel's environment carries no gateway credentials. "
+      f"{_placement_description(config).rstrip()}"
       f"{description_suffix}"
     ),
     "input_schema": {
@@ -243,15 +296,16 @@ def make_code_execute_tool_def(config: CodeExecutionConfig) -> Dict[str, Any]:
         },
         "host_wait_ms": {
           "type": "integer",
+          "minimum": 1,
           "description": (
-            "Expected time blocked on hank calls, in milliseconds. Recorded and echoed on the result "
-            "as requested_host_wait_ms beside the measured host_wait_ms; not a timeout, a blocked "
-            "call is never interrupted for it."
-            + (
-              f" Default: {config.default_host_wait_ms}."
-              if config.default_host_wait_ms is not None
-              else ""
-            )
+            "Wall bound on each blocked hank call, in milliseconds. An approval-gated call "
+            "is not cut by this bound; it waits on its own approval expiry. A call's own timeout "
+            "or timeout_ms takes precedence when that field is a positive number; a present malformed "
+            "timeout is refused, not replaced. A call that outlasts the bound returns a typed "
+            "HostWaitExpired result ({status: 'host_wait_expired', operation, waited_ms, bound_ms, "
+            "outcome_certainty}) and the cell keeps its compute budget. Echoed on the result as "
+            "requested_host_wait_ms beside the measured host_wait_ms."
+            f" Default: {effective_default_host_wait_ms(config.default_host_wait_ms) or 'unbounded'}."
           ),
         },
         "background": {

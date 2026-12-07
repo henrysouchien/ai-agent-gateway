@@ -11,8 +11,13 @@ MAX_TOKENS_NUDGE = (
   "reasoning.]"
 )
 
+# The user turn the runner adds when a restored transcript ends on an assistant
+# turn with no pending tool call (a non-max_tokens stop).
+CONTINUE_NUDGE = "Continue from where you left off."
+
 
 __all__ = [
+  "CONTINUE_NUDGE",
   "MAX_NOTIFICATIONS_PER_TURN",
   "MAX_TOKENS_NUDGE",
 ]

@@ -14,6 +14,13 @@ from mcp.types import CONNECTION_CLOSED, REQUEST_TIMEOUT
 from hank_model_transport.user_runtime_credentials import USER_STORAGE_ID_ENV
 from model_authority.run_route import handed_run_route_env
 
+from .child_environment import (
+  ENVIRONMENT_SEALED_ENV,
+  PLACEMENT_EPOCH_TOKEN_ENV,
+  ROUTER_KEPT_ENV_NAMES,
+  environment_sealed,
+)
+
 
 class _McpConfigPathUnset(Enum):
   TOKEN = "unset"
@@ -33,13 +40,18 @@ SUPPORTED_SERVER_TYPES = {"stdio"} | STREAMABLE_HTTP_TYPES
 # (runtime_placement.runtime_state_environment); every child it starts belongs
 # to the same desk and inherits both. The shared gateway has neither, so its
 # children get neither: an allowlisted name is copied only when present.
+# PLACEMENT_EPOCH_TOKEN_ENV: the SDK starts a stdio server in a session of its own, outside
+# the placement's process group, and the server writes the desk; the confirmed stop of a
+# local placement finds it by this token.
 DEFAULT_ENV_ALLOWLIST = {
   "PATH", "HOME", "LANG", "LC_ALL", "TZ", "TMPDIR", "USER",
   "PYTHONNOUSERSITE", "PYTHONDONTWRITEBYTECODE", "NODE_PATH",
   "HANK_MODEL_AUTHORITY_DIR",
   # The instance's org store and key-pool switch, never provider secret values.
   "USER_DATA_DIR", "HANK_CREDENTIAL_POOL",
-  USER_STORAGE_ID_ENV, "INVESTMENT_TOOLS_STATE_DIR",
+  USER_STORAGE_ID_ENV, "INVESTMENT_TOOLS_STATE_DIR", PLACEMENT_EPOCH_TOKEN_ENV,
+  # A sealed placed runtime's servers load no configuration source of their own either.
+  ENVIRONMENT_SEALED_ENV,
 }
 # Set in every stdio child the gateway starts, whatever its repo or interpreter.
 # FastMCP's server banner makes a blocking PyPI version check on every `run()`:
@@ -145,6 +157,133 @@ def scope_run_env(
       if isinstance(name, str) and isinstance(value, str):
         scoped[name] = value
   return scoped, declared_names - scoped.keys()
+
+
+DOTENV_READS_FIELD = "dotenv_reads"
+# A server env name ending in this is a dotenv file's path the server loads with its own code.
+# AUTONOMOUS_MCP_SERVER_DOTENV ends in it too, but holds a payload the launcher builds, never a path.
+_DOTENV_PATH_SUFFIX = "_DOTENV"
+_SERVER_DOTENV_PAYLOAD_ENV = "AUTONOMOUS_MCP_SERVER_DOTENV"
+# A server's own bootstrap hydrates a parameter store when this says true (Risk's does).
+_PARAMETER_STORE_SWITCH_ENV = "USE_SSM_SECRETS"
+_dotenv_copy_dir: Path | None = None
+
+
+class McpDotenvRefused(ValueError):
+  """A server is handed a dotenv it cannot be given safely (no declared reads, or a copy that does not verify)."""
+
+
+SEALED_ENV_FIELD = "sealed_env"
+
+
+def declared_sealed_env(config: Mapping[str, Any]) -> dict[str, str]:
+  """The literal settings a server entry's `sealed_env` declares; absent declares none.
+
+  The one parse of the field. Under the seal (a person's placed runtime) these are set in the
+  server's environment, which beats its own dotenv, so a server that needs a shared service whose
+  secret it is never handed runs without that service. Only plain settings: a `${NAME}` reference
+  would carry a launcher value, and a router-kept name, a dotenv path, the parameter-store switch,
+  the seal flag itself or a name the entry's `env` already sets is refused.
+  """
+  raw = config.get(SEALED_ENV_FIELD)
+  if raw is None:
+    return {}
+  if (
+    not isinstance(raw, dict)
+    or not raw
+    or any(not isinstance(name, str) or not name.strip() for name in raw)
+    or any(not isinstance(value, str) for value in raw.values())
+  ):
+    raise ValueError(f"{SEALED_ENV_FIELD} must be a non-empty object of environment names to string values")
+  server_env = config.get("env")
+  env_names = set(server_env) if isinstance(server_env, dict) else set()
+  for name, value in raw.items():
+    if "${" in value:
+      raise ValueError(f"{SEALED_ENV_FIELD} {name} must be a literal, not an environment reference")
+    if (
+      name in ROUTER_KEPT_ENV_NAMES
+      or name.endswith(_DOTENV_PATH_SUFFIX)
+      or name in {_PARAMETER_STORE_SWITCH_ENV, ENVIRONMENT_SEALED_ENV}
+    ):
+      raise ValueError(f"{SEALED_ENV_FIELD} must not set {name}")
+    if name in env_names:
+      raise ValueError(f"{SEALED_ENV_FIELD} {name} is also set by the entry's env")
+  return dict(raw)
+
+
+def narrow_handed_dotenvs(
+  env: dict[str, str], config: Mapping[str, Any], *, server: str,
+  launcher_environ: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+  """Replace every dotenv path in a stdio server's `env` with a private copy holding only the names
+  its template entry declares under `dotenv_reads`, and never a router-kept name.
+
+  The server loads that file with its own code, which knows nothing of this gateway's seal: a file
+  handed whole gives it every signing key and secret the file holds. A server handed a dotenv
+  without declaring what it reads is refused rather than handed the file whole.
+  Under the seal (a person's placed runtime) the server also hydrates no parameter store of its
+  own: its environment says `USE_SSM_SECRETS=false`, which Risk's bootstrap reads before its file
+  (the file loads with override off), and no copy carries that switch. The entry's `sealed_env`
+  settings are set in its environment too (parsed in both shapes, so a bad entry refuses
+  everywhere). A declared read the file lacks comes from `launcher_environ`, what the router
+  already hydrated, so a value only the store held still reaches the server, and only if it is
+  declared. A seal flag other than absent or exactly "1" raises `EnvironmentSealInvalid`.
+  """
+  sealed_settings = declared_sealed_env(config)
+  sealed = environment_sealed(env)
+  if sealed:
+    env[_PARAMETER_STORE_SWITCH_ENV] = "false"
+    env.update(sealed_settings)
+  handed = sorted(
+    name for name in env
+    if name.endswith(_DOTENV_PATH_SUFFIX) and name != _SERVER_DOTENV_PAYLOAD_ENV and env[name]
+  )
+  if not handed:
+    return env
+  reads = config.get(DOTENV_READS_FIELD)
+  if not isinstance(reads, list) or not all(isinstance(name, str) and name for name in reads):
+    raise McpDotenvRefused(
+      f"MCP server {server} is handed {', '.join(handed)} but its template entry declares no "
+      f"{DOTENV_READS_FIELD} list of the names it reads"
+    )
+  keep = frozenset(reads) - ({_PARAMETER_STORE_SWITCH_ENV} if sealed else frozenset())
+  supplied = {
+    name: str(launcher_environ[name]) for name in keep if name in (launcher_environ or {})
+  } if sealed and launcher_environ is not None else {}
+  for name in handed:
+    env[name] = str(_dotenv_copy_keeping(Path(env[name]), keep, server=server, supplied=supplied))
+  return env
+
+
+def _dotenv_copy_keeping(
+  source: Path, keep: frozenset[str], *, server: str, supplied: Mapping[str, str],
+) -> Path:
+  import hashlib
+  import json
+  import tempfile
+
+  from dotenv import dotenv_values
+
+  global _dotenv_copy_dir
+  try:
+    values = dotenv_values(source)
+  except (OSError, UnicodeDecodeError) as exc:
+    raise McpDotenvRefused(f"MCP server {server}: its dotenv cannot be read") from exc
+  kept = {
+    name: value for name, value in {**supplied, **values}.items()
+    if name in keep and name not in ROUTER_KEPT_ENV_NAMES and value is not None
+  }
+  text = "".join(f"{name}={json.dumps(value, ensure_ascii=False)}\n" for name, value in sorted(kept.items()))
+  if _dotenv_copy_dir is None or not _dotenv_copy_dir.is_dir():
+    _dotenv_copy_dir = Path(tempfile.mkdtemp(prefix="hank-mcp-dotenv-"))  # 0700
+  target = _dotenv_copy_dir / f"{hashlib.sha256(text.encode()).hexdigest()[:24]}.env"
+  descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+  with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+    stream.write(text)
+  if dotenv_values(target) != kept:
+    target.unlink(missing_ok=True)
+    raise McpDotenvRefused(f"MCP server {server}: its dotenv copy does not read back as written")
+  return target
 
 
 def build_mcp_env(
@@ -481,6 +620,7 @@ __all__ = [
   "build_http_headers",
   "build_mcp_env",
   "declared_run_scoped_env",
+  "declared_sealed_env",
   "env_nonnegative_float",
   "env_nonnegative_int",
   "expand_env_refs",

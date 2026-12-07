@@ -30,6 +30,9 @@ from typing import Mapping
 
 from dotenv import dotenv_values
 
+from .child_environment import ROUTER_KEPT_ENV_NAMES
+from .mcp_client import mcp_config_snapshot
+
 
 AUTONOMOUS_CHILD_SERVER_DOTENV_ENV = "AUTONOMOUS_MCP_SERVER_DOTENV"
 
@@ -210,7 +213,7 @@ def server_dotenv_payload(
   if not template:
     return None
   try:
-    template_data = json.loads(Path(template).read_text(encoding="utf-8"))
+    template_data = json.loads(mcp_config_snapshot(Path(template)))
   except (OSError, UnicodeDecodeError, ValueError):
     return None
   servers = (
@@ -244,6 +247,7 @@ def server_dotenv_payload(
       and isinstance(value, str)
       and value.strip()
       and name not in withheld
+      and name not in ROUTER_KEPT_ENV_NAMES
       and not str(environ.get(name) or "").strip()
       and (
         name in declared

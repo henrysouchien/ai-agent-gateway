@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 from copy import deepcopy
 import logging
 import os
 import time
 from datetime import datetime, timedelta
 from dataclasses import dataclass, replace
-from typing import Any, Callable, Mapping, Protocol, TYPE_CHECKING
+from typing import Any, Callable, Literal, Mapping, Protocol, TYPE_CHECKING
 
 from .approval_policy import (
   ApprovalConstraint,
@@ -16,8 +17,11 @@ from .approval_policy import (
   ApprovalDecision as PolicyApprovalDecision,
   ApprovalRequest as PolicyApprovalRequest,
   RunContext,
+  TradeRecord,
   apply_decision_to_request,
+  approval_constraint_permits_grant_or_reuse,
   approval_is_executable,
+  approval_reuse_fields,
   approval_reuse_scope_authorized,
   approval_request_projection,
   build_approval_request,
@@ -25,7 +29,7 @@ from .approval_policy import (
   constrain_approval_decision,
   utc_now,
 )
-from .approval_enrichment import effective_trade_approval_expiry_seconds, enrich_trade_approval_args
+from .approval_enrichment import enrich_trade_approval_args
 from .approval_route import (
   ApprovalRoute,
   ParentDelegatedApprovalRoute,
@@ -52,6 +56,7 @@ from .single_user_policy import needs_human_approval
 from . import admission
 
 if TYPE_CHECKING:
+  from .approval_store import AdmitAskOutcome, ResumeParkedAskOutcome
   from .prepared_business_model_store import PreparedBusinessModelChange
 
 
@@ -105,23 +110,30 @@ class ApprovalLifecycleStore(admission.RootParkStore, Protocol):
     approval_id: str,
   ) -> PolicyApprovalRequest | None: ...
 
-  async def transition_state(
+  async def admit_ask(
     self,
-    approval_id: str,
-    state: ApprovalState,
+    request: PolicyApprovalRequest,
     *,
-    expected_state_version: int | None = None,
+    target_state: Literal["pending_user", "auto_approved", "auto_denied"],
+    nonce: str | None = None,
     expires_at: datetime | None = None,
     decider_id: str | None = None,
     decider_role: str | None = None,
-    decision: str | None = None,
     decision_reason: str | None = None,
-  ) -> PolicyApprovalRequest: ...
+    binding: Mapping[str, Any] | None = None,
+    root_turn: Mapping[str, Any] | None = None,
+    producer: str | None = None,
+    prepared_business_model_change: PreparedBusinessModelChange | None = None,
+    raw_patch_payload: bytes | None = None,
+  ) -> AdmitAskOutcome: ...
 
-  async def create(
+  async def resume_parked_ask(
     self,
-    request: PolicyApprovalRequest,
-  ) -> PolicyApprovalRequest: ...
+    approval_id: str,
+    *,
+    expected_state_version: int,
+    binding: Mapping[str, Any] | None = None,
+  ) -> ResumeParkedAskOutcome: ...
 
   async def park_executable_binding(
     self,
@@ -135,29 +147,8 @@ class ApprovalLifecycleStore(admission.RootParkStore, Protocol):
     prepared_call: PreparedToolCall,
     dispatch_context: Mapping[str, object],
     credential_generation_ref: str | None,
+    expected_state_version: int | None = None,
   ) -> str: ...
-
-  async def create_raw_patch_authorization(
-    self,
-    request: PolicyApprovalRequest,
-    *,
-    prepared_payload: bytes,
-  ) -> PolicyApprovalRequest: ...
-
-  async def create_or_get_with_prepared_business_model_change(
-    self,
-    request: PolicyApprovalRequest,
-    record: PreparedBusinessModelChange,
-  ) -> tuple[
-    PolicyApprovalRequest,
-    PreparedBusinessModelChange,
-    bool,
-  ]: ...
-
-  async def update_request(
-    self,
-    request: PolicyApprovalRequest,
-  ) -> PolicyApprovalRequest: ...
 
   async def get_prepared_business_model_change(
     self,
@@ -198,6 +189,69 @@ class _ApprovalLifecycleAuthority(
 
 
 
+async def _record_owner_settled_prepared_authorization(
+  *,
+  route: ParentDelegatedApprovalRoute,
+  request: PolicyApprovalRequest,
+  prepared_authorization_payload: bytes,
+  os_urandom_fn: Any,
+) -> None:
+  """Have the parent record a settled request with its prepared bytes.
+
+  The request rides the private capture lane, never the public event stream: no
+  operator-visible approval exists. The parent writes the row and bytes, settles
+  it and delivers the decision down the approval channel; this returns once that
+  decision is admitted, so the apply that follows finds its row.
+  """
+
+  writer = route.private_capture_writer
+  if writer is None:
+    raise RuntimeError(
+      "parent-delegated route has no private lane for a prepared authorization"
+    )
+  nonce = os_urandom_fn(8).hex()
+  session = route.session
+  approval_queue: asyncio.Queue = asyncio.Queue(maxsize=1)
+  session.pending_tools[request.approval_id] = {
+    "approval_id": request.approval_id,
+    "tool_call_id": request.tool_call_id,
+    "nonce": nonce,
+    "requested_at": int(time.time()),
+    "status": "approval_pending",
+    "tool_name": request.tool_name,
+    "durable_approval": False,
+  }
+  current_turn = admission.current_root_turn(session)
+  root_turn_id = current_turn.turn_id if current_turn is not None else None
+  if root_turn_id is not None:
+    session.pending_tools[request.approval_id]["root_turn_id"] = root_turn_id
+  session.approval_queues[request.approval_id] = approval_queue
+  try:
+    await writer({
+      "owner_settled_custody": {
+        "approval_id": request.approval_id,
+        "tool_call_id": request.tool_call_id,
+        "nonce": nonce,
+        "tool_name": request.tool_name,
+        "request": approval_request_projection(request),
+        "prepared_payload": base64.b64encode(
+          prepared_authorization_payload
+        ).decode("ascii"),
+      },
+    })
+    decision = await approval_queue.get()
+  finally:
+    session.pending_tools.pop(request.approval_id, None)
+    session.approval_queues.pop(request.approval_id, None)
+  if (
+    decision.get("approval_id") != request.approval_id
+    or decision.get("approved") is not True
+  ):
+    raise RuntimeError(
+      "parent did not record the prepared authorization it was asked to settle"
+    )
+
+
 async def _run_delegated_approval_lifecycle(
   *,
   route: ParentDelegatedApprovalRoute,
@@ -210,6 +264,7 @@ async def _run_delegated_approval_lifecycle(
   utc_now_fn: Any,
   os_urandom_fn: Any,
   run_context: RunContext,
+  prepared_authorization_payload: bytes | None,
 ) -> dict[str, Any]:
   """Author the request here; the parent records the row and decides it.
 
@@ -223,6 +278,16 @@ async def _run_delegated_approval_lifecycle(
   """
 
   if not needs_human_approval(request.tool_class, request.approval_constraint):
+    if prepared_authorization_payload is not None:
+      # The apply of these bytes runs in the parent, which owns the only ledger
+      # that can resolve their reference: the parent records the settled row
+      # and bytes, and its decision is this call's authority to apply.
+      await _record_owner_settled_prepared_authorization(
+        route=route,
+        request=request,
+        prepared_authorization_payload=prepared_authorization_payload,
+        os_urandom_fn=os_urandom_fn,
+      )
     decided_at = utc_now_fn()
     request = replace(
       request,
@@ -255,7 +320,24 @@ async def _run_delegated_approval_lifecycle(
   nonce = os_urandom_fn(8).hex()
   park: ApprovalPark | None = None
   if executable_capture is not None and route.private_capture_writer is not None:
+    # The capture below is the run owner's first sight of this approval: before
+    # it, the owner must hold every load the run sent, so no person is shown an
+    # approval whose continuation could replay a call from a lost load.
+    call_row_reporter = route.session.autonomous_call_row_reporter
+    if call_row_reporter is not None:
+      loads_refusal = await call_row_reporter.ensure_loads_recorded()
+      if loads_refusal is not None:
+        raise RuntimeError(
+          f"approval not requested: the run's tool loads are not recorded ({loads_refusal})"
+        )
     prepared = executable_capture.prepared_call
+    owner_context = getattr(route.session, "admitted_job_context", None)
+    owner_job_id = (
+      getattr(route.session, "_autonomous_job_id", None)
+      or (owner_context.job_id if owner_context is not None else None)
+      or run_context.session_id
+      or executable_capture.job_id
+    )
     await route.private_capture_writer({
       "approval_id": request.approval_id,
       "tool_call_id": request.tool_call_id,
@@ -265,6 +347,7 @@ async def _run_delegated_approval_lifecycle(
       "exact_backend": prepared.exact_backend,
       "dispatch_context": dict(executable_capture.dispatch_context),
       "job_id": executable_capture.job_id,
+      "owner_job_id": owner_job_id,
       "tenant_storage_id": executable_capture.tenant_storage_id,
       "credential_generation_ref": executable_capture.credential_generation_ref,
       "session_log_path": (
@@ -328,9 +411,9 @@ async def run_approval_lifecycle(
   reason: str,
   allow_persistent: bool,
   approval_constraint: ApprovalConstraint = "standard",
-  required_owner_user_id: str | None = None,
   approval_reuse_mode: ApprovalReuseMode = "legacy",
   approval_reuse_key: str | None = None,
+  trade_record: TradeRecord | None = None,
   approval_identity: Mapping[str, Any] | None = None,
   prepared_authorization_payload: bytes | None = None,
   prepared_business_model_change: Mapping[str, Any] | None = None,
@@ -341,7 +424,6 @@ async def run_approval_lifecycle(
   current_skill_admission_fn: Any,
   redact_for_approval_request_fn: Any,
   resolve_tool_class_fn: Any,
-  effective_trade_approval_decision_fn: Any,
   await_user_approval_via_pending_tools_fn: Any,
   build_approval_request_fn: Any = build_approval_request,
   call_policy_safely_fn: Any = call_policy_safely,
@@ -382,9 +464,9 @@ async def _run_approval_lifecycle_impl(
   reason: str,
   allow_persistent: bool,
   approval_constraint: ApprovalConstraint = "standard",
-  required_owner_user_id: str | None = None,
   approval_reuse_mode: ApprovalReuseMode = "legacy",
   approval_reuse_key: str | None = None,
+  trade_record: TradeRecord | None = None,
   approval_identity: Mapping[str, Any] | None = None,
   prepared_authorization_payload: bytes | None = None,
   prepared_business_model_change: Mapping[str, Any] | None = None,
@@ -395,7 +477,6 @@ async def _run_approval_lifecycle_impl(
   current_skill_admission_fn: Any,
   redact_for_approval_request_fn: Any,
   resolve_tool_class_fn: Any,
-  effective_trade_approval_decision_fn: Any,
   await_user_approval_via_pending_tools_fn: Any,
   build_approval_request_fn: Any = build_approval_request,
   call_policy_safely_fn: Any = call_policy_safely,
@@ -450,6 +531,15 @@ async def _run_approval_lifecycle_impl(
   )
   if safe_reason is not None and not isinstance(safe_reason, str):
     safe_reason = SANITIZATION_FAILED
+  # An owner-only call is decided by the user the run acts for; no caller names it.
+  required_owner_user_id = (
+    run_context.user_id if approval_constraint == "fresh_human_owner" else None
+  )
+  request_reuse_mode, request_reuse_key = approval_reuse_fields(
+    approval_constraint,
+    approval_reuse_mode,
+    approval_reuse_key,
+  )
   build_request_kwargs = {
     "tool_call_id": tool_call_id,
     "tool_name": tool_name,
@@ -460,11 +550,13 @@ async def _run_approval_lifecycle_impl(
     "reason": safe_reason,
     "approval_constraint": approval_constraint,
     "required_owner_user_id": required_owner_user_id,
-    "approval_reuse_mode": approval_reuse_mode,
-    "approval_reuse_key": approval_reuse_key,
+    "approval_reuse_mode": request_reuse_mode,
+    "approval_reuse_key": request_reuse_key,
   }
   if approval_identity is not None:
     build_request_kwargs["approval_identity"] = approval_identity
+  if trade_record is not None:
+    build_request_kwargs["trade_record"] = trade_record
   request = (
     resume_approval_request
     if resume_approval_request is not None
@@ -473,8 +565,8 @@ async def _run_approval_lifecycle_impl(
   if resume_approval_request is not None and (
     request.approval_constraint != approval_constraint
     or request.required_owner_user_id != required_owner_user_id
-    or request.approval_reuse_mode != approval_reuse_mode
-    or request.approval_reuse_key != approval_reuse_key
+    or request.approval_reuse_mode != request_reuse_mode
+    or request.approval_reuse_key != request_reuse_key
   ):
     raise RuntimeError(
       "prepared approval constraint changed; replan and reauthorize"
@@ -513,13 +605,52 @@ async def _run_approval_lifecycle_impl(
       utc_now_fn=utc_now_fn,
       os_urandom_fn=os_urandom_fn,
       run_context=run_context,
+      prepared_authorization_payload=prepared_authorization_payload,
     )
   assert ledger is not None
   store = ledger.store
   policy = ledger.policy
+  resumed_parked = False
+  resumed_nonce: str | None = None
+  prepared_bm_record: Any = None
   if resume_approval_request is not None:
     if prepared_business_model_change is None:
       raise RuntimeError("prepared approval resume requires its BusinessModel identity")
+    resume_binding_payload: dict[str, Any] | None = None
+    if (
+      executable_capture is not None
+      and executable_capture.job_id is not None
+      and executable_capture.tenant_storage_id is not None
+    ):
+      resume_binding_payload = {
+        "job_id": executable_capture.job_id,
+        "tenant_storage_id": executable_capture.tenant_storage_id,
+        "tool_call_id": tool_call_id,
+        "tool_name": tool_name,
+        "nonce": os_urandom_fn(8).hex(),
+        "prepared_call": executable_capture.prepared_call,
+        "dispatch_context": executable_capture.dispatch_context,
+        "credential_generation_ref": executable_capture.credential_generation_ref,
+      }
+    resumed = await store.resume_parked_ask(
+      request.approval_id,
+      expected_state_version=request.state_version,
+      binding=resume_binding_payload,
+    )
+    if resumed.status != "resumed":
+      if resumed.request is not None:
+        return {
+          "approved": resumed.request.state in {"approved", "auto_approved"},
+          "allow_tool_type": False,
+          "request": resumed.request,
+          "tool_input": tool_input,
+          "policy_modified_tool_args": False,
+        }
+      raise RuntimeError(f"parked approval {request.approval_id} lost before resume")
+    if resumed.request is not None:
+      request = resumed.request
+    resumed_nonce = resumed.nonce
+    resumed_parked = True
   elif prepared_business_model_change is not None:
     from .prepared_business_model_store import (
       PreparedBusinessModelChange,
@@ -559,75 +690,70 @@ async def _run_approval_lifecycle_impl(
       ):
         raise RuntimeError("FMS skill-run locator conflicts with its prepared BusinessModel intent")
     if existing is None:
-      request, existing, _ = await store.create_or_get_with_prepared_business_model_change(
-        request,
-        PreparedBusinessModelChange(
-          schema_version="prepared-business-model-change.v1",
-          caller_kind=str(prepared_business_model_change["caller_kind"]),
-          user_scope=str(prepared_business_model_change["user_scope"]),
-          idempotency_locator=str(prepared_business_model_change["idempotency_locator"]),
-          intent_digest=str(prepared_business_model_change["intent_digest"]),
-          prepared_payload=prepared_bytes,
-          change_set_id=str(prepared_business_model_change["change_set_id"]),
-          change_hash=str(prepared_business_model_change["change_hash"]),
-          base_vector_hash=str(prepared_business_model_change["base_vector_hash"]),
-          prepared_payload_digest=str(prepared_business_model_change["prepared_payload_digest"]),
-          lifecycle=PreparedBusinessModelLifecycle.PENDING,
-          created_at=request.requested_at.isoformat(),
-          expires_at=(request.expires_at.isoformat() if request.expires_at is not None else None),
-          approval_id=request.approval_id,
-          approval_chain_id=request.approval_chain_id,
-        ),
+      prepared_bm_record = PreparedBusinessModelChange(
+        schema_version="prepared-business-model-change.v1",
+        caller_kind=str(prepared_business_model_change["caller_kind"]),
+        user_scope=str(prepared_business_model_change["user_scope"]),
+        idempotency_locator=str(prepared_business_model_change["idempotency_locator"]),
+        intent_digest=str(prepared_business_model_change["intent_digest"]),
+        prepared_payload=prepared_bytes,
+        change_set_id=str(prepared_business_model_change["change_set_id"]),
+        change_hash=str(prepared_business_model_change["change_hash"]),
+        base_vector_hash=str(prepared_business_model_change["base_vector_hash"]),
+        prepared_payload_digest=str(prepared_business_model_change["prepared_payload_digest"]),
+        lifecycle=PreparedBusinessModelLifecycle.PENDING,
+        created_at=request.requested_at.isoformat(),
+        expires_at=(request.expires_at.isoformat() if request.expires_at is not None else None),
+        approval_id=request.approval_id,
+        approval_chain_id=request.approval_chain_id,
       )
-    else:
-      await store.create(request)
-  elif prepared_authorization_payload is None:
-    await store.create(request)
-  else:
-    create_bound = getattr(store, "create_raw_patch_authorization", None)
-    if not callable(create_bound):
-      raise RuntimeError("approval store cannot persist prepared authorization bytes")
-    await store.create_raw_patch_authorization(
-      request,
-      prepared_payload=prepared_authorization_payload,
+
+  if resumed_parked:
+    decision = PolicyApprovalDecision(
+      outcome="request_user_approval",
+      reason=request.decision_reason or "Resumed parked approval",
     )
+    policy_modified_tool_args = False
+    final_tool_input = tool_input
+  else:
+    raw_args = dict(tool_input)
+    try:
+      decision = await call_policy_safely_fn(policy, request, raw_args, run_context)
+    finally:
+      raw_args.clear()
+      del raw_args
 
-  raw_args = dict(tool_input)
-  try:
-    decision: PolicyApprovalDecision = await call_policy_safely_fn(policy, request, raw_args, run_context)
-  finally:
-    raw_args.clear()
-    del raw_args
-
-  decision = effective_trade_approval_decision_fn(tool_name, request.tool_args_redacted, decision)
-  decision = constrain_approval_decision(request, decision)
-  decision, raw_modified_tool_args = sanitize_approval_decision_projection(
-    decision,
-    sink="approval_decision",
-    boundary=secret_boundary,
-  )
-  policy_modified_tool_args = raw_modified_tool_args is not None
-  request = apply_decision_to_request_fn(request, decision)
-  await store.update_request(request)
-  final_tool_input = (
-    raw_modified_tool_args
-    if raw_modified_tool_args is not None
-    else tool_input
-  )
+    decision = constrain_approval_decision(request, decision)
+    decision, raw_modified_tool_args = sanitize_approval_decision_projection(
+      decision,
+      sink="approval_decision",
+      boundary=secret_boundary,
+    )
+    policy_modified_tool_args = raw_modified_tool_args is not None
+    request = apply_decision_to_request_fn(request, decision)
+    final_tool_input = (
+      raw_modified_tool_args
+      if raw_modified_tool_args is not None
+      else tool_input
+    )
   allow_persistent = allow_persistent and not policy_modified_tool_args
 
   if decision.outcome == "auto_approve":
-    request = await store.transition_state(
-      request.approval_id,
-      "auto_approved",
-      expected_state_version=request.state_version,
+    admitted = await store.admit_ask(
+      request,
+      target_state="auto_approved",
       decider_id=run_context.user_id,
       decider_role=run_context.decider_role,
       decision_reason=decision.reason,
+      prepared_business_model_change=prepared_bm_record,
+      raw_patch_payload=prepared_authorization_payload,
     )
+    if admitted.status == "refused" or admitted.request is None:
+      raise RuntimeError(f"approval admission refused: {admitted.refusal_code}")
+    request = admitted.request
     await policy.on_resolve(request=request)
     return {
-      "approved": True,
+      "approved": request.state == "auto_approved",
       "allow_tool_type": False,
       "request": request,
       "tool_input": final_tool_input,
@@ -635,14 +761,18 @@ async def _run_approval_lifecycle_impl(
     }
 
   if decision.outcome == "auto_deny":
-    request = await store.transition_state(
-      request.approval_id,
-      "auto_denied",
-      expected_state_version=request.state_version,
+    admitted = await store.admit_ask(
+      request,
+      target_state="auto_denied",
       decider_id=run_context.user_id,
       decider_role=run_context.decider_role,
       decision_reason=decision.reason,
+      prepared_business_model_change=prepared_bm_record,
+      raw_patch_payload=prepared_authorization_payload,
     )
+    if admitted.status == "refused" or admitted.request is None:
+      raise RuntimeError(f"approval admission refused: {admitted.refusal_code}")
+    request = admitted.request
     await policy.on_resolve(request=request)
     return {
       "approved": False,
@@ -651,38 +781,24 @@ async def _run_approval_lifecycle_impl(
       "policy_modified_tool_args": policy_modified_tool_args,
     }
 
-  nonce = os_urandom_fn(8).hex()
+  nonce = resumed_nonce or os_urandom_fn(8).hex()
   root_turn = (
     executable_capture.root_turn
     if executable_capture is not None
     else root_turn_admission
   )
   park: ApprovalPark | None = None
-  if executable_capture is not None:
-    if executable_capture.job_id is None or executable_capture.tenant_storage_id is None:
-      logging.getLogger("agent_gateway.approval_capture").warning(
-        "approval_capture_without_job_context | tool_name=%s | tool_call_id=%s"
-        " | missing_job_id=%s | missing_tenant_storage_id=%s",
-        tool_name,
-        tool_call_id,
-        executable_capture.job_id is None,
-        executable_capture.tenant_storage_id is None,
-      )
-    else:
-      # A re-park (a resumed request, or a call id parking again) keeps the
-      # durable binding's identity; the store returns the nonce to publish.
-      nonce = await store.park_executable_binding(
-        approval_id=request.approval_id,
-        job_id=executable_capture.job_id,
-        tool_call_id=tool_call_id,
-        nonce=nonce,
-        tenant_storage_id=executable_capture.tenant_storage_id,
-        tool_name=tool_name,
-        prepared_call=executable_capture.prepared_call,
-        dispatch_context=executable_capture.dispatch_context,
-        credential_generation_ref=executable_capture.credential_generation_ref,
-      )
-      # The bound call's decision reaches it through its Continue hook.
+  expires_at = (
+    utc_now_fn() + timedelta(seconds=decision.expiry_seconds)
+    if decision.expiry_seconds is not None
+    else None
+  )
+  if resumed_parked:
+    if (
+      executable_capture is not None
+      and executable_capture.job_id is not None
+      and executable_capture.tenant_storage_id is not None
+    ):
       park = ApprovalPark(
         job_id=executable_capture.job_id,
         original_tool_call_id=tool_call_id,
@@ -690,25 +806,58 @@ async def _run_approval_lifecycle_impl(
         nonce=nonce,
         root_turn_id=root_turn.turn_id if root_turn is not None else None,
       )
-
-  if root_turn is not None:
-    await admission.link_root_park(
-      store,
-      root_turn,
-      tool_call_id=tool_call_id,
+  else:
+    binding_payload: dict[str, Any] | None = None
+    if executable_capture is not None:
+      if executable_capture.job_id is None or executable_capture.tenant_storage_id is None:
+        logging.getLogger("agent_gateway.approval_capture").warning(
+          "approval_capture_without_job_context | tool_name=%s | tool_call_id=%s"
+          " | missing_job_id=%s | missing_tenant_storage_id=%s",
+          tool_name,
+          tool_call_id,
+          executable_capture.job_id is None,
+          executable_capture.tenant_storage_id is None,
+        )
+      else:
+        binding_payload = {
+          "job_id": executable_capture.job_id,
+          "tenant_storage_id": executable_capture.tenant_storage_id,
+          "tool_call_id": tool_call_id,
+          "tool_name": tool_name,
+          "prepared_call": executable_capture.prepared_call,
+          "dispatch_context": executable_capture.dispatch_context,
+          "credential_generation_ref": executable_capture.credential_generation_ref,
+        }
+    root_turn_payload: dict[str, Any] | None = None
+    if root_turn is not None:
+      root_turn_payload = {
+        "job_id": root_turn.job_id,
+        "turn_id": root_turn.turn_id,
+        "tenant_storage_id": (executable_capture.tenant_storage_id if executable_capture is not None and executable_capture.tenant_storage_id else request.user_id),
+      }
+    admitted = await store.admit_ask(
+      request,
+      target_state="pending_user",
       nonce=nonce,
+      expires_at=expires_at,
+      binding=binding_payload,
+      root_turn=root_turn_payload,
+      prepared_business_model_change=prepared_bm_record,
+      raw_patch_payload=prepared_authorization_payload,
     )
-
-  request = await store.transition_state(
-    request.approval_id,
-    "pending_user",
-    expires_at=(
-      utc_now_fn() + timedelta(seconds=decision.expiry_seconds)
-      if decision.expiry_seconds is not None
-      else None
-    ),
-    expected_state_version=request.state_version,
-  )
+    if admitted.status == "refused" or admitted.request is None:
+      raise RuntimeError(f"approval admission refused: {admitted.refusal_code}")
+    request = admitted.request
+    if admitted.nonce:
+      nonce = admitted.nonce
+    if binding_payload is not None:
+      park = ApprovalPark(
+        job_id=str(binding_payload["job_id"]),
+        original_tool_call_id=tool_call_id,
+        approval_id=request.approval_id,
+        nonce=nonce,
+        root_turn_id=root_turn.turn_id if root_turn is not None else None,
+      )
   enqueue_notification = getattr(store, "enqueue_pending_approval_notification", None)
   if enqueue_notification is not None:
     try:
@@ -726,7 +875,10 @@ async def _run_approval_lifecycle_impl(
     decision,
     nonce=nonce,
     resolved_qualifier=qualifier,
-    allow_persistent=(allow_persistent and request.approval_constraint == "standard"),
+    allow_persistent=(
+      allow_persistent
+      and approval_constraint_permits_grant_or_reuse(request.approval_constraint)
+    ),
     batch_admission=batch_admission,
     park=park,
   )
@@ -738,7 +890,7 @@ async def _run_approval_lifecycle_impl(
     "approved": executable,
     "allow_tool_type": (
       executable
-      and request.approval_constraint == "standard"
+      and approval_constraint_permits_grant_or_reuse(request.approval_constraint)
       and approval_reuse_scope_authorized(request)
       and bool(approval.get("allow_tool_type"))
     ),
@@ -775,6 +927,7 @@ async def await_user_approval_via_pending_tools(
   approval_queue: asyncio.Queue = asyncio.Queue(maxsize=1)
   pending_entry = {
     "approval_id": request.approval_id,
+    "tool_call_id": request.tool_call_id,
     "nonce": nonce,
     "requested_at": int(time.time()),
     "status": "approval_pending",
@@ -782,16 +935,26 @@ async def await_user_approval_via_pending_tools(
     "resolved_qualifier": resolved_qualifier,
     "durable_approval": park is not None,
   }
+  current_turn = admission.current_root_turn(session)
+  resolved_root_turn_id = (
+    park.root_turn_id
+    if park is not None and park.root_turn_id is not None
+    else (current_turn.turn_id if current_turn is not None else None)
+  )
+  if resolved_root_turn_id is not None:
+    pending_entry["root_turn_id"] = resolved_root_turn_id
   planned_change = request.tool_args_redacted.get("planned_change")
-  if isinstance(planned_change, dict):
+  if request.tool_args_redacted.get(_redaction.PLANNED_CHANGE_TRUSTED_KEY) is True and isinstance(
+    planned_change, dict
+  ):
     # Control-plane stage harnesses need only the trusted plan projection. Do
     # not duplicate the agent-authored judgment (which can be very large) into
     # the live pending-tool registry.
     pending_entry["planned_change"] = deepcopy(planned_change)
   if batch_admission is not None:
     pending_entry["stage_run_seq"] = require_batch_stage_run_seq(session)
-  session.pending_tools[request.tool_call_id] = pending_entry
-  session.approval_queues[request.tool_call_id] = approval_queue
+  session.pending_tools[request.approval_id] = pending_entry
+  session.approval_queues[request.approval_id] = approval_queue
   try:
     if batch_admission is not None:
       batch_admission.publish_pending()
@@ -825,8 +988,8 @@ async def await_user_approval_via_pending_tools(
       raise park
     return await approval_queue.get()
   finally:
-    session.pending_tools.pop(request.tool_call_id, None)
-    session.approval_queues.pop(request.tool_call_id, None)
+    session.pending_tools.pop(request.approval_id, None)
+    session.approval_queues.pop(request.approval_id, None)
 
 
 def build_tool_approval_request_event(
@@ -836,6 +999,7 @@ def build_tool_approval_request_event(
   resolved_qualifier: str,
   reason: str | None,
   allow_persistent_approval: bool,
+  ts: float | None = None,
 ) -> dict[str, Any]:
   """The ask a parked or waiting call publishes to its live and durable logs."""
   return {
@@ -848,7 +1012,7 @@ def build_tool_approval_request_event(
     "resolved_qualifier": resolved_qualifier,
     "reason": reason,
     "allow_persistent_approval": allow_persistent_approval,
-    "ts": time.time(),
+    "ts": time.time() if ts is None else ts,
   }
 
 
@@ -856,7 +1020,6 @@ def redact_for_approval_request(
   tool_name: str,
   tool_input: dict[str, Any],
   *,
-  event_log: Any | None,
   enrich_trade_approval_args_fn: Any = enrich_trade_approval_args,
 ) -> tuple[dict[str, Any], str]:
   secret = _redaction.get_audit_hmac_secret()
@@ -868,7 +1031,7 @@ def redact_for_approval_request(
     key_id=key_id,
     redaction_scope="fresh_raw",
   )
-  redacted = enrich_trade_approval_args_fn(tool_name, redacted, event_log=event_log)
+  redacted = enrich_trade_approval_args_fn(tool_name, redacted)
   args_hash = hash_approval_arguments(tool_input)
   return redacted, args_hash
 
@@ -881,16 +1044,6 @@ def hash_approval_arguments(tool_input: dict[str, Any]) -> str:
     deployment_secret=secret,
     key_id=key_id,
   )
-
-
-def approval_transport_input(
-  tool_name: str,
-  tool_input: dict[str, Any],
-  *,
-  event_log: Any | None,
-  enrich_trade_approval_args_fn: Any = enrich_trade_approval_args,
-) -> dict[str, Any]:
-  return enrich_trade_approval_args_fn(tool_name, dict(tool_input), event_log=event_log)
 
 
 def resolve_run_context(
@@ -929,20 +1082,29 @@ def resolve_tool_class(
   )
 
 
-def effective_trade_approval_decision(
-  tool_name: str,
-  tool_args_redacted: dict[str, Any],
-  decision: PolicyApprovalDecision,
-  *,
-  effective_trade_approval_expiry_seconds_fn: Any = effective_trade_approval_expiry_seconds,
-  utc_now_fn: Any = utc_now,
-) -> PolicyApprovalDecision:
-  expiry_seconds = effective_trade_approval_expiry_seconds_fn(
-    tool_name,
-    tool_args_redacted,
-    requested_expiry_seconds=decision.expiry_seconds,
-    now=utc_now_fn(),
-  )
-  if expiry_seconds == decision.expiry_seconds:
-    return decision
-  return replace(decision, expiry_seconds=expiry_seconds)
+def approved_call_executor(
+  dispatcher: Any,
+  approved_call: Any,
+) -> Any:
+  """Select the single approved-binding executor for ``dispatcher``'s admitted route."""
+
+  route = getattr(dispatcher, "_approval_route", None)
+  if isinstance(route, ParentDelegatedApprovalRoute):
+    session = route.session
+    continuation = getattr(session, "_autonomous_approval_continuation", None)
+    if (
+      isinstance(continuation, Mapping)
+      and not getattr(session, "_autonomous_approval_continuation_consumed", False)
+      and continuation.get("approval_id") == approved_call.approval_id
+      and continuation.get("job_id") == approved_call.job_id
+      and continuation.get("tool_call_id") == approved_call.tool_call_id
+      and continuation.get("nonce") == approved_call.nonce
+    ):
+      claim_token = getattr(session, "autonomous_approval_claim_token", None)
+      setattr(session, "_autonomous_approval_continuation_consumed", True)
+      session.autonomous_approval_claim_token = None
+      return dispatcher.parent_decided_executor(
+        continuation,
+        claim_token=claim_token,
+      )
+  return dispatcher

@@ -1,5 +1,8 @@
 from agent_gateway.registry_scope import RegistryScope
 from gateway_test_support.run_context_test_support import run_context_for_test
+from functools import partial
+from agent.autonomous.launch_admission import answer_tool_question
+from api.product_tool_registration import product_tool_registration_composition
 # ruff: noqa: E402
 
 from gateway_test_support.autonomous_launch_test_support import TEST_CAPABILITY_BIND
@@ -481,7 +484,7 @@ def test_task_registry_rehydrates_acceptance_for_terminal_replay() -> None:
       "error": None,
       "_durable_seq": 3,
     },
-  ])
+  ], complete=False)
   entry = registry.get("bg_3")
   assert entry is not None
   assert entry.delivered_messages == {"toolu-replay"}
@@ -529,7 +532,7 @@ def test_replayed_parked_job_accepts_a_new_message() -> None:
     **correlation,
     "metadata": {**correlation, "task_type": "background"},
     "_durable_seq": 1,
-  }])
+  }], complete=False)
   entry = registry.get("bg_3")
   assert entry is not None
   assert entry.state is TaskState.PARKED
@@ -563,7 +566,7 @@ def test_message_from_a_rehydrated_runner_replays_with_the_registration_task_typ
     "_durable_seq": 1,
   }
   rehydrated = _root_registry()
-  rehydrated.load_from_events([dict(registration)])
+  rehydrated.load_from_events([dict(registration)], complete=False)
   runner = _DurableRegistryRunner(rehydrated)
   handler = make_send_message_handler([runner], caller=_root_caller)
 
@@ -574,7 +577,7 @@ def test_message_from_a_rehydrated_runner_replays_with_the_registration_task_typ
   [sent] = runner.events
   assert sent["task_type"] == "background"
   replayed = _root_registry()
-  replayed.load_from_events([dict(registration), {**sent, "_durable_seq": 2}])
+  replayed.load_from_events([dict(registration), {**sent, "_durable_seq": 2}], complete=False)
   entry = replayed.get("bg_3")
   assert entry is not None
   assert entry.task_type == "background_agent"
@@ -626,7 +629,7 @@ def test_task_registry_rejects_duplicate_durable_message_identity() -> None:
     },
   ]
   with pytest.raises(ValueError, match="duplicate durable parent-message"):
-    registry.load_from_events(events)
+    registry.load_from_events(events, complete=False)
 
 
 @pytest.mark.parametrize(
@@ -679,7 +682,7 @@ def test_task_registry_rejects_parent_message_authority_mismatch(
   ]
 
   with pytest.raises(ValueError, match="invalid durable parent-message"):
-    _root_registry().load_from_events(events)
+    _root_registry().load_from_events(events, complete=False)
 
 
 @pytest.mark.parametrize(
@@ -741,7 +744,7 @@ def test_task_registry_rejects_ambiguous_parent_message_lifecycle(
     events = [registration, sent, completion, duplicate]
 
   with pytest.raises(ValueError, match="ambiguous|invalid"):
-    _root_registry().load_from_events(events)
+    _root_registry().load_from_events(events, complete=False)
 
 
 def test_task_registry_rejects_parent_message_after_completion() -> None:
@@ -788,7 +791,7 @@ def test_task_registry_rejects_parent_message_after_completion() -> None:
   ]
 
   with pytest.raises(ValueError, match="invalid durable parent-message"):
-    _root_registry().load_from_events(events)
+    _root_registry().load_from_events(events, complete=False)
 
 
 def test_make_send_message_handler_updates_delivered_messages_after_successful_put() -> None:
@@ -1092,6 +1095,7 @@ def test_run_drains_message_inbox_and_injects_parent_messages_between_turns() ->
         "- id=msg-1: Focus on regressions\n"
         "- id=msg-2: Skip polish"
       ),
+      "origin": "runner",
     }
     assert seen_messages[1][1]["role"] == "assistant"
     assert inbox.empty()
@@ -1159,6 +1163,7 @@ def test_message_accepted_during_the_final_turn_is_delivered_before_finishing() 
     assert seen_messages[1][-1] == {
       "role": "user",
       "content": "Operator update for this task:\n- id=msg-late: Tell your sibling",
+      "origin": "runner",
     }
     assert inbox.empty()
 
@@ -1292,6 +1297,7 @@ def test_send_message_persists_event_and_child_sees_parent_message_envelope(tmp_
         "Operator update for this task:\n"
         "- id=msg-live: Focus on regressions"
       ),
+      "origin": "runner",
     }
     consumed_entries, _ = await log.query(
       event_types={"parent_message_consumed"},
@@ -1781,7 +1787,7 @@ Send the filing evidence to the parent, then return a short conclusion.
         session_id=parent_session.session_id,
         role=parent_session.role,
         get_tool_definitions=lambda: definitions,
-        run_context=run_context_for_test(registry_scope=RegistryScope('run', 'test-run', '/tmp/test-store')),
+        run_context=run_context_for_test(profile_name="analyst", registry_scope=RegistryScope('run', 'test-run', '/tmp/test-store')),
       )
       root_runner = AgentRunner(
         event_log=event_log,
@@ -1828,6 +1834,7 @@ Send the filing evidence to the parent, then return a short conclusion.
     }
     spawn_handler = make_run_agent_handler(
       [runner],
+      tool_answerer=partial(answer_tool_question, catalog=product_tool_registration_composition().catalog, claim_signing_authority=None, storage_root=None, commercial_work_start=None),
       parent_session=parent_session,
       skill_loader=loader,
       mcp_client=_NullMcpClient(),
@@ -2175,3 +2182,58 @@ def test_evidence_messages_render_with_sender_provenance() -> None:
 
   assert "Operator update for this task:\n- id=m1: Stop early" in rendered
   assert f"- id=m2 from=bg_1 handles={_CITED}: Margin is 31%" in rendered
+
+
+def test_send_message_handles_long_messages_via_inline_extension_spill_and_compaction(
+  tmp_path: Path,
+) -> None:
+  from agent_gateway.sub_agent_messages import (
+    PARENT_MESSAGE_MAX_CHARS,
+    PARENT_MESSAGE_SPILL_THRESHOLD_CHARS,
+    enqueue_parent_message,
+  )
+
+  registry = _root_registry()
+  entry = registry.register("background_agent", agent_name="writer")
+  registry.transition(entry.task_id, TaskState.RUNNING)
+  runner = _RegistryRunner(registry)
+
+  # 1. >12,000 chars without spill target succeeds inline up to 64,000 chars.
+  medium_body = "A" * (PARENT_MESSAGE_SPILL_THRESHOLD_CHARS + 5_000)
+  res1, err1 = _run(
+    enqueue_parent_message(runner, task_id=entry.task_id, message=medium_body, message_id="msg-med")
+  )
+  assert err1 is None
+  assert res1 is not None and res1["status"] == "queued"
+  delivered1 = entry.message_inbox.get_nowait()
+  assert delivered1.text == medium_body
+
+  # 2. >12,000 chars with spill_dir spills full body and delivers compact head+tail notice.
+  res2, err2 = _run(
+    enqueue_parent_message(
+      runner,
+      task_id=entry.task_id,
+      message=medium_body,
+      message_id="msg-spilled",
+      spill_dir=tmp_path,
+    )
+  )
+  assert err2 is None
+  assert res2 is not None and res2.get("spilled") is True and "spill_path" in res2
+  assert Path(res2["spill_path"]).read_text(encoding="utf-8") == medium_body
+  delivered2 = entry.message_inbox.get_nowait()
+  assert "[parent message spilled:" in delivered2.text
+  assert len(delivered2.text) <= PARENT_MESSAGE_SPILL_THRESHOLD_CHARS
+
+  # 3. >64,000 chars without spill target compacts head+tail with explicit notice instead of failing.
+  huge_body = "HEAD-" + ("X" * (PARENT_MESSAGE_MAX_CHARS + 10_000)) + "-TAIL"
+  res3, err3 = _run(
+    enqueue_parent_message(runner, task_id=entry.task_id, message=huge_body, message_id="msg-huge")
+  )
+  assert err3 is None
+  assert res3 is not None and res3.get("compacted") is True
+  delivered3 = entry.message_inbox.get_nowait()
+  assert delivered3.text.startswith("HEAD-")
+  assert delivered3.text.endswith("-TAIL")
+  assert "[parent message compacted:" in delivered3.text
+  assert len(delivered3.text) <= PARENT_MESSAGE_MAX_CHARS

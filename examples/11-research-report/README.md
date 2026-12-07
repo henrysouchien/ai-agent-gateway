@@ -53,7 +53,8 @@ curl -N http://127.0.0.1:8011/api/chat \
 
 ## What It Shows
 
-- A complete project config loaded by `agent run`
+- A complete project config loaded by `agent run`, including the zero-argument
+  `research_report_tools:create_tool_answerer` factory declared by `tool_answerer`
 - A source pack that works without external web access
 - Multiple callable skills under one project
 - Persistent skill state for remembering the last report topic

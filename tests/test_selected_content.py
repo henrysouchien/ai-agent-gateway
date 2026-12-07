@@ -117,14 +117,19 @@ def test_replay_and_admission_fail_closed_on_conflict_and_limits() -> None:
     admit_selected_content_bindings({}, bindings)
   assert exc_info.value.code == "selected_content_binding_limit"
 
+  from agent_gateway.selected_content import SELECTED_CONTENT_SESSION_MAX_BYTES
+
+  half = SELECTED_CONTENT_SESSION_MAX_BYTES // 2
   oversized = (
-    _sized_binding("selection_aaaaaaaaaaaaaaaaaaaaaaaa", 16 * 1024 * 1024),
-    _sized_binding("selection_bbbbbbbbbbbbbbbbbbbbbbbb", 16 * 1024 * 1024 + 1),
+    _sized_binding("selection_aaaaaaaaaaaaaaaaaaaaaaaa", half),
+    _sized_binding(
+      "selection_bbbbbbbbbbbbbbbbbbbbbbbb",
+      SELECTED_CONTENT_SESSION_MAX_BYTES - half + 1,
+    ),
   )
   with pytest.raises(SelectedContentError) as byte_exc:
     admit_selected_content_bindings({}, oversized)
   assert byte_exc.value.code == "selected_content_byte_limit"
-
 
 def test_binding_rejects_any_other_content_contract() -> None:
   valid = _binding("selection_0123456789abcdef01234567")

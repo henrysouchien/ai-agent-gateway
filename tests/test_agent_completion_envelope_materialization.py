@@ -862,6 +862,49 @@ def test_envelope_carries_the_child_evidence_projection_when_the_child_read() ->
   assert AgentCompletionEnvelope.model_validate(payload) == envelope
 
 
+def test_a_completion_notice_counts_the_child_observed_sources_instead_of_listing_them() -> None:
+  # The foreground return keeps these records from the model; a notice that
+  # carried them was mostly records (31k characters for one finished child).
+  text = "Exact result"
+  result_payload = _task_result(text).model_dump(mode="json")
+  result_payload["evidence"] = EvidenceObservation(
+    observed_sources=(
+      ObservedSourceEvidenceRef(
+        source_kind="filing",
+        document_id="edgar:0000789019-26-000012",
+        produced_by_tool="filings_read",
+        source_url="https://www.sec.gov/Archives/msft-10k.htm",
+      ),
+    ),
+    tools_used=("filings_read",),
+  ).model_dump(mode="json")
+  result = TaskResult.model_validate(result_payload)
+  envelope = build_agent_completion_envelope(
+    result,
+    policy=ordinary_parent_result_policy(result),
+    terminal_narrative_reader=lambda _result: text,
+    read_grant_factory=_read_grant,
+  )
+
+  notification = agent_completion_notification(
+    SimpleNamespace(
+      task_id="bg-1", agent_name="explore", notification_generation=1,
+      metadata={}, admitted_task=None,
+    ),
+    envelope,
+    timestamp=123.5,
+  )
+
+  assert notification.payload["child_evidence"] == {
+    "evidence_tools": ["filings_read"],
+    "observed_source_count": 1,
+  }
+  assert "edgar:0000789019-26-000012" not in notification.format_xml()
+  # What the parent reads the result with is still there, and the envelope keeps its records.
+  assert notification.payload["parent_materialization"] == envelope.model_dump(mode="json")["parent_materialization"]
+  assert envelope.child_evidence is not None and len(envelope.child_evidence.observed_sources) == 1
+
+
 def test_child_evidence_projection_must_record_an_observation() -> None:
   with pytest.raises(ValidationError, match="must record an observation"):
     ChildEvidenceProjection()
@@ -1121,3 +1164,40 @@ def test_mark_result_content_read_refuses_inline_materialization() -> None:
     entry.task_id, content_id=content_id
   ) is False
   assert entry.result_content_read is False
+
+
+def test_build_agent_completion_envelope_demotes_to_handle_when_full_envelope_exceeds_transport_bound(
+  monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  import agent_gateway.runner_background_tasks as rbt
+
+  # Narrative fits under DEFAULT_PARENT_RESULT_MAX_INLINE_BYTES (20 KB),
+  # but combined with child_evidence it exceeds TASK_NOTIFICATION_INLINE_PAYLOAD_MAX_BYTES (32 KB).
+  text = "A" * 19_000
+  result = _task_result(text)
+  large_evidence = {
+    "evidence_tools": [f"tool-{'x' * 110}-{i}" for i in range(120)],
+  }
+  monkeypatch.setattr(rbt, "build_child_evidence_projection", lambda _r: large_evidence)
+
+  envelope = build_agent_completion_envelope(
+    result,
+    policy=ordinary_parent_result_policy(result),
+    terminal_narrative_reader=lambda _result: text,
+    read_grant_factory=_read_grant,
+  )
+  assert envelope.parent_materialization is not None
+  assert envelope.parent_materialization.kind == "result_handle"
+
+  notification = agent_completion_notification(
+    SimpleNamespace(
+      task_id="bg-oversize",
+      agent_name="diligence-child",
+      notification_generation=1,
+      metadata={},
+    ),
+    envelope,
+    timestamp=1.0,
+  )
+  _, omission = notification.inline_payload()
+  assert omission is None

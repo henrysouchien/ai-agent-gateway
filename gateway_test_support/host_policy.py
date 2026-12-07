@@ -21,6 +21,7 @@ def owner_session_host_policy():
     get_server_for_policy_tool=lambda _tool_name: None,
     get_tool_class=None,
     get_local_tool_registration_effect=lambda _tool_name: None,
+    get_tool_registration_approval_mode=lambda _tool_name, *, runtime_server=None: None,
   )
   previous = load_server_policy_module()
   configure_server_policy(policy)

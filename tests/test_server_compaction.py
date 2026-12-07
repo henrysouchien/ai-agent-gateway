@@ -58,6 +58,7 @@ from hank_model_transport.providers import installed_adapter_providers
 from agent_gateway.mcp_client import McpClientManager
 from hank_model_transport.providers.base import truncate_to_last_compaction
 from agent_gateway.context_builder import SessionContextBuilder
+from agent_gateway.provider_summarize import ProviderSummarizeResult
 from agent_gateway.server_compaction import (
   CONTINUATION_NUDGE,
   MIN_COMPACT_GAIN_TOKENS,
@@ -316,7 +317,7 @@ class _PortableRunnerProvider(_SummaryProvider):
     is_summary = bool(
       messages
       and messages[-1].get("role") == "user"
-      and "The <summary> content is the only text" in str(messages[-1].get("content") or "")
+      and server_compaction.DEFAULT_SERVER_COMPACTION_INSTRUCTIONS.splitlines()[-1] in str(messages[-1].get("content") or "")
     )
     request["kind"] = "summary" if is_summary else "main"
     if is_summary:
@@ -401,7 +402,7 @@ class _AnthropicRunnerProvider(AnthropicProvider):
     is_summary = bool(
       messages
       and messages[-1].get("role") == "user"
-      and "The <summary> content is the only text" in str(messages[-1].get("content") or "")
+      and server_compaction.DEFAULT_SERVER_COMPACTION_INSTRUCTIONS.splitlines()[-1] in str(messages[-1].get("content") or "")
     )
     request["kind"] = "summary" if is_summary else "main"
     self.requests.append(request)
@@ -764,19 +765,19 @@ def test_portable_summary_inherits_packaged_parent_execution_whole(
 
   async def _summarize(**kwargs: Any):
     calls.append(kwargs)
-    return SimpleNamespace(text=LONG_SUMMARY, usage={"input_tokens": 17}, saw_tool_use=False)
+    return ProviderSummarizeResult(text=LONG_SUMMARY, usage={"input_tokens": 17})
 
   monkeypatch.setattr(server_compaction, "provider_summarize", _summarize)
   monkeypatch.setattr(server_compaction, "RENDER_CHAR_BUDGET", 0 if rendered else 100_000)
   original_bind = parent.bind.to_json()
-  summary, usage = _run(summarize_messages(
+  summary, usages = _run(summarize_messages(
     [{"role": "user", "content": "Preserve the approved implementation."}],
     "Summarize exactly.",
     capability_execution=parent,
   ))
 
   assert summary == ANCHOR_SUMMARY
-  assert usage == {"input_tokens": 17}
+  assert usages == [{"input_tokens": 17}]
   assert len(calls) == 1
   compact = calls[0]["capability_execution"]
   assert compact.bind.to_json() == {
@@ -842,7 +843,7 @@ def test_portable_summary_shares_fallback_progress_with_parent(
       ),
       previous=None, reason="usage_limit", reset_at=None,
     )
-    return SimpleNamespace(text=LONG_SUMMARY, usage={}, saw_tool_use=False)
+    return ProviderSummarizeResult(text=LONG_SUMMARY, usage={})
 
   monkeypatch.setattr(server_compaction, "provider_summarize", _summarize)
   monkeypatch.setattr(server_compaction, "RENDER_CHAR_BUDGET", 0 if rendered else 100_000)
@@ -903,7 +904,7 @@ def test_server_compaction_summarize_params(monkeypatch: pytest.MonkeyPatch) -> 
   provider = _SummaryProvider()
   messages = [{"role": "user", "content": "hello"}]
 
-  summary, usage = _run(
+  summary, (usage,) = _run(
     summarize_messages(
       messages,
       "Summarize exactly.",
@@ -976,6 +977,53 @@ def test_server_compaction_rendered_summary_preserves_bound_effort(
     "Preserve their child/tool-result provenance"
     in provider.requests[-1]["system_prompt"]
   )
+
+
+def test_server_compaction_raw_tool_use_retries_rendered_without_tools() -> None:
+  class _ToolUseThenTextProvider(_SummaryProvider):
+    supports_tool_choice_none = True
+
+    async def stream(self, client: Any, params: dict[str, Any]):
+      self.summary_tool_use = len(self.requests) == 1
+      async for event in super().stream(client, params):
+        yield event
+
+  provider = _ToolUseThenTextProvider()
+  summary, usages = _run(
+    summarize_messages(
+      [
+        {"role": "user", "content": "Analyze PCTY."},
+        {
+          "role": "assistant",
+          "content": [{"type": "tool_use", "id": "tu_1", "name": "lookup", "input": {"ticker": "PCTY"}}],
+        },
+        {
+          "role": "user",
+          "content": [{"type": "tool_result", "tool_use_id": "tu_1", "content": "{\"ok\": true}"}],
+        },
+      ],
+      "Summarize exactly.",
+      capability_execution=stub_bound_capability_execution(
+        provider=provider,
+        model="model",
+        effort="medium",
+        auth_config={"api_key": "test", "max_tokens": 512},
+      ),
+      tools=[{"name": "lookup", "description": "Lookup", "input_schema": {"type": "object"}}],
+    )
+  )
+
+  assert len(provider.requests) == 2
+  assert provider.requests[0]["tools"] == [
+    {"name": "lookup", "description": "Lookup", "input_schema": {"type": "object"}}
+  ]
+  assert provider.requests[0]["kwargs"].get("tool_choice") == "none"
+  assert provider.requests[1]["tools"] == []
+  assert "tool_choice" not in provider.requests[1]["kwargs"]
+  assert len(provider.requests[1]["messages"]) == 1
+  assert provider.requests[1]["messages"][0]["role"] == "user"
+  assert len(usages) == 2
+  assert ANCHOR_SUMMARY in summary
 
 
 def test_server_compaction_summary_effort_uses_registry_ceiling_not_credential_max_tokens(
@@ -1112,6 +1160,97 @@ def test_runner_turn_completes_when_the_compaction_summary_is_empty() -> None:
   assert not any(event.get("type") == "compaction" for event in events)
   assert any(event.get("type") == "tool_call_complete" for event in events)
   assert any(event.get("type") == "turn_complete" for event in events)
+
+
+_THESIS_REQUEST = "Write the thesis for MSCI."
+
+
+def _thesis_history() -> list[dict[str, Any]]:
+  return [
+    {"role": "user", "content": f"{_THESIS_REQUEST}\n\n## Current Session Context\n```json\n{{}}\n```"},
+    {"role": "assistant", "content": [
+      {"type": "tool_use", "id": "call_skill", "name": "invoke_skill", "input": {"skill_name": "thesis-consultation"}},
+    ]},
+    {"role": "user", "content": [
+      {"type": "tool_result", "tool_use_id": "call_skill", "content": json.dumps({"content": "## Iron Law\nName the differentiated view."})},
+    ]},
+  ]
+
+
+def _compact_from_second_request(monkeypatch: pytest.MonkeyPatch) -> None:
+  # The live shape (sess_648301f6, turn 8): compaction falls mid-turn, after a
+  # tool call whose result the model has not yet seen stays as the verbatim tail.
+  monkeypatch.setattr(
+    server_compaction, "should_portable_compact",
+    lambda **kwargs: (kwargs["turn_count"] >= 2, "test_trigger"),
+  )
+
+
+def test_runner_request_after_compaction_continues_the_task_from_the_summary(monkeypatch) -> None:
+  _compact_from_second_request(monkeypatch)
+  answer = "MSCI thesis: the differentiated view is subscription run-rate compounding."
+  provider = _PortableRunnerProvider(main_turns=[_tool_turn(), _text_turn(answer)])
+
+  event_log = _run_runner(provider, messages=_thesis_history(), effort="medium")
+
+  assert provider.summary_requests == 1
+  assert len(provider.main_requests) == 2
+  request = provider.main_requests[1]
+  request_text = str(request)
+  # The summary is context, the person's request rides in it, and the nudge to
+  # continue follows it, ahead of the verbatim tail.
+  assert request[0]["role"] == "assistant"
+  anchor_text = request[0]["content"][0]["text"]
+  assert anchor_text.startswith("[Summary of the earlier conversation]\n")
+  assert f"Root deliverable: {_THESIS_REQUEST}" in anchor_text
+  assert ANCHOR_SUMMARY in anchor_text
+  assert request[1]["role"] == "user"
+  assert CONTINUATION_NUDGE in str(request[1]["content"])
+  assert request[2]["role"] == "assistant"
+  assert request[2]["content"][0]["id"] == "tool-1"
+  assert request[3]["content"][0]["tool_use_id"] == "tool-1"
+  # No summarising instruction or summary frame reaches the turn's request.
+  assert "You are compacting" not in request_text
+  assert "<summary>" not in request_text
+
+  events = [entry.event for entry in event_log.entries]
+  assert "".join(str(event.get("text") or "") for event in events if event.get("type") == "text_delta") == answer
+  assert next(event for event in events if event.get("type") == "stream_complete")["terminal_disposition"] == "completed"
+  assert not any(event.get("type") == "error" for event in events)
+
+
+def test_runner_summary_reply_after_compaction_is_not_the_answer(monkeypatch) -> None:
+  _compact_from_second_request(monkeypatch)
+  summary_reply = (
+    f"<summary>\n{_THESIS_REQUEST}\n\n## State\n- Root deliverable: {_THESIS_REQUEST}\n\n"
+    "## Facts in hand\n- run rate\n\n## Open threads\n- none\n</summary>"
+  )
+  provider = _PortableRunnerProvider(main_turns=[_tool_turn(), _text_turn(summary_reply)])
+
+  event_log = _run_runner(provider, messages=_thesis_history(), effort="medium")
+
+  events = [entry.event for entry in event_log.entries]
+  assert any(event.get("type") == "compaction" for event in events)
+  errors = [event for event in events if event.get("type") == "error"]
+  assert [event["error"] for event in errors] == [server_compaction.COMPACTION_SUMMARY_ANSWER_ERROR]
+  assert not any(event.get("type") == "stream_complete" for event in events)
+  # Ended once, never re-asked.
+  assert len(provider.main_requests) == 2
+  assert provider.main_turns == []
+
+
+@pytest.mark.parametrize(
+  ("text", "expected"),
+  [
+    ("<summary>\nWrite the thesis for MSCI.\n## State", True),
+    ("  <analysis>scratch</analysis>\n<SUMMARY>body</SUMMARY>", True),
+    ("MSCI thesis: the <summary> tag is not the answer's start.", False),
+    ("", False),
+  ],
+  ids=["summary-document", "analysis-then-summary", "answer-mentioning-tag", "empty"],
+)
+def test_is_compaction_summary_answer(text: str, expected: bool) -> None:
+  assert server_compaction.is_compaction_summary_answer(text) is expected
 
 
 def test_runner_haiku_uses_portable_compaction_without_native_payload() -> None:
@@ -1545,7 +1684,7 @@ def test_portable_compaction_hands_the_full_session_id_to_the_summary_call(
 
   async def _summarize(**kwargs: Any):
     calls.append(kwargs)
-    return SimpleNamespace(text=LONG_SUMMARY, usage={"input_tokens": 17}, saw_tool_use=False)
+    return ProviderSummarizeResult(text=LONG_SUMMARY, usage={"input_tokens": 17})
 
   monkeypatch.setattr(server_compaction, "provider_summarize", _summarize)
   messages = [{"role": "user", "content": LONG_INPUT}, {"role": "assistant", "content": "ok"}]
@@ -1707,7 +1846,8 @@ def test_unsummarizable_pending_work_is_never_acknowledged_or_discarded(
     assert result.messages == with_prefix
   else:
     assert result.applied
-    assert result.messages[1:] == messages
+    assert result.messages[1] == {"role": "user", "content": CONTINUATION_NUDGE}
+    assert result.messages[2:] == messages
   assert pending == {"a"}
 
 
@@ -1844,18 +1984,191 @@ class _ThinkingOnlyProvider(_SummaryProvider):
     yield StreamEvent(type="message_end", stop_reason="max_tokens")
 
 
-def test_summary_falls_back_to_thinking_when_the_model_never_writes_enough_text() -> None:
-  thinking = LONG_SUMMARY * 2
-  provider = _ThinkingOnlyProvider(thinking=thinking, text="<summary>")
+def test_summarizer_reasoning_is_never_the_summary(monkeypatch) -> None:
+  # sess_648301f6 (2026-11-18): a reasoning summarizer spent SUMMARY_MAX_TOKENS
+  # thinking about the instruction and wrote only an opener; its reasoning
+  # became the anchor, and the next request answered it with a summary.
+  monkeypatch.setattr(server_compaction, "MIN_COMPACT_GAIN_TOKENS", 1)
   messages = [{"role": "user", "content": LONG_INPUT}, {"role": "assistant", "content": "ok"}]
+  reasoning = (
+    "Write the durable summary inside <summary>...</summary>. Must preserve the root deliverable "
+    "on the first line. System constraints: no tools, return text only. Summary only. "
+    + "Catalogue the tool results and their source markers. " * 6
+    + "We can write:\n<summary>\nWrite the thesis for MSCI.\n\nRoot deliverable: ...\n...\n</summary>\n"
+  )
+  for thinking in (reasoning, LONG_SUMMARY * 2):
+    provider = _ThinkingOnlyProvider(thinking=thinking, text="<summary>")
+    result = _run(maybe_compact_current_messages(
+      messages, None,
+      capability_execution=stub_bound_capability_execution(provider=provider, model="model", effort="high"),
+      trigger=1,
+      est_total_tokens=100_000,
+    ))
+    assert not result.applied
+    assert result.reason == "summary_too_short"
+    assert result.messages == messages
+    (usage,) = result.summarize_usages
+    assert usage["output_tokens"] == SUMMARY_MAX_TOKENS
+    # This model's output ceiling is SUMMARY_MAX_TOKENS: no room for a reasoning allowance.
+    assert len(provider.requests) == 1
 
-  summary, usage = _run(summarize_messages(
+
+class _ScriptedReasoningProvider(_SummaryProvider):
+  """One scripted reply per request; reasoning shares the output limit, as on Ollama Cloud."""
+
+  def __init__(self, *, replies: list[tuple[str, str, str]], max_output_tokens: int) -> None:
+    super().__init__()
+    self.replies = replies
+    self.max_output_tokens = max_output_tokens
+
+  def get_model_info(self, model: str) -> ModelInfo:
+    return replace(super().get_model_info(model), max_output_tokens=self.max_output_tokens)
+
+  async def stream(self, client: Any, params: dict[str, Any]):
+    _ = client
+    thinking, text, stop_reason = self.replies[len(self.requests) - 1]
+    yield StreamEvent(type="message_start", input_tokens=31, cache_read_tokens=2)
+    if thinking:
+      yield StreamEvent(type="thinking_delta", thinking_text=thinking)
+      yield StreamEvent(type="thinking_end", raw_block={"type": "thinking", "thinking": thinking})
+    if text:
+      yield StreamEvent(type="text_delta", text=text)
+      yield StreamEvent(type="text_end", raw_block={"type": "text", "text": text})
+    output = params["max_tokens"] if stop_reason == "max_tokens" else 700
+    yield StreamEvent(type="usage_update", output_tokens=output)
+    yield StreamEvent(type="message_end", stop_reason=stop_reason)
+
+
+def _compact_with(provider: _SummaryProvider, monkeypatch, *, kernel_locals: dict[str, Any] | None = None) -> Any:
+  monkeypatch.setattr(server_compaction, "MIN_COMPACT_GAIN_TOKENS", 1)
+  messages = [{"role": "user", "content": LONG_INPUT}, {"role": "assistant", "content": "ok"}]
+  return _run(maybe_compact_current_messages(
     messages, None,
     capability_execution=stub_bound_capability_execution(provider=provider, model="model", effort="high"),
+    trigger=1,
+    est_total_tokens=100_000,
+    kernel_locals=kernel_locals,
   ))
 
-  assert summary == thinking.strip()
+
+def test_summarizer_that_reasoned_to_its_limit_retries_once_with_a_reasoning_allowance(monkeypatch) -> None:
+  # sess_648301f6 seq 86: the summariser spent all 8,192 output tokens reasoning
+  # (Ollama Cloud counts reasoning against max_tokens) and compaction was skipped.
+  provider = _ScriptedReasoningProvider(
+    replies=[
+      ("Plan the summary. " * 50, "<summary>", "max_tokens"),
+      ("Plan the summary. " * 50, f"<summary>{LONG_SUMMARY}</summary>", "end_turn"),
+    ],
+    max_output_tokens=65_536,
+  )
+
+  result = _compact_with(provider, monkeypatch)
+
+  assert result.applied
+  assert ANCHOR_SUMMARY in str(result.anchor_block)
+  retry_limit = SUMMARY_MAX_TOKENS + server_compaction.SUMMARY_REASONING_ALLOWANCE_TOKENS
+  assert [request["max_tokens"] for request in provider.requests] == [SUMMARY_MAX_TOKENS, retry_limit]
+  assert provider.requests[0]["messages"] == provider.requests[1]["messages"]
+  # Each request is its own call: its own tokens, its own bind; never their sum.
+  first, retry = result.summarize_usages
+  assert (first["input_tokens"], first["output_tokens"]) == (31, SUMMARY_MAX_TOKENS)
+  assert (retry["input_tokens"], retry["output_tokens"]) == (31, 700)
+  assert first["capability_bind"] == retry["capability_bind"]
+  assert "reasoning_allowance_retry" not in first
+  assert retry["reasoning_allowance_retry"] == {"first_max_tokens": SUMMARY_MAX_TOKENS, "max_tokens": retry_limit}
+
+
+def test_reasoning_allowance_is_one_retry_fitted_to_the_model_ceiling(monkeypatch) -> None:
+  cut_off = ("Plan the summary. " * 50, "<summary>", "max_tokens")
+  provider = _ScriptedReasoningProvider(replies=[cut_off, cut_off, cut_off], max_output_tokens=12_000)
+
+  result = _compact_with(provider, monkeypatch)
+
+  assert not result.applied
+  assert result.reason == "summary_too_short"
+  assert [request["max_tokens"] for request in provider.requests] == [SUMMARY_MAX_TOKENS, 12_000]
+  assert [usage["output_tokens"] for usage in result.summarize_usages] == [SUMMARY_MAX_TOKENS, 12_000]
+
+
+class _FailingRetryProvider(_ScriptedReasoningProvider):
+  async def stream(self, client: Any, params: dict[str, Any]):
+    if len(self.requests) > 1:
+      raise RuntimeError("retry transport failure")
+    async for event in super().stream(client, params):
+      yield event
+
+
+def test_a_failed_reasoning_allowance_retry_leaves_the_first_reply_and_its_usage(monkeypatch) -> None:
+  cut_off = ("Plan the summary. " * 50, "<summary>", "max_tokens")
+  provider = _FailingRetryProvider(replies=[cut_off], max_output_tokens=65_536)
+
+  result = _compact_with(provider, monkeypatch)
+
+  assert not result.applied
+  assert result.reason == "summary_too_short"
+  assert len(provider.requests) == 2
+  (usage,) = result.summarize_usages
   assert usage["output_tokens"] == SUMMARY_MAX_TOKENS
+
+
+def test_a_short_first_summary_with_failed_retry_and_large_kernel_locals_is_not_inflated(monkeypatch) -> None:
+  cut_off = ("Plan the summary. " * 50, "<summary>short</summary>", "max_tokens")
+  provider = _FailingRetryProvider(replies=[cut_off], max_output_tokens=65_536)
+  large_locals = {f"metric_{idx}": f"value_{idx}_" + ("x" * 40) for idx in range(15)}
+
+  result = _compact_with(provider, monkeypatch, kernel_locals=large_locals)
+
+  assert not result.applied
+  assert result.reason == "summary_too_short"
+  assert len(provider.requests) == 2
+
+
+def test_a_reasoning_allowance_retry_that_calls_a_tool_is_recorded_and_ignored(monkeypatch) -> None:
+  cut_off = ("Plan the summary. " * 50, "<summary>", "max_tokens")
+
+  class _ToolRetryProvider(_ScriptedReasoningProvider):
+    async def stream(self, client: Any, params: dict[str, Any]):
+      if len(self.requests) == 1:
+        async for event in super().stream(client, params):
+          yield event
+        return
+      yield StreamEvent(type="message_start", input_tokens=31)
+      yield StreamEvent(type="tool_use_start", tool_id="call_1", tool_name="lookup")
+      yield StreamEvent(type="usage_update", output_tokens=40)
+      yield StreamEvent(type="message_end", stop_reason="tool_use")
+
+  provider = _ToolRetryProvider(replies=[cut_off], max_output_tokens=65_536)
+
+  result = _compact_with(provider, monkeypatch)
+
+  assert result.reason == "summary_too_short"
+  assert [usage["output_tokens"] for usage in result.summarize_usages] == [SUMMARY_MAX_TOKENS, 40]
+
+
+@pytest.mark.parametrize(
+  "first_reply",
+  [
+    # Cut off without reasoning: more output would only lengthen the text.
+    ("", "<summary>short", "max_tokens"),
+    # Reasoned but finished: the short reply is the model's answer.
+    ("Plan the summary. " * 50, "<summary>short</summary>", "end_turn"),
+    # Reasoned to the limit after writing a usable summary.
+    ("Plan the summary. " * 50, f"<summary>{LONG_SUMMARY}", "max_tokens"),
+  ],
+)
+def test_reasoning_allowance_needs_reasoning_cut_off_before_a_usable_summary(
+  monkeypatch, first_reply: tuple[str, str, str]
+) -> None:
+  provider = _ScriptedReasoningProvider(
+    replies=[first_reply, ("", f"<summary>{LONG_SUMMARY}</summary>", "end_turn")],
+    max_output_tokens=65_536,
+  )
+
+  result = _compact_with(provider, monkeypatch)
+
+  assert len(provider.requests) == 1
+  (usage,) = result.summarize_usages
+  assert "reasoning_allowance_retry" not in usage
 
 
 def test_summary_prefers_written_text_over_thinking() -> None:
@@ -1870,29 +2183,16 @@ def test_summary_prefers_written_text_over_thinking() -> None:
   assert summary == LONG_SUMMARY.strip()
 
 
-def test_compaction_with_too_little_thinking_and_text_is_summary_too_short(monkeypatch) -> None:
-  monkeypatch.setattr(server_compaction, "MIN_COMPACT_GAIN_TOKENS", 1)
-  messages = [{"role": "user", "content": LONG_INPUT}, {"role": "assistant", "content": "ok"}]
-  provider = _ThinkingOnlyProvider(thinking="short reasoning", text="<summary>")
-  result = _run(maybe_compact_current_messages(
-    messages, None,
-    capability_execution=stub_bound_capability_execution(provider=provider, model="model", effort="high"),
-    trigger=1,
-    est_total_tokens=100_000,
-  ))
-  assert not result.applied
-  assert result.reason == "summary_too_short"
-  assert result.messages == messages
+def test_summary_block_opens_at_the_last_opener_not_a_mentioned_tag() -> None:
+  strip = server_compaction._strip_analysis_and_extract_summary
+  narration = "I will put it inside <summary> tags as instructed. " * 6
 
-  provider = _ThinkingOnlyProvider(thinking=LONG_SUMMARY, text="<summary>")
-  result = _run(maybe_compact_current_messages(
-    messages, None,
-    capability_execution=stub_bound_capability_execution(provider=provider, model="model", effort="high"),
-    trigger=1,
-    est_total_tokens=100_000,
-  ))
-  assert result.applied
-  assert result.anchor_block == {"type": "compaction", "content": LONG_SUMMARY.strip()}
+  assert strip(f"{narration}<summary>{LONG_SUMMARY}</summary>") == LONG_SUMMARY.strip()
+  assert strip(f"Use a <summary>...</summary> block. <summary>{LONG_SUMMARY}</summary>") == LONG_SUMMARY.strip()
+  # The live shape: reasoning that mentions the tag, then a stub of a block.
+  assert strip(f"{narration}<summary>\nWrite the thesis for MSCI.\n...\n</summary>") == "Write the thesis for MSCI.\n..."
+  # Cut off inside the block: its body runs to the end.
+  assert strip(f"{narration}<summary>{LONG_SUMMARY}") == LONG_SUMMARY.strip()
 
 
 def _skill_turn_messages(first_request: str, skill: str) -> list[dict[str, Any]]:
@@ -2186,6 +2486,97 @@ def test_summarize_messages_injects_deterministic_state_map_when_tool_state_pres
   assert "kernel_locals=[df:DataFrame[3,4](a,b,c,d), rows:list[2], stats:dict[1](n)]" in summary
 
 
+def test_state_map_carries_the_issued_source_range_and_the_summary_is_told_to_keep_markers() -> None:
+  # R33 B2-7 (sess_e21082a58ee746b9b4fcd0b9d6ab81f1): turn 1 issued S1..S1137 as
+  # citation-envelope text blocks after their tool results; the compaction summary
+  # carried none of them and no range, so the model refused to cite rows it had.
+  envelope = (
+    "[citation envelope] new sources from get_quote:\n- [S1] provider=portfolio, endpoint=get_quote, "
+    'as_of=2026-11-06T21:00:00+00:00, snippet="PCTY $173.15, mkt cap 9,033,980,045" [handle: h_6687928d97d4]'
+  )
+  messages = [
+    {"role": "user", "content": "Give me a first look at PCTY."},
+    {"role": "assistant", "content": [{"type": "tool_use", "id": "call_1", "name": "get_quote", "input": {"tickers": "PCTY"}}]},
+    {
+      "role": "user",
+      "content": [
+        {"type": "tool_result", "tool_use_id": "call_1", "content": json.dumps({"status": "success", "quotes": [{"price": 173.15}]})},
+        {"type": "text", "text": envelope},
+      ],
+    },
+    {"role": "assistant", "content": [{"type": "tool_use", "id": "call_2", "name": "filings_read", "input": {"section": "item_7"}}]},
+    {
+      "role": "user",
+      "content": [
+        {"type": "tool_result", "tool_use_id": "call_2", "content": json.dumps({"text": "Revenue was $1,651,362 thousand."})},
+        {"type": "text", "text": "[citation envelope] new sources from filings_read:\n- [S1136] 10-K FY2025 item_7 chars 0-2400\n- [S1137] 10-K FY2025 item_7 chars 2400-4800"},
+      ],
+    },
+  ]
+  state_map = server_compaction._extract_deterministic_state_map(messages)
+
+  assert state_map == "[STATE MAP] issued_sources=S1..S1137"
+  assert server_compaction._extract_deterministic_state_map(messages[:1]) is None
+  prompt = server_compaction.build_summary_prompt("rendered", None)
+  assert "keeps the `[S<n>]` source-map marker" in prompt
+
+
+def test_state_map_ignores_arbitrary_user_and_tool_prose_source_markers() -> None:
+  messages = [
+    {"role": "user", "content": [{"type": "text", "text": "Why did you cite [S99999] earlier?"}]},
+    {"role": "assistant", "content": [
+      {"type": "tool_use", "id": "call_1", "name": "filings_read", "input": {"section": "item_1"}},
+      {"type": "tool_use", "id": "call_2", "name": "mcp__edgar__read_statement", "input": {"statement": "income"}},
+    ]},
+    {
+      "role": "user",
+      "content": [
+        {"type": "tool_result", "tool_use_id": "call_1", "content": json.dumps({"text": "Exhibit [S88888] note"})},
+        {"type": "text", "text": "[citation envelope] new sources from filings_read:\n- [S4] 10-K FY2025 item_1"},
+        {"type": "tool_result", "tool_use_id": "call_2", "content": "PCTY 10-K FY2025\nRevenue | 1,651,362 [S19]"},
+      ],
+    },
+  ]
+  assert server_compaction._extract_deterministic_state_map(messages) == "[STATE MAP] issued_sources=S1..S19"
+
+
+def test_compaction_does_not_promote_non_methodology_docs_fetch_reference_reads() -> None:
+  messages = [
+    {"role": "user", "content": "Run risk review."},
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "tool_use",
+          "id": "call_m",
+          "name": "docs_fetch",
+          "input": {"doc_id": "sia:methodology/identifying-risk", "section": "core-framework"},
+        },
+        {
+          "type": "tool_use",
+          "id": "call_w",
+          "name": "docs_fetch",
+          "input": {"doc_id": "sia:wiki/framework/risk-limits"},
+        },
+      ],
+    },
+    {
+      "role": "user",
+      "content": [
+        {"type": "tool_result", "tool_use_id": "call_m", "content": json.dumps({"content": "## Four-Pillar Risk Framework"})},
+        {"type": "tool_result", "tool_use_id": "call_w", "content": json.dumps({"content": "## Wiki Reference Article"})},
+      ],
+    },
+  ]
+  active = server_compaction._extract_active_instructions(messages)
+  assert active is not None
+  assert "sia:methodology/identifying-risk" in active
+  assert "## Four-Pillar Risk Framework" in active
+  assert "sia:wiki/framework/risk-limits" not in active
+  assert "## Wiki Reference Article" not in active
+
+
+
 def _instruction_messages(skill_text: str, execute_text: str) -> list[dict[str, Any]]:
   return [
     {"role": "user", "content": "Give me a first look at APH."},
@@ -2315,7 +2706,8 @@ def test_compaction_scopes_instruction_carry_across_the_retained_tail(
   ))
 
   assert result.applied
-  assert result.messages[1:] == tail
+  assert result.messages[1] == {"role": "user", "content": CONTINUATION_NUDGE}
+  assert result.messages[2:] == tail
   assert result.anchor_block is not None
   anchor = result.anchor_block["content"]
   assert ("[ACTIVE INSTRUCTIONS]" in anchor) is not follow_up
@@ -2340,3 +2732,96 @@ def test_replayed_turn_recap_does_not_start_a_new_request_for_compaction() -> No
 
   assert summary.startswith("Root deliverable: Give me a first look at APH.")
   assert '<<< invoke_skill {"skill_name": "sniff-test"} >>>\n## FMS Boundary\nCall the door.' in summary
+
+
+def test_active_instructions_bounded_preventing_compaction_floor_creep() -> None:
+  """Regression for R2-01 compaction floor creep (~108k summary_chars):
+  accumulated docs_fetch / invoke_skill results must stay bounded by
+  ACTIVE_INSTRUCTIONS_MAX_CHARS, keeping newest instructions verbatim and
+  replacing older overflow entries with a 1-line re-fetch pointer."""
+  messages: list[dict[str, Any]] = [{"role": "user", "content": "Build me a model for PCTY."}]
+  # Simulate 6 distinct 18k-char methodology/skill loads (~108k chars total).
+  for idx in range(6):
+    call_id = f"call_doc_{idx}"
+    body = f"SECTION_{idx} " + ("x" * 18_000)
+    messages.append({
+      "role": "assistant",
+      "content": [{
+        "type": "tool_use",
+        "id": call_id,
+        "name": "docs_fetch",
+        "input": {"doc_id": "sia:methodology/financial-model-construction", "section": f"s{idx}"},
+      }],
+    })
+    messages.append({
+      "role": "user",
+      "content": [{"type": "tool_result", "tool_use_id": call_id, "content": json.dumps({"content": body})}],
+    })
+
+  active = server_compaction._extract_active_instructions(messages)
+  assert active is not None
+  # Strictly bounded well below the 108k raw total.
+  assert len(active) < server_compaction.ACTIVE_INSTRUCTIONS_MAX_CHARS + 2_000
+  # Newest instruction (s5) is preserved verbatim; older overflow entries (s0..s4) are omitted cleanly.
+  assert "SECTION_5 " in active
+  assert "SECTION_0 " not in active
+  assert server_compaction._OMITTED_INSTRUCTION_MARKER in active
+
+  # Carrying the anchor into a subsequent compaction with another 18k load must not creep.
+  next_messages: list[dict[str, Any]] = [
+    {"role": "assistant", "content": [{"type": "compaction", "content": f"Summary body.\n\n{active}"}]},
+    {
+      "role": "assistant",
+      "content": [{
+        "type": "tool_use",
+        "id": "call_doc_6",
+        "name": "docs_fetch",
+        "input": {"doc_id": "sia:methodology/financial-model-construction", "section": "s6"},
+      }],
+    },
+    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call_doc_6", "content": json.dumps({"content": "SECTION_6 " + ("y" * 18_000)})}]},
+  ]
+  active2 = server_compaction._extract_active_instructions(next_messages)
+  assert active2 is not None
+  assert len(active2) < server_compaction.ACTIVE_INSTRUCTIONS_MAX_CHARS + 2_000
+  assert "SECTION_6 " in active2
+  assert "SECTION_5 " not in active2
+
+
+def test_summarize_messages_preserves_session_system_prompt_prefix_for_kv_cache() -> None:
+  """Raw portable compaction reuses the session's exact system_prompt so provider KV caches hit."""
+  provider = _SummaryProvider()
+  execution = stub_bound_capability_execution(
+    provider=provider,
+    model="model",
+    effort="medium",
+    auth_config={"api_key": "test", "max_tokens": 512},
+  )
+  session_prompt = "SESSION_CACHED_SYSTEM_PROMPT_PREFIX_V1"
+  messages = [
+    {"role": "user", "content": "Analyze PCTY revenue growth."},
+    {"role": "assistant", "content": "Pulling PCTY revenue figures now."},
+  ]
+  summary, usages = _run(
+    summarize_messages(
+      messages,
+      None,
+      capability_execution=execution,
+      tools=[],
+      system_prompt=session_prompt,
+    )
+  )
+  assert len(usages) == 1
+  assert summary == ANCHOR_SUMMARY
+  assert provider.requests[-1]["system_prompt"] == session_prompt
+
+  # Without a session system_prompt, fall back to UNTRUSTED_CHILD_RESULTS_POLICY.
+  _run(
+    summarize_messages(
+      messages,
+      None,
+      capability_execution=execution,
+      tools=[],
+    )
+  )
+  assert provider.requests[-1]["system_prompt"] == server_compaction.UNTRUSTED_CHILD_RESULTS_POLICY

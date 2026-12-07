@@ -1,6 +1,7 @@
 # ruff: noqa: E402
 
 import asyncio
+import re
 import logging
 import sys
 from pathlib import Path
@@ -121,6 +122,32 @@ def _inject_provider_routes(
   )
 
 
+def test_apply_collision_filtering_serves_a_same_server_duplicate_once() -> None:
+  logger = _CaptureLogger()
+  servers = {
+    "only": SimpleNamespace(
+      tool_prefix="",
+      published_tool_definitions=[
+        {"name": "twice", "description": "first copy", "input_schema": {}},
+        {"name": "twice", "description": "second copy", "input_schema": {}},
+      ],
+      tool_names=set(),
+    ),
+  }
+
+  result = apply_collision_filtering(
+    servers=servers,
+    builtin_tool_names=set(),
+    strip_input_fields=set(),
+    logger=logger,
+  )
+
+  assert [tool["name"] for tool in result.tool_definitions] == ["twice"]
+  assert result.tool_definitions[0]["description"] == "first copy"
+  assert result.tool_to_server == {"twice": "only"}
+  assert result.duplicate_tool_names == {}
+
+
 def test_apply_collision_filtering_handles_collisions_prefixes_and_hidden_fields() -> None:
   logger = _CaptureLogger()
   first_tool = {
@@ -160,98 +187,84 @@ def test_apply_collision_filtering_handles_collisions_prefixes_and_hidden_fields
     logger=logger,
   )
 
-  assert [tool["name"] for tool in result.tool_definitions] == ["shared_tool", "safe_shared_tool"]
-  assert result.tool_to_server == {"shared_tool": "first", "safe_shared_tool": "prefixed"}
+  assert [tool["name"] for tool in result.tool_definitions] == ["safe_shared_tool"]
+  assert result.tool_to_server == {"safe_shared_tool": "prefixed"}
   assert result.prefixed_to_original == {"safe_shared_tool": "shared_tool"}
-  assert result.mcp_tool_names == {"shared_tool", "safe_shared_tool"}
-  assert result.tool_definitions[0]["input_schema"]["properties"] == {"visible": {}}
-  assert result.tool_definitions[0]["input_schema"]["required"] == ["visible"]
+  assert result.mcp_tool_names == {"safe_shared_tool"}
+  assert result.duplicate_tool_names == {"shared_tool": ("first", "second")}
   assert first_tool["input_schema"]["properties"] == {"visible": {}, "_session_id": {}}
   assert first_tool["input_schema"]["required"] == ["visible", "_session_id"]
-  assert len(logger.warnings) == 2
   assert logger.warnings[0][1:3] == ("builtin_tool", "first")
-  assert logger.warnings[1][1:4] == ("shared_tool", "second", "first")
+  assert [warning[1] for warning in logger.warnings[1:]] == ["shared_tool", "shared_tool"]
   assert len(logger.infos) == 3
 
 
-def test_corpus_read_overlay_teaches_document_frame_and_never_recommends_scoped() -> None:
-  names = ("document_id", "section", "char_start", "char_end", "offset_frame")
-  for tool_name in ("filings_read", "transcripts_read"):
-    published = materialize_published_tool_definition(
-      {"name": tool_name, "description": "", "input_schema": {"type": "object", "properties": {n: {} for n in names}}},
-      prefix="",
-      strip_input_fields=set(),
-    )
-    properties = published["input_schema"]["properties"]
-    guidance = [published["description"], *(prop.get("description", "") for prop in properties.values())]
-    assert not any("scoped" in text for text in guidance), tool_name
-    assert "'document'" in properties["offset_frame"]["description"], tool_name
-    assert "returned by transcripts_search" not in properties["offset_frame"]["description"], tool_name
-  assert "offset_frame='document'" in published["description"]
-  assert "pass offset_frame='document' with hit offsets" in published["description"]
+# The corpus tools' argument guidance (`mcp_client_catalog` overlay) is checked against what the
+# server publishes, not against its wording: guidance may only point an agent at arguments and
+# argument values the tool declares (`offset_frame='scoped'` was retired from the schema).
+_ARGUMENT_REFERENCE = re.compile(r"\b([a-z_]+)=(?:'([^']+)'|<[a-z_]+>)")
+_OFFSET_FRAME = {"type": "string", "enum": ["auto", "document"], "default": "auto"}
+_READ_PROPERTIES = {
+  "filings_read": {
+    "document_id": {}, "section": {}, "char_start": {}, "char_end": {},
+    "offset_frame": _OFFSET_FRAME, "context_chars": {},
+  },
+  "transcripts_read": {
+    "document_id": {}, "section": {}, "speaker": {}, "char_start": {}, "char_end": {},
+    "offset_frame": _OFFSET_FRAME, "context_chars": {},
+  },
+}
 
 
-def test_outline_overlay_teaches_finding_a_section_then_reading_it_by_id_or_bounds() -> None:
-  published = {
-    tool_name: materialize_published_tool_definition(
-      {"name": tool_name, "description": "", "input_schema": {"type": "object", "properties": {"document_id": {}}}},
-      prefix="",
-      strip_input_fields=set(),
-    )["description"]
-    for tool_name in ("filings_outline", "transcripts_outline")
-  }
-
-  assert "section=<section_id>" in published["filings_outline"]
-  assert "char_start/char_end" in published["filings_outline"]
-  assert "offset_frame='document'" in published["filings_outline"]
-  assert "transcripts_search hit" in published["transcripts_outline"]
-  assert "offset_frame='document'" in published["transcripts_outline"]
-  assert all("not a citation source" in text for text in published.values())
-
-
-
-
-
-def _published_search_tool(tool_name: str, property_names: tuple[str, ...]) -> dict:
+def _published_corpus_tool(tool_name: str, properties: dict[str, dict]) -> dict:
   return materialize_published_tool_definition(
     {
       "name": tool_name,
-      "description": "Search hosted corpus content.",
-      "input_schema": {"type": "object", "properties": {name: {} for name in property_names}},
+      "description": "",
+      "input_schema": {"type": "object", "properties": {name: dict(schema) for name, schema in properties.items()}},
     },
     prefix="",
     strip_input_fields=set(),
   )
 
 
-def test_corpus_search_overlay_teaches_scoping_paging_and_newest_order() -> None:
-  shared = ("document_id", "cursor", "hits_per_section", "order", "date_from")
-  for tool_name, property_names in (
-    ("filings_search", (*shared, "section")),
-    ("transcripts_search", shared),
-  ):
-    published = _published_search_tool(tool_name, property_names)
-    description = published["description"]
-    properties = published["input_schema"]["properties"]
-
-    assert description.startswith("Search hosted corpus content.")
-    for taught in ("document_id", "next_call", "has_more", "order='newest'", "instead of guessing date_from"):
-      assert taught in description, (tool_name, taught)
-    assert "copied from a" in properties["document_id"]["description"]
-    assert "next_cursor" in properties["cursor"]["description"]
-    assert "1 to 5" in properties["hits_per_section"]["description"]
-    assert "newest" in properties["order"]["description"]
-    assert properties["date_from"] == {}
-  assert "section_id" in _published_search_tool("filings_search", ("section",))["input_schema"]["properties"][
-    "section"
-  ]["description"]
-  assert "speaker_name" in _published_search_tool("transcripts_search", ())["description"]
+def _guidance_texts(published: dict) -> list[str]:
+  return [
+    published["description"],
+    *(prop.get("description", "") for prop in published["input_schema"]["properties"].values()),
+  ]
 
 
-def test_corpus_search_overlay_invents_no_property_a_server_does_not_publish() -> None:
-  published = _published_search_tool("filings_search", ("query", "limit"))
+def _argument_references(published: dict) -> list[tuple[str, str | None]]:
+  return [
+    (match.group(1), match.group(2))
+    for text in _guidance_texts(published)
+    for match in _ARGUMENT_REFERENCE.finditer(text)
+  ]
 
-  assert published["input_schema"]["properties"] == {"query": {}, "limit": {}}
+
+def _assert_guidance_points_only_at_declared_arguments(guidance: dict, schema_owner: dict, *, label: str) -> None:
+  """Every ``argument='value'`` / ``argument=<id>`` the guidance names exists in ``schema_owner``'s
+  published schema, and a quoted value is one the argument's enum admits."""
+  properties = schema_owner["input_schema"]["properties"]
+  for name, value in _argument_references(guidance):
+    assert name in properties, (label, name)
+    if value is not None and "enum" in properties[name]:
+      assert value in properties[name]["enum"], (label, name, value)
+
+
+@pytest.mark.parametrize("tool_name", ["filings_read", "transcripts_read"])
+def test_corpus_read_guidance_names_only_the_frames_the_schema_admits(tool_name: str) -> None:
+  published = _published_corpus_tool(tool_name, _READ_PROPERTIES[tool_name])
+
+  # The overlay adds guidance to the server's properties and invents none.
+  assert set(published["input_schema"]["properties"]) == set(_READ_PROPERTIES[tool_name])
+  # `offset_frame` has no 'scoped' (Risk e864585435a1 retired it): the guidance neither
+  # recommends it nor names any frame the enum does not admit.
+  assert not any("scoped" in text for text in _guidance_texts(published))
+  _assert_guidance_points_only_at_declared_arguments(published, published, label=tool_name)
+  # Hit offsets are in the document frame: the guidance routes a read of them there.
+  assert ("offset_frame", "document") in _argument_references(published)
 
 
 def test_apply_collision_filtering_preserves_gsheets_producer_descriptions() -> None:

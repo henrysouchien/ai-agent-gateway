@@ -154,8 +154,8 @@ class UndoTokenLifetimeRegistry:
     return bool(row and row[0])
 
   def attach_session(self, *, owner: str, session_id: str, conversation: str) -> None:
-    """Remember which gateway sessions ran a conversation, so a parked approval
-    (which only names its session) can be traced back after the session expires."""
+    """Remember connected sessions so parked approvals remain discoverable
+    after resume, even before the resumed session runs its first turn."""
     with closing(sqlite3.connect(self.path)) as db, db:
       db.execute(
         "INSERT OR IGNORE INTO sessions VALUES (?, ?, ?)", (owner, session_id, conversation),
@@ -288,12 +288,16 @@ async def cancel_parked_approvals(
       expected_session_id=request.session_id, expected_channel=request.channel,
     )
     try:
-      await store.fence_persistent_grants_for_cancellation(request.approval_id, **identity)
-      updated, transitioned, _ = await store.terminalize_pending_for_cancellation(
-        request.approval_id, **identity,
-        decider_id=tenant_storage_id, decision_reason=CONVERSATION_CLOSED_REASON,
+      outcome = await store.quarantine_ask(
+        request.approval_id,
+        cancellation_id=f"quarantine:conv-close:{request.approval_id}",
+        **identity,
+        decider_id=tenant_storage_id,
+        decision_reason=CONVERSATION_CLOSED_REASON,
+        requested_by=tenant_storage_id,
       )
-      await store.revoke_persistent_grants_for_approval(request.approval_id)
+      transitioned = outcome.outcome == "applied"
+      updated = outcome.request if outcome.request is not None else request
       if transitioned and policy is not None:
         await policy.on_resolve(request=updated)
       cancelled += int(transitioned)
@@ -317,6 +321,11 @@ def guard_root_continue(hook: Any, app: Any, tenant_id: Any) -> Any:
       owner=owner_key(tenant_id, continue_request.tenant_storage_id),
       session_id=record.session_id,
     ):
+      # The hook never runs for a closed conversation, so its builder cannot log this.
+      log.warning(
+        "Root approval continuation not delivered | approval_id=%s status=%s session_id=%s",
+        continue_request.approval_id, "not_restorable", record.session_id,
+      )
       return RootContinueOutcome("not_restorable")
     return await hook(continue_request)
 

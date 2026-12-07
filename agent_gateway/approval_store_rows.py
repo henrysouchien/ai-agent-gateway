@@ -5,7 +5,11 @@ import sqlite3
 from datetime import UTC, datetime
 from typing import Any
 
-from .approval_policy import ApprovalRequest, DelegationGrant, PersistentGrant, utc_now
+from .approval_policy import (
+  ApprovalRequest, DelegationGrant, PersistentGrant, TradeRecord,
+  parse_approval_grade, parse_decider_connection_id, parse_decider_sign_in_method,
+  parse_decider_surface, parse_vote_caller_kind, stored_decider_signed_in, utc_now,
+)
 
 
 def dt_to_text(value: datetime | None) -> str | None:
@@ -81,6 +85,25 @@ def identity_json_loads(value: str | None) -> Any:
   return decoded
 
 
+def trade_record_json_dumps(request: ApprovalRequest) -> str | None:
+  record = request.trade_record
+  return None if record is None else identity_json_dumps(record.to_json())
+
+
+def trade_record_json_loads(value: str | None) -> TradeRecord | None:
+  if value is None:
+    return None
+  if not isinstance(value, str):
+    raise ValueError("trade_record_json must be canonical JSON text")
+  try:
+    record = TradeRecord.from_json(json.loads(value))
+  except json.JSONDecodeError as exc:
+    raise ValueError("trade_record_json must be JSON text") from exc
+  if value != identity_json_dumps(record.to_json()):
+    raise ValueError("trade_record_json must use canonical identity JSON encoding")
+  return record
+
+
 def request_to_row(request: ApprovalRequest) -> dict[str, Any]:
   return {
     "approval_id": request.approval_id,
@@ -108,6 +131,15 @@ def request_to_row(request: ApprovalRequest) -> dict[str, Any]:
     "expires_at": dt_to_text(request.expires_at),
     "decider_id": request.decider_id,
     "decider_role": request.decider_role,
+    "decider_caller_kind": request.decider_caller_kind,
+    "decider_signed_in": (
+      None if request.decider_signed_in is None else int(request.decider_signed_in)
+    ),
+    "decider_connection_id": request.decider_connection_id,
+    "approval_grade": request.approval_grade,
+    "decider_sign_in_method": request.decider_sign_in_method,
+    "decider_signed_in_at": request.decider_signed_in_at,
+    "decider_surface": request.decider_surface,
     "decision": request.decision,
     "decision_reason": request.decision_reason,
     "args_predicate": json_dumps(request.args_predicate) if request.args_predicate is not None else None,
@@ -129,6 +161,7 @@ def request_to_row(request: ApprovalRequest) -> dict[str, Any]:
       if request.review_reference is not None
       else None
     ),
+    "trade_record_json": trade_record_json_dumps(request),
     "execution_semantics_digest": request.execution_semantics_digest,
     "authorization_mode": request.authorization_mode,
     "grant_reference": request.grant_reference,
@@ -140,6 +173,9 @@ def request_to_row(request: ApprovalRequest) -> dict[str, Any]:
 
 def row_to_request(row: sqlite3.Row) -> ApprovalRequest:
   columns = set(row.keys())
+  trade_record = trade_record_json_loads(
+    row["trade_record_json"] if "trade_record_json" in columns else None
+  )
   return ApprovalRequest(
     approval_id=str(row["approval_id"]),
     tool_call_id=str(row["tool_call_id"]),
@@ -175,6 +211,35 @@ def row_to_request(row: sqlite3.Row) -> ApprovalRequest:
     persistent_grant_scope=row["persistent_grant_scope"],
     tenant_id=row["tenant_id"],
     notification_policy=row["notification_policy"] if "notification_policy" in columns else "auto",
+    decider_caller_kind=parse_vote_caller_kind(
+      row["decider_caller_kind"] if "decider_caller_kind" in columns else None,
+      field="approval_requests.decider_caller_kind",
+    ),
+    decider_signed_in=stored_decider_signed_in(
+      row["decider_signed_in"] if "decider_signed_in" in columns else None,
+      field="approval_requests.decider_signed_in",
+    ),
+    decider_connection_id=parse_decider_connection_id(
+      row["decider_connection_id"] if "decider_connection_id" in columns else None,
+      field="approval_requests.decider_connection_id",
+    ),
+    approval_grade=parse_approval_grade(
+      row["approval_grade"] if "approval_grade" in columns else None,
+      field="approval_requests.approval_grade",
+    ),
+    decider_sign_in_method=parse_decider_sign_in_method(
+      row["decider_sign_in_method"] if "decider_sign_in_method" in columns else None,
+      field="approval_requests.decider_sign_in_method",
+    ),
+    decider_signed_in_at=(
+      str(row["decider_signed_in_at"])
+      if "decider_signed_in_at" in columns and row["decider_signed_in_at"] is not None
+      else None
+    ),
+    decider_surface=parse_decider_surface(
+      row["decider_surface"] if "decider_surface" in columns else None,
+      field="approval_requests.decider_surface",
+    ),
     approval_constraint=(
       row["approval_constraint"]
       if "approval_constraint" in columns and row["approval_constraint"] is not None
@@ -198,6 +263,10 @@ def row_to_request(row: sqlite3.Row) -> ApprovalRequest:
       identity_json_loads(row["review_reference_json"])
       if "review_reference_json" in columns
       else None
+    ),
+    trade_act=trade_record.act if trade_record is not None else None,
+    trade_instructions=(
+      trade_record.instructions if trade_record is not None else None
     ),
     execution_semantics_digest=(
       row["execution_semantics_digest"]

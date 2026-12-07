@@ -94,6 +94,7 @@ _POLICY_ERROR_CODES = frozenset(
     "tool_not_advertised",
     "invalid_tool_input_schema",
     "invalid_input",
+    "call_intent_not_recorded",
   }
 )
 _POLICY_ERROR_CODE_PREFIXES = ("planned_write_",)
@@ -101,6 +102,10 @@ _POLICY_ERROR_CODE_PREFIXES = ("planned_write_",)
 # call's path: the typed answer is settled. A dispatch retry only waits on the
 # same refusal (the manager's recovery, not the caller, is the retry owner).
 _SERVER_DOWN_SUB_CODE = "mcp_server_unavailable"
+# A producer's typed refusal to answer because a provider it depends on is
+# unavailable: an upstream failure the caller can only wait out, never retried
+# in-process (its outcome stays semantic).
+_UPSTREAM_ERROR_CODES = frozenset({"transaction_provider_unavailable"})
 
 # Untyped tool-transport text is classified here; retry_eligible below is the
 # containment owner that prevents write and approval replay.
@@ -208,21 +213,15 @@ def _error_text(payload: Mapping[str, Any] | None) -> str:
   if not isinstance(payload, Mapping):
     return ""
   parts: list[str] = []
-  for key in ("code", "sub_code", "message", "detail", "reason", "status"):
+  for key in ("code", "error_type", "sub_code", "message", "detail", "reason", "status"):
     value = payload.get(key)
     if value is not None and str(value).strip():
       parts.append(str(value).strip())
   return " ".join(parts)
 
 
-def _is_rate_limited(code: str, sub_code: str, text: str) -> bool:
-  if code in _RATE_LIMIT_ERROR_CODES or sub_code in _RATE_LIMIT_ERROR_CODES:
-    return True
-  return bool(_RATE_LIMIT_TEXT_RE.search(text))
-
-
-def _is_transport(code: str, sub_code: str, text: str) -> bool:
-  if code in _TRANSPORT_ERROR_CODES or sub_code in _TRANSPORT_ERROR_CODES:
+def _is_transport(codes: frozenset[str], text: str) -> bool:
+  if codes & _TRANSPORT_ERROR_CODES:
     return True
   match = _STATUS_CODE_RE.search(text)
   if match is not None and match.group(1).startswith("5"):
@@ -259,21 +258,38 @@ def is_mcp_validation_error(error: Mapping[str, Any]) -> bool:
 def _classify_failure_payload(payload: Mapping[str, Any] | None) -> str:
   """Normalize one failure payload (dispatcher error or semantic error)."""
 
-  code = str((payload or {}).get("code") or "").strip().lower()
-  sub_code = str((payload or {}).get("sub_code") or "").strip().lower()
+  fields = payload if isinstance(payload, Mapping) else {}
+  # `code` and `error_type` (a REST code relayed by an MCP, beside or instead of
+  # the MCP's own `code`) both name the failure; `sub_code` qualifies it. Every
+  # rule reads `error_type` wherever it reads `code`, as the family table in
+  # `classify_tool_error_type` does.
+  named = frozenset(
+    value
+    for key in ("code", "error_type")
+    if (value := str(fields.get(key) or "").strip().lower())
+  )
+  sub_code = str(fields.get("sub_code") or "").strip().lower()
+  codes = named | ({sub_code} if sub_code else frozenset())
   text = _error_text(payload)
-  if code in _CANCELLED_ERROR_CODES:
+  if named & _CANCELLED_ERROR_CODES:
     return OUTCOME_CANCELLED
-  if code in _TIMEOUT_ERROR_CODES or sub_code in _TIMEOUT_ERROR_CODES:
+  if codes & _TIMEOUT_ERROR_CODES:
     return OUTCOME_TIMEOUT
-  if sub_code == _SERVER_DOWN_SUB_CODE:
-    # Before text matching: the connect error it relays may say "429" or "overloaded".
+  if sub_code == _SERVER_DOWN_SUB_CODE or bool(codes & _UPSTREAM_ERROR_CODES):
+    # Before text matching: a relayed connect error, or an owner message naming
+    # the 503 its REST route returned, must not make a settled refusal retryable.
     return OUTCOME_SEMANTIC
-  if _is_rate_limited(code, sub_code, text):
+  if codes & _RATE_LIMIT_ERROR_CODES:
     return OUTCOME_RATE_LIMITED
-  if _is_policy_refusal(code):
+  if any(_is_policy_refusal(code) for code in codes):
+    # Before text matching, and for a refusal the owner types in `sub_code` too
+    # (`tool_status_error` / `invalid_input`): its message interpolates the
+    # caller's values, and a number in it is not a status code. "document offsets
+    # run 517-59298" was retried four times as a 5xx.
     return OUTCOME_SEMANTIC
-  if _is_transport(code, sub_code, text):
+  if _RATE_LIMIT_TEXT_RE.search(text):
+    return OUTCOME_RATE_LIMITED
+  if _is_transport(codes, text):
     return OUTCOME_TRANSPORT
   return OUTCOME_SEMANTIC
 
@@ -334,7 +350,7 @@ def classify_tool_outcome(
 
 
 ToolErrorType = Literal[
-  "bad_input", "integrity_refusal", "confirmation_required", "needs_decision",
+  "bad_input", "integrity_refusal", "confirmation_required", "not_permitted", "needs_decision",
   "upstream_failure", "timeout", "interrupted", "operational_failure",
 ]
 
@@ -344,7 +360,7 @@ def classify_tool_error_type(
   result: Any = None,
   semantic_error: Mapping[str, Any] | None = None,
 ) -> ToolErrorType:
-  """Project the owner's error family, classifying only otherwise untyped failures."""
+  """Project the owner's error family into the gateway's closed vocabulary."""
   if isinstance(error, Mapping):
     primary = error
   elif isinstance(result, Mapping) and isinstance(result.get("error"), Mapping):
@@ -371,11 +387,17 @@ def classify_tool_error_type(
     "not_found": "integrity_refusal",
     "integrity_refusal": "integrity_refusal",
     "confirmation_required": "confirmation_required",
+    "not_permitted": "not_permitted",
     "needs_decision": "needs_decision",
     "upstream_failure": "upstream_failure",
     "timeout": "timeout",
     "interrupted": "interrupted",
     "operational_failure": "operational_failure",
+    # Risk's typed question (`listing_asked`: letters naming several listings,
+    # or none in the stated market): nothing ran, and the call runs once the
+    # caller writes the person's pick. A bad input, never an operational
+    # failure; the question and candidates ride in the payload unchanged.
+    "asked": "bad_input",
   }
   for payload in payloads:
     for key in ("type", "error_type", "code", "sub_code"):
@@ -383,33 +405,38 @@ def classify_tool_error_type(
         return "operational_failure"
   for payload in payloads:
     for key in ("type", "error_type"):
-      value = payload.get(key)
-      if isinstance(value, str) and value in declared_types:
-        return declared_types[value]
+      if key in payload:
+        trimmed = payload[key].strip()
+        if not trimmed:
+          return "operational_failure"
+        if trimmed in declared_types:
+          return declared_types[trimmed]
+  # A producer that is not one of the declared families above still names a
+  # code, under `code`/`sub_code` or (a REST code relayed by an MCP) under
+  # `error_type`; every code rule below reads all three.
   codes = [
     value.strip().lower()
     for payload in payloads
-    for key in ("code", "sub_code")
+    for key in ("error_type", "code", "sub_code")
     if isinstance(value := payload.get(key), str)
   ]
   if any("timeout" in value for value in codes):
     return "timeout"
   if any(value in {"cancelled", "interrupted"} for value in codes):
     return "interrupted"
-  # A producer's own `validation_error: true` says the caller's input was
-  # refused before anything changed (the Risk research adapter marks every typed
-  # caller refusal this way, e.g. `fms_invalid_judgment` for an unverified
-  # citation); its code names the reason, not a family this table knows.
-  # ``tool_result_read``'s declared refusals: the reference names no spill this
-  # reader can read (missing, expired, changed, or no reading job at a door),
-  # which the caller can act on through the refusal's ``next_call``; an
-  # unadmitted member is a foreign-resource refusal.
+  # Untyped ``spill_unavailable`` fallback for other or legacy producers
+  # (``tool_result_spill`` emits ``type`` directly on every ``SpillReadError``
+  # for ``declared_types`` above: ``bad_input`` for caller-bad-ref,
+  # ``operational_failure`` for owner I/O/integrity/size faults, and
+  # ``integrity_refusal`` for unadmitted members).
   if (
     is_mcp_validation_error(primary)
-    or any(payload.get("validation_error") is True for payload in payloads)
     or any(
       value.startswith("invalid_")
-      or value in {"validation_error", "bad_input", "workflow_invalid_input", "spill_unavailable"}
+      or value in {
+        "arguments_do_not_fit", "validation_error", "bad_input",
+        "workflow_invalid_input", "spill_unavailable",
+      }
       for value in codes
     )
   ):
@@ -425,16 +452,24 @@ def classify_tool_error_type(
   # names the recourse.
   if any(
     value in {
-      "role_policy_denied", "approval_denied", "user_denied",
+      "role_policy_denied", "approval_denied", "user_denied", "policy_denied",
       "operation_unavailable", "skill_not_allowed",
     }
     for value in codes
   ):
-    return "confirmation_required"
+    return "not_permitted"
   if "needs_decision" in codes:
     return "needs_decision"
-  if _SERVER_DOWN_SUB_CODE in codes:
+  if _SERVER_DOWN_SUB_CODE in codes or _UPSTREAM_ERROR_CODES.intersection(codes):
     return "upstream_failure"
+  # A producer's own `validation_error: true` says the caller's input was
+  # refused before anything changed (the Risk research adapter marks every typed
+  # caller refusal this way, e.g. `fms_invalid_judgment` for an unverified
+  # citation); its code names the reason, not a family this table knows. Every
+  # named family above outranks it; the outcome inference below does not, since
+  # it reads the refusal's text, which carries caller-supplied aliases.
+  if any(payload.get("validation_error") is True for payload in payloads):
+    return "bad_input"
   outcome = classify_tool_outcome(
     None, result,
     error if isinstance(error, Mapping) else None,

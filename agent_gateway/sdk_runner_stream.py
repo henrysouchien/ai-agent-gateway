@@ -6,7 +6,7 @@ import json
 import logging
 import sys
 import time
-from typing import TYPE_CHECKING, Any, Dict, Mapping
+from typing import TYPE_CHECKING, Any, Callable, Dict, Mapping
 
 from . import sdk_runner_helpers as _sdk_runner_helpers
 from model_authority.binding import validate_reported_identity
@@ -98,6 +98,8 @@ def _is_accepted_ui_blocks_result(tool_name: str, result: Any, error: Any) -> bo
 class _SDKRunnerStreamMixin:
   if TYPE_CHECKING:
     _capability_execution: BoundCapabilityExecution
+    _get_tool_definitions: Callable[[], list[dict[str, Any]]] | None
+    _get_tool_section_headers: Callable[[], dict[str, dict[str, str]]] | None
     _log: EventLog
     _pending_sdk_usage_deltas: list[dict[str, Any]]
     _pending_tool_calls: Dict[str, ToolCallInfo]
@@ -249,7 +251,14 @@ class _SDKRunnerStreamMixin:
         redacted_tool_input=copy.deepcopy(redacted_tool_input),
         registry_scope=copy.copy(self._resolve_run_context().registry_scope),
       )
-      display = resolve_display(tool_name, redacted_tool_input)
+      get_tool_definitions = self._get_tool_definitions
+      get_tool_section_headers = self._get_tool_section_headers
+      display = resolve_display(
+        tool_name,
+        redacted_tool_input,
+        get_tool_definitions() if get_tool_definitions is not None else (),
+        get_tool_section_headers() if get_tool_section_headers is not None else {},
+      )
       tool_start_event = {
         "type": "tool_call_start",
         "tool_call_id": tool_call_id,

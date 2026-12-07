@@ -79,13 +79,16 @@ def test_stream_error_does_not_end_a_root_turn() -> None:
   assert is_root_terminal_event(advisory) is False
   assert is_root_terminal_event({"type": "error", "error": "failed"}) is True
 
-  lone_outcome, _, _ = AutonomousRegistryStateMixin._terminal_event_outcome([advisory])
+  lone_outcome, _, _ = AutonomousRegistryStateMixin._terminal_event_outcome(
+    [advisory],
+    pause_requested=False,
+  )
   assert lone_outcome is None
 
   outcome, error, _ = AutonomousRegistryStateMixin._terminal_event_outcome([
     advisory,
     {"type": "error", "error": "provider stream failed"},
-  ])
+  ], pause_requested=False)
   assert outcome == "failed"
   assert error == "provider stream failed"
 
@@ -155,10 +158,13 @@ def test_provider_stream_failure_settles_failed_through_error_terminal() -> None
       and event.get("terminal_disposition") == "completed"
       for event in events
     )
-    outcome, _, _ = AutonomousRegistryStateMixin._terminal_event_outcome(events)
+    outcome, _, _ = AutonomousRegistryStateMixin._terminal_event_outcome(
+      events,
+      pause_requested=False,
+    )
     assert outcome == "failed"
     session = _session()
-    assert session.stream_active is False
+    assert session.turn_phase() == "idle"
     assert _state_from_session(session, events) == "failed"
 
   asyncio.run(case())

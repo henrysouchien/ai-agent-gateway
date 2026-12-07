@@ -75,7 +75,6 @@ def test_source_parser_matches_file_and_loader_parsing(tmp_path: Path) -> None:
     metadata:
       required_context: [ticker]
     semantic_metadata:
-      allowed_profiles: [advisor]
     """,
     body="Source body.\n\nSecond paragraph.",
     execution_class="node.implement",

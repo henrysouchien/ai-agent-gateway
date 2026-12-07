@@ -123,7 +123,7 @@ def test_agent_submits_through_run_agent_and_wait_reads_the_registry() -> None:
 
   async def run() -> dict[str, Any]:
     bundle, dispatcher = _setup(run_agent, grant_run_agent=True)
-    runner = types.SimpleNamespace(_task_registry=types.SimpleNamespace(get=jobs.get))
+    runner = types.SimpleNamespace(task_registry=types.SimpleNamespace(get=jobs.get))
     bundle.frame_reader.bind_job_runner(lambda: runner)
     return await _run_cell(dispatcher, """
       import json
@@ -178,7 +178,7 @@ def test_wait_times_out_with_the_job_still_pending() -> None:
 
   async def run() -> dict[str, Any]:
     bundle, dispatcher = _setup(run_agent, grant_run_agent=True)
-    runner = types.SimpleNamespace(_task_registry=types.SimpleNamespace(get=jobs.get))
+    runner = types.SimpleNamespace(task_registry=types.SimpleNamespace(get=jobs.get))
     bundle.frame_reader.bind_job_runner(lambda: runner)
     result = await _run_cell(dispatcher, """
       import json
@@ -665,17 +665,23 @@ def test_leaf_call_usage_reaches_the_commercial_producer_with_its_real_state() -
 
 
 def test_prompt_names_registered_model_call_operations() -> None:
+  reset_model_call_operations_for_tests()
   tool_def = make_code_execute_tool_def(CodeExecutionConfig())
+  assert tool_def["name"] == "code_execute"
+  schema = tool_def["input_schema"]
+  assert schema["type"] == "object"
+  assert "code" in schema["properties"]
+  assert schema["required"] == ["code"]
+
   desc = tool_def["description"]
   assert "general_completion" not in desc
-  assert "hank.completion is unsupported" in desc
-  assert "no gateway-executed completion capability is defined" in desc
-  assert "citation_review" in desc
-  assert "verification" in desc
-  assert "hank.completion(operation, material, role, effort, evidence_handles)" in desc
-  assert "hank.judge(operation, state, questions, role, effort, evidence_handles)" in desc
-  assert "hank.workpool(items, operation, mode, role, effort, context_handles, timeout)" in desc
-  assert "hank.judge_batch(operation, states, questions, role, effort, evidence_handles, wait, timeout)" in desc
+  registered_judgments = [op.name for op in list_model_call_operations(kind="judgment")]
+  assert registered_judgments == ["citation_review", "verification"]
+  for op_name in registered_judgments:
+    assert op_name in desc
+  for row in CODE_EXECUTION_DELEGATION_TOOL_DEFS:
+    sig = f"hank.{row['name']}({', '.join(row['input_schema']['properties'])})"
+    assert sig in desc
 
 
 def test_default_model_call_registry_advertises_only_gateway_judgments() -> None:
@@ -722,19 +728,24 @@ def test_describe_model_call_and_bridge_operations() -> None:
   output = json.loads(result["stdout"].strip())
   assert output["comp"]["route_kind"] == "bridge"
   assert output["comp"]["name"] == "completion"
-  assert "Unsupported" in output["comp"]["description"]
-  assert "no gateway-executed completion capability is defined" in output["comp"]["description"]
-  assert "unsupported_operation" in output["comp"]["description"]
-  assert "no next_call" in output["comp"]["description"]
+  assert output["comp"]["arguments"] == ["operation", "material", "role", "effort", "evidence_handles"]
+  assert output["comp"]["input_schema"]["required"] == ["operation"]
+  assert sorted(output["comp"]["input_schema"]["properties"]) == [
+    "effort", "evidence_handles", "material", "operation", "role",
+  ]
+  assert isinstance(output["comp"]["description"], str) and output["comp"]["description"].strip()
 
   assert output["judge"]["route_kind"] == "bridge"
   assert output["judge"]["name"] == "judge"
+  assert output["judge"]["arguments"] == ["operation", "state", "questions", "role", "effort", "evidence_handles"]
+  assert output["judge"]["input_schema"]["required"] == ["operation", "state", "questions"]
 
   assert output["gen"] == {"code": "unknown_operation", "next_call": None}
 
   assert output["cit"]["route_kind"] == "model_call"
   assert output["cit"]["name"] == "citation_review"
   assert output["cit"]["kind"] == "judgment"
+  assert output["cit"]["execution_class"] == "citation.review"
 
 
 def test_workpool_submits_controller_job_and_child_jobs() -> None:
@@ -1020,7 +1031,7 @@ def test_workpool_controller_reconstructs_from_event_log() -> None:
   assert event_log is not None
   events = [e.event for e in getattr(event_log, "_entries", ())]
   fresh_registry = TaskRegistry()
-  fresh_registry.load_from_events(events)
+  fresh_registry.load_from_events(events, complete=False)
 
   reconstructed = fresh_registry.get(cid)
   assert reconstructed is not None

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -207,39 +208,59 @@ class BatchApprovalAdmission:
       return
     approval_id = str(getattr(self.request, "approval_id", "") or "").strip()
     tool_call_id = str(getattr(self.request, "tool_call_id", "") or "").strip()
+    quarantine_fn: Callable[..., Awaitable[Any]] | None = getattr(self.store, "quarantine_ask", None)
     abort = getattr(self.store, "abort_unpublished_approval", None)
-    if not callable(abort) or not approval_id or not tool_call_id:
+    if (not callable(quarantine_fn) and not callable(abort)) or not approval_id or not tool_call_id:
       raise RuntimeError("batch approval admission cannot be aborted safely")
     for attempt in range(2):
       try:
-        result = await self.store.abort_unpublished_approval(
-          approval_id,
-          expected_tool_call_id=tool_call_id,
-          expected_user_id=self.carrier.owner_user_id,
-          expected_request_id=self.carrier.run_id,
-          expected_run_id=str(getattr(self.request, "run_id", "") or ""),
-          expected_session_id=str(
-            getattr(self.carrier.session, "session_id", "") or ""
-          ),
-          expected_channel=self.carrier.channel,
-          decision_reason="Batch approval admission aborted before publication",
-        )
-        if (
-          not isinstance(result, tuple)
-          or len(result) != 3
-          or result[2] is not True
-        ):
-          raise RuntimeError("batch approval abort durable identity mismatch")
+        if callable(quarantine_fn):
+          outcome = await quarantine_fn(
+            approval_id,
+            cancellation_id=f"quarantine:batch-abort:{approval_id}",
+            expected_tool_call_id=tool_call_id,
+            expected_user_id=self.carrier.owner_user_id,
+            expected_request_id=self.carrier.run_id,
+            expected_run_id=str(getattr(self.request, "run_id", "") or ""),
+            expected_session_id=str(
+              getattr(self.carrier.session, "session_id", "") or ""
+            ),
+            expected_channel=self.carrier.channel,
+            decider_id=self.carrier.owner_user_id,
+            decision_reason="Batch approval admission aborted before publication",
+            requested_by=self.carrier.owner_user_id,
+          )
+          if getattr(outcome, "outcome", None) == "refused":
+            raise RuntimeError("batch approval abort durable identity mismatch")
+        else:
+          result = await self.store.abort_unpublished_approval(
+            approval_id,
+            expected_tool_call_id=tool_call_id,
+            expected_user_id=self.carrier.owner_user_id,
+            expected_request_id=self.carrier.run_id,
+            expected_run_id=str(getattr(self.request, "run_id", "") or ""),
+            expected_session_id=str(
+              getattr(self.carrier.session, "session_id", "") or ""
+            ),
+            expected_channel=self.carrier.channel,
+            decision_reason="Batch approval admission aborted before publication",
+          )
+          if (
+            not isinstance(result, tuple)
+            or len(result) != 3
+            or result[2] is not True
+          ):
+            raise RuntimeError("batch approval abort durable identity mismatch")
         break
       except KeyError:
         break
       except asyncio.CancelledError:
         if attempt == 1:
           raise
-    pending = getattr(self.carrier.session, "pending_tools", {}).get(tool_call_id)
+    pending = getattr(self.carrier.session, "pending_tools", {}).get(approval_id)
     if isinstance(pending, dict) and str(pending.get("approval_id") or "") == approval_id:
-      self.carrier.session.pending_tools.pop(tool_call_id, None)
-      self.carrier.session.approval_queues.pop(tool_call_id, None)
+      self.carrier.session.pending_tools.pop(approval_id, None)
+      self.carrier.session.approval_queues.pop(approval_id, None)
 
   def release(self) -> None:
     if self.released:
@@ -803,12 +824,14 @@ class BatchApprovalProjectionRegistry:
       raise ValueError("batch approval session_id is required")
     live_ids: set[str] = set()
     pending_tools = getattr(carrier.session, "pending_tools", {})
-    for tool_call_id, pending in pending_tools.items():
+    for approval_id, pending in pending_tools.items():
       if not isinstance(pending, dict) or pending.get("status") != "approval_pending":
         continue
-      approval_id = str(pending.get("approval_id") or "").strip()
+      approval_id = str(approval_id or "").strip()
+      if str(pending.get("approval_id") or "").strip() != approval_id:
+        continue
       nonce = str(pending.get("nonce") or "").strip()
-      normalized_tool_call_id = str(tool_call_id or "").strip()
+      normalized_tool_call_id = str(pending.get("tool_call_id") or "").strip()
       if not approval_id or not nonce or not normalized_tool_call_id:
         continue
       live_ids.add(approval_id)
@@ -868,7 +891,7 @@ def approval_record_matches_projection(
 
 
 def _has_lifecycle_run_id(record: Any) -> bool:
-  """A batch row's ``run_id`` is its stage's lifecycle id; the batch is ``request_id``."""
+  """A batch row's ``run_id`` and ``request_id`` both carry the batch's control run id."""
   run_id = getattr(record, "run_id", None)
   return type(run_id) is str and bool(run_id) and run_id == run_id.strip()
 

@@ -13,6 +13,7 @@ from agent_gateway.agent_session_log_layout import (
   SESSION_LOG_LAYOUT_ENV,
   derive_v2_agent_session_log_paths,
   prepare_autonomous_session_log,
+  rebase_v2_session_log_path,
   resolve_agent_session_log_layout,
   verify_autonomous_session_log,
 )
@@ -342,3 +343,23 @@ async def test_v2_location_append_rotation_manifest_and_read_lifecycle(
   finally:
     verified.close()
     prepared.close()
+
+
+def test_a_v2_stream_recorded_under_another_base_is_named_under_this_base(
+  tmp_path: Path,
+) -> None:
+  base_a = tmp_path / "root_a" / "agent-sessions"
+  base_b = tmp_path / "root_b" / "agent-sessions"
+  stream = Path(".session-log-v2") / "s-0123456789abcdef" / "agentsess_s-0123456789abcdef_owner.jsonl"
+  assert rebase_v2_session_log_path(str(base_a / stream), base_path=str(base_b)) == str(base_b / stream)
+  # Already under this base: unchanged. Not the exact v2 shape, or not canonical: unchanged.
+  assert rebase_v2_session_log_path(str(base_b / stream), base_path=str(base_b)) == str(base_b / stream)
+  for unchanged in (
+    str(base_a / "analyst" / "session.jsonl"),
+    str(base_a / ".session-log-v2" / "session.jsonl"),
+    f"{base_a}/../{stream}",
+    "relative/.session-log-v2/s-1/log.jsonl",
+  ):
+    assert rebase_v2_session_log_path(unchanged, base_path=str(base_b)) == unchanged
+  with pytest.raises(ValueError, match="base_path must be a canonical absolute path"):
+    rebase_v2_session_log_path(str(base_a / stream), base_path="relative")

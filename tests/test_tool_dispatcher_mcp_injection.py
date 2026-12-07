@@ -1,6 +1,7 @@
 from agent_gateway.registry_scope import RegistryScope
 from gateway_test_support.run_context_test_support import run_context_for_test
 from gateway_test_support.autonomous_launch_test_support import TEST_CAPABILITY_BIND
+from gateway_test_support.mcp_meta_transport import AnsweredMcpReporting
 import asyncio
 import sys
 from pathlib import Path
@@ -20,7 +21,7 @@ def _run(coro):
   return asyncio.run(coro)
 
 
-class _CaptureMcpClient(McpClientManager):
+class _CaptureMcpClient(AnsweredMcpReporting, McpClientManager):
   def __init__(self) -> None:
     super().__init__(config_path=None)
     self.calls: list[tuple[str, dict[str, Any]]] = []

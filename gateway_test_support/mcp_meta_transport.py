@@ -1,11 +1,55 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Awaitable, Callable
 from typing import Any, Mapping
 
-from agent_gateway.mcp_client import McpClientManager
+from agent_gateway.mcp_client import McpClientManager, McpInvocationReport
 from agent_gateway.tool_dispatcher import ToolDispatcher
 from agent_gateway.tool_policy_registry import PreparedToolCall
+
+
+def answered_call_tool_reporting(
+  call_tool: Callable[..., Awaitable[Any]],
+) -> Callable[..., Awaitable[Any]]:
+  """``call_tool_reporting`` over an MCP double's ``call_tool``.
+
+  The dispatcher sends every MCP call through ``call_tool_reporting``. A double
+  answers each call it is given, so the report settles, and the call reaches
+  ``call_tool`` with the arguments the dispatcher passed.
+  """
+
+  async def call_tool_reporting(
+    name: str,
+    tool_input: Any,
+    *args: Any,
+    invocation_report: McpInvocationReport,
+    **kwargs: Any,
+  ) -> Any:
+    invocation_report.certainty = "settled"
+    return await call_tool(name, tool_input, *args, **kwargs)
+
+  return call_tool_reporting
+
+
+class AnsweredMcpReporting:
+  """An MCP double's ``call_tool_reporting``: listed first in its bases, ahead of
+  ``McpClientManager``, so the dispatcher's reporting call reaches the double's
+  own ``call_tool`` (``answered_call_tool_reporting``)."""
+
+  async def call_tool_reporting(
+    self,
+    name: str,
+    tool_input: Any,
+    *args: Any,
+    invocation_report: McpInvocationReport,
+    **kwargs: Any,
+  ) -> Any:
+    call_tool: Callable[..., Awaitable[Any]] = getattr(self, "call_tool")
+    return await answered_call_tool_reporting(call_tool)(
+      name, tool_input, *args, invocation_report=invocation_report, **kwargs,
+    )
+
 
 def _run(coro):
   return asyncio.run(coro)
@@ -25,7 +69,7 @@ def _dispatch(
     advertised_tool_names=frozenset({tool_name}),
     **kwargs,
   )
-class _FakeMcpClient(McpClientManager):
+class _FakeMcpClient(AnsweredMcpReporting, McpClientManager):
   def __init__(
     self,
     server_name: str = "portfolio-reads-mcp",

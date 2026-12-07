@@ -109,6 +109,9 @@ class _Stream(io.TextIOBase):
       remaining = memoryview(text[offset:offset + 8192].encode("utf-8"))
       while remaining:
         remaining = remaining[os.write(self._fd, remaining):]
+    if self._fd == 1:
+      # A remembering number formatted into this text was written by its cell.
+      _bridge_client._HANK_FIGURES.written(text)
     return len(text)
 
   def flush(self):
@@ -312,6 +315,19 @@ def _summarize_user_ns(user_ns: dict[str, object]) -> dict[str, str]:
     except Exception:
       continue
   return summary
+
+
+class _PercentFormats(ast.NodeTransformer):
+  """`"literal" % values` in a cell calls `_hank_percent`, which returns exactly
+  `template % values` and notes the remembering numbers it formatted (the `%`
+  operator never asks a number to format itself). Integer `%` is untouched."""
+
+  def visit_BinOp(self, node: ast.BinOp) -> ast.AST:
+    self.generic_visit(node)
+    if isinstance(node.op, ast.Mod) and isinstance(node.left, ast.Constant) and isinstance(node.left.value, str):
+      call = ast.Call(func=ast.Name(id="_hank_percent", ctx=ast.Load()), args=[node.left, node.right], keywords=[])
+      return ast.copy_location(call, node)
+    return node
 
 
 def _prelude_binding_names(tree: ast.Module) -> list[str]:
@@ -565,7 +581,26 @@ def main():
       with pending_lock:
         for waiter in pending.values():
           waiter["event"].set()
-      controls.put(({"type": "exit"}, 0))
+      # The input channel is the runner's tie to its holder. Once it has ended,
+      # by the holder closing it or dying, no cell can be delivered or answered:
+      # a cell still running must not go on without an owner.
+      end_with_group()
+
+  def end_with_group():
+    """End this runner and everything its cells started, now.
+
+    Both placements start the runner as the leader of a process group of its
+    own, so the group is the runner and its descendants: the local kernel is
+    started in a new session; in Docker the container is created with `--init`,
+    whose init process (not this runner) is process 1 and puts its one child,
+    this runner, in a new process group (observed: pid 7, group 7). When the
+    runner ends, that init exits and the container stops. A process that left
+    the group on purpose (`setsid`) is not reached; in a container it ends with
+    the container. A runner started any other way leads no group and ends alone.
+    """
+    if os.getpgrp() == os.getpid():
+      os.killpg(0, signal.SIGKILL)
+    os._exit(0)
 
   parent_pid = os.getppid()
 
@@ -573,7 +608,7 @@ def main():
     while True:
       time.sleep(1)
       if os.getppid() != parent_pid:
-        os._exit(0)
+        end_with_group()
 
   threading.Thread(target=capture_output, daemon=True).start()
   threading.Thread(target=read_input, daemon=True).start()
@@ -709,12 +744,15 @@ def main():
     cell_output["stdout_bytes"] = 0
     with active_lock:
       active.update(id=cell_id, budget=budget, fault=None)
+    _bridge_client._HANK_FIGURES.begin()
 
     def display(value, _cell_id=cell_id, _transport=transport):
       if _transport.closed or origin() != _cell_id:
         raise OSError("the originating cell has ended")
       flush_capture()
-      emit({"type": "display", "id": _cell_id, "bundle": _mime_bundle(value)}, limit=MAX_FRAME_BYTES)
+      bundle = _mime_bundle(value)
+      emit({"type": "display", "id": _cell_id, "bundle": bundle}, limit=MAX_FRAME_BYTES)
+      _bridge_client._HANK_FIGURES.written(str(bundle["text/plain"]))
       _transport.displays_emitted += 1
 
     hank_bridge._bind_cell(
@@ -728,6 +766,7 @@ def main():
       HankBridgeError=_bridge_client.HankBridgeError,
       _hank_transport=transport,
       _hank_cell_token=cell.get("cell_token"),
+      _hank_percent=_bridge_client._hank_percent,
       __file__=cell["script"],
     )
     try:
@@ -764,6 +803,7 @@ def main():
       # Implicit output is a bounded summary, unlike explicit display().
       # `print(...)` remains stdout and a None result produces no bundle.
       tree = ast.parse(code)
+      ast.fix_missing_locations(_PercentFormats().visit(tree))
       if tree.body and isinstance(tree.body[-1], ast.Expr):
         last_value = run_compiled(
           compile(
@@ -778,7 +818,9 @@ def main():
         if last_value is not None:
           user_ns["_"] = last_value
           flush_capture()
-          emit({"type": "display", "id": cell_id, "bundle": _implicit_mime_bundle(last_value)})
+          bundle = _implicit_mime_bundle(last_value)
+          emit({"type": "display", "id": cell_id, "bundle": bundle})
+          _bridge_client._HANK_FIGURES.written(bundle["text/plain"])
       else:
         run_compiled(compile(tree, "<cell>", "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT))
       # Reaching here means the cell raised nothing. A cell that called the
@@ -790,6 +832,8 @@ def main():
         if changed:
           sys.stdout.write(f"[bound in kernel: {'; '.join(changed[:3])}]\n")
           flush_capture()
+      # The figures this cell wrote reach the host once, after it ran cleanly.
+      hank_bridge._declare_figures()
     except KeyboardInterrupt as exc:
       with active_lock:
         fault = active["fault"]
@@ -799,6 +843,7 @@ def main():
       error = _cell_error(exc)
     finally:
       signal.signal(signal.SIGINT, signal.SIG_IGN)
+      _bridge_client._HANK_FIGURES.end()
       try:
         settle_cell_loop(cell_executor)
       except Exception as exc:

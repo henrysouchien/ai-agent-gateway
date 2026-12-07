@@ -352,23 +352,23 @@ Approval is built into `ToolDispatcher`.
 Flow:
 
 1. `needs_approval(tool_name, tool_input, qualifier)` returns `True`
-2. The dispatcher calls `request_approval(...)`
-3. The server appends a `tool_approval_request` event
+2. The dispatcher asks through the run's approval route: the ledger lifecycle records a request and the server appends a `tool_approval_request` event. A run with no approval route (`NoApprovalRoute`, such as an embedded `easy` agent) reaches no decider: the tool is refused with `approval_required` and never dispatched
+3. The request is recorded in the approval ledger
 4. The client calls `/api/chat/tool-approval`
 5. The dispatcher resumes on approval or returns a `user_denied` error on denial; the wait has no timer
 
-On the durable approval route, a call whose job context lets the lifecycle record its private executable binding does not wait in the turn: after the ask is published it raises `ApprovalPark`, the turn closes `awaiting_approval` with the request still `pending_user`, and the vote on `/api/chat/tool-approval` reaches the original call through the root or child Continue hook, which executes it once and continues the run. A call with no job or tenant context has no binding to continue from and waits on the live queue as above.
+On the durable approval route, a call whose job context lets the lifecycle record its private executable binding does not wait in the turn: after the ask is published it raises `ApprovalPark`, the turn closes `awaiting_approval` with the request still `pending_user`, and the vote on `/api/chat/tool-approval` reaches the original call through the root or child Continue hook, which executes it once and continues the run. A call with no job or tenant context has no binding to continue from and waits on the live queue as above; that queue is released only by a recorded vote.
 
 There is no session approval cache: each approval decides one call. `allow_tool_type=true` requests a persistent grant, which only an approval policy that permits grants mints.
 
 Important nuance:
 
-- `create_agent()` only installs built-in approval behavior for `code_execute`, and only when the resolved backend is unsandboxed subprocess execution.
-- If you want approval for arbitrary tools, use `create_gateway_app()` and construct `ToolDispatcher` with your own `needs_approval` callback. Example: [`../examples/06-tool-approval/`](../examples/06-tool-approval/)
+- `create_agent()` asks no one. An embedded agent has no approval route, so a tool its `needs_approval` callback flags is refused with `approval_required` and never run. It installs no approval of its own for `code_execute`.
+- If you want a person to approve tools, use `create_gateway_app()` and construct `ToolDispatcher` with your own `needs_approval` callback and the session's `approval_route`. Example: [`../examples/06-tool-approval/`](../examples/06-tool-approval/)
 
 ### Persistent grants and per-call authorization
 
-A persistent grant is eligibility to mint authorization for a new invocation; it is not itself executable authority. The default `SingleUserApprovalPolicy` (policy version `5`) neither looks up nor mints grants. It decides from three operator settings, every call fresh, with `allow_persistent_grant=False`: `approval_policy` is `approve_all` or `ask_all`; `approve_live_orders` is a boolean, and a live order (`irreversible`) asks unless that boolean is true; `fresh_human_owner` always asks. `ask_all` also asks for every class except `read`, `support`, and `pure_transform`. `code_execute` is `pure_transform` and never asks. The store keeps grant rows and their revocation path (`revoke_persistent_grant`) for existing rows and for a custom policy (`GATEWAY_APPROVAL_POLICY_CLASS`). A custom policy that matches a grant returns its ID as `grant_reference`; the gateway still creates a new durable approval request for the invocation and records `authorization_mode=PERSISTENT_GRANT` plus that ID in `grant_reference`.
+A persistent grant is eligibility to mint authorization for a new invocation; it is not itself executable authority. The default `SingleUserApprovalPolicy` (policy version `6`) neither looks up nor mints grants. It decides from the user's own setting (one `approval_policy` row per user in the approval store, bound at each entry), every call fresh, with `allow_persistent_grant=False`: `approval_policy` is `approve_all` or `ask_all`; a live order or a cancel (`irreversible`) asks under every setting; `fresh_human_owner` always asks. `ask_all` also asks for every class except `read`, `support`, and `pure_transform`. `code_execute` is `pure_transform` and never asks. The store keeps grant rows and their revocation path (`revoke_persistent_grant`) for existing rows and for a custom policy (`GATEWAY_APPROVAL_POLICY_CLASS`). A custom policy that matches a grant returns its ID as `grant_reference`; the gateway still creates a new durable approval request for the invocation and records `authorization_mode=PERSISTENT_GRANT` plus that ID in `grant_reference`.
 
 The per-call row binds the current actor, tool, redacted argument projection and argument hash, policy identity, and request context. For exact-planned tools, the row also binds the current plan/change identity; the trusted carrier separately proves that identity is linked to the prepared payload. The dispatcher revalidates the row against the carrier immediately before execution. For FMS ChangeSet writes, the effect interpreter rechecks the live base before the first effect. A grant therefore never authorizes reuse of a prior plan or bypasses the current validation owned by an exact executor.
 
@@ -481,13 +481,17 @@ selection.
 
 When `skills_dir` is configured:
 
-- `create_agent()` installs the `run_agent` tool automatically
+- `create_agent()` requires application-owned `tool_answerer` and explicit
+  `agent_type`, then installs the `run_agent` tool
+  (YAML uses `tool_answerer: module:callable`, a zero-argument factory)
 - `make_run_agent_handler()` spawns sub-agents through the parent runner
 - named skills are resolved by file name
 
 Sub-agents are intentionally constrained:
 
 - they get their own runner and event log
+- sealed children own independent load folds; party adapters forward to the
+  run's one sink, and sealed definitions always come from their snapshots
 - they use one immutable capability bind; a named operation declares no turn or
   cost limit, and every child meets the one soft turn ladder
 - cost is recorded on the child's `CostAccumulator` as a measurement, and

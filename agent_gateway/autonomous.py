@@ -18,7 +18,7 @@ import os
 import secrets
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
-from typing import Any, Awaitable, Callable, Coroutine, Iterable, Mapping, ParamSpec, Sequence, TypeVar
+from typing import Any, Awaitable, Callable, Coroutine, Iterable, Mapping, ParamSpec, Sequence, TypeVar, cast
 
 import httpx
 from agent_workflow_contracts.tool_registration import (
@@ -30,7 +30,7 @@ from .production_identity import ProductionSendHeld, require_production_runtime
 from .registry_scope import DeclaredRegistryScope
 
 from ._io import _atomic_write_json, _read_json_object
-from .approval_route import session_approval_route
+from .approval_route import route_store, session_approval_route
 from .agent_session_log import AgentSessionLog, slugify
 from .autonomous_output import (
   RunOutput as RunOutput,
@@ -61,8 +61,9 @@ from hank_model_transport.openai_history_fence import (
   OPENAI_SESSION_EPOCH_ENV,
   scope_provider_session_id,
 )
-from .admission import current_parent_context, root_context, root_preset_layer
-from .approval_policy import RunContext
+from .admission import AgentTypeRequired, ToolAnswerer, ToolAnswererRequired, current_parent_context, root_context, root_preset_layer
+from .tool_availability import ToolSource
+from .approval_policy import DEFAULT_APPROVAL_POLICY, RunContext
 from .containment_settings import ContainmentSettings
 from .runner import AgentRunner, ToolResultContext
 from .runner_session_lifecycle import WriterLeaseAlreadyHeldError
@@ -73,7 +74,12 @@ from .skill_lifecycle import (
 from .skills import SkillLoader
 from .skill_limits import SkillExecutionLimits
 from .session import GatewaySession, session_owner_user_id
-from .single_user_policy import pin_approval_settings
+from .single_user_policy import (
+  ApprovalSettings,
+  bound_approval_settings,
+  pin_approval_settings,
+  tenant_approval_settings,
+)
 from .sub_agent import (
   make_get_background_result_handler,
   make_get_background_result_tool_def,
@@ -713,16 +719,28 @@ _R = TypeVar("_R")
 def _pinned_to_launch_approval_settings(
   run: Callable[_P, Coroutine[Any, Any, _R]],
 ) -> Callable[_P, Coroutine[Any, Any, _R]]:
-  """A headless run binds the approval switches once, at its launch.
+  """A headless run binds its approval setting once, at its launch.
 
-  A run launched under an existing pin (an autonomous child) keeps it; any other
-  caller snapshots the live operator file here, so a later flip does not change
-  the mode a run in progress decides under.
+  A run launched under an existing binding (an autonomous child, which binds
+  its launch record) keeps it. A direct call is its own launch: it binds its
+  tenant's row from the ledger its session's route records into.
   """
 
   @functools.wraps(run)
   async def pinned(*args: _P.args, **kwargs: _P.kwargs) -> _R:
-    with pin_approval_settings():
+    settings = bound_approval_settings()
+    if settings is None:
+      session = cast(GatewaySession, kwargs["session"])
+      store = route_store(session_approval_route(session))
+      if store is None:
+        # A run whose route reaches no ledger has no row to read and no one
+        # to ask: it decides under the packaged default, whatever its user set.
+        settings = ApprovalSettings(DEFAULT_APPROVAL_POLICY)
+      else:
+        settings = await tenant_approval_settings(
+          cast(Any, store), session_owner_user_id(session), entry="run_autonomous",
+        )
+    with pin_approval_settings(settings):
       return await run(*args, **kwargs)
 
   return pinned
@@ -759,10 +777,12 @@ async def run_autonomous(
   redaction_context_factory: Callable[..., object | None] | None = None,
   tool_handlers: dict[str, LocalToolHandler] | None = None,
   code_execution_factory: Callable[..., CodeExecutionBundle | None] | None = None,
-  code_execution_binder: Callable[[CodeExecutionBundle, ToolDispatcher], None] | None = None,
+  code_execution_binder: Callable[[CodeExecutionBundle, ToolDispatcher, ToolSource | None], None] | None = None,
   tool_definitions: list[dict[str, Any]] | None = None,
   skills_dir: str | Path | None = None,
   operation_catalog: AgentOperationCatalog | None = None,
+  tool_answerer: ToolAnswerer | None = None,
+  agent_type: str | None = None,
   skills_excluded_tools: set[str] | None = None,
   outputs_dir: str | Path | None = None,
   agent_session_log: AgentSessionLog | None = None,
@@ -801,7 +821,8 @@ async def run_autonomous(
   and delivery (Telegram, webhook, or callback) on completion.
   Callers supplying session-bound code handlers also supply
   `code_execution_factory` to construct a fresh bundle on each child session
-  and `code_execution_binder` to bind its dispatcher and exact tool grant;
+  and `code_execution_binder` to bind its dispatcher, exact tool grant and the
+  child's own tool source (its sealed set, or None for no load hint);
   interpreter state must not be shared with the parent.
   Inline or file-backed MCP configuration requires a launcher-owned
   `trusted_mcp_allowed_servers`; skill metadata is not an admission policy.
@@ -815,6 +836,9 @@ async def run_autonomous(
   live one (the run settings file) here, at this standalone entry point.
   Standalone top-level skill callers must bind both `top_level_skill_name` and
   a unique `skill_run_id`; these values are trusted runtime context, not model input.
+  When constructing `run_agent` for skills or an operation catalog, the caller
+  supplies its tool-availability authority as `tool_answerer` and its explicit
+  `agent_type`; no type is inferred.
   """
   if containment is None:
     containment = ContainmentSettings()
@@ -822,6 +846,18 @@ async def run_autonomous(
     raise ValueError(
       "run_autonomous accepts either skills_dir or operation_catalog, not both"
     )
+  if (
+    (skills_dir is not None or operation_catalog is not None)
+    and "run_agent" not in (tool_handlers or {})
+    and tool_answerer is None
+  ):
+    raise ToolAnswererRequired()
+  if (
+    (skills_dir is not None or operation_catalog is not None)
+    and "run_agent" not in (tool_handlers or {})
+    and (agent_type is None or not agent_type.strip())
+  ):
+    raise AgentTypeRequired()
   if type(session) is not GatewaySession:
     raise TypeError("run_autonomous requires an exact GatewaySession")
   if not isinstance(capability_execution, BoundCapabilityExecution):
@@ -898,6 +934,7 @@ async def run_autonomous(
     session_id=sid,
     run_id=trusted_skill_run_id,
     profile="autonomous",
+    profile_name=agent_type,
     autonomous=True,
     channel=str(session.channel or "autonomous"),
     skill=trusted_skill_name,
@@ -1024,8 +1061,10 @@ async def run_autonomous(
       operation_source is not None
       and "run_agent" not in local_handlers
     ):
+      assert tool_answerer is not None
       local_handlers["run_agent"] = make_run_agent_handler(
         runner_ref,
+        tool_answerer=tool_answerer,
         parent_session=session,
         skill_loader=skill_loader,
         operation_catalog=operation_catalog,

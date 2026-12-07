@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import logging
 from contextlib import contextmanager
 from pathlib import Path
@@ -169,13 +170,17 @@ async def close_contexts(
   close_timeout_seconds: float,
   logger: logging.Logger,
   suppress_warnings: Callable[[], Any],
-  wait_for: Callable[..., Any],
+  wait_for: Callable[..., Any] | None = None,
 ) -> Exception | None:
   """Exit every context, best effort; return the first failure an exit raised.
 
   A transport's task group reports the failure that ended it only when it is
   exited, so a caller closing a connection that died under it reads the cause
   here. Nothing is raised: a close that fails must not stop the others.
+
+  Defaults to ``asyncio.timeout`` so each context exits in the calling task
+  (``asyncio.wait_for`` spawns a wrapper task on Python 3.11+, which makes
+  anyio raise ``Attempted to exit cancel scope in a different task``).
   """
   pending_contexts = list(contexts)
   contexts.clear()
@@ -183,10 +188,14 @@ async def close_contexts(
   for ctx in reversed(pending_contexts):
     try:
       with suppress_warnings():
-        await wait_for(
-          ctx.__aexit__(None, None, None),
-          timeout=close_timeout_seconds,
-        )
+        if wait_for is None:
+          async with asyncio.timeout(close_timeout_seconds):
+            await ctx.__aexit__(None, None, None)
+        else:
+          await wait_for(
+            ctx.__aexit__(None, None, None),
+            timeout=close_timeout_seconds,
+          )
     except asyncio.TimeoutError:
       logger.warning(
         "MCP context close timed out after %.1fs; continuing shutdown",
@@ -208,18 +217,21 @@ def read_claude_config(
   config_path: Path | None,
   *,
   json_load: Callable[[Any], Any],
+  read_bytes: Callable[[Path], bytes],
 ) -> dict[str, Any]:
   """Return the config object, ``{}`` when no file is configured or it does not exist.
 
   A file that exists but cannot be read, is not a JSON object, or carries a non-object
   ``mcpServers`` raises ``McpConfigError``; it is never treated as an absent config.
   """
-  if config_path is None or not config_path.exists():
+  if config_path is None:
     return {}
 
   try:
-    with open(config_path, "r", encoding="utf-8") as f:
+    with io.StringIO(read_bytes(config_path).decode("utf-8")) as f:
       data = json_load(f)
+  except FileNotFoundError:
+    return {}
   except (OSError, ValueError) as exc:
     raise McpConfigError(f"MCP config {config_path} is unreadable or not valid JSON: {exc}") from exc
 

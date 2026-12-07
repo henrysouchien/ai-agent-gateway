@@ -15,7 +15,7 @@ if str(PKG_DIR) not in sys.path:
 
 from agent_gateway.session import SessionStore
 from agent_gateway.approval_route import DurableLocalApprovalRoute
-from agent_gateway.approval_notifications import ApprovalNotificationDestination  # noqa: E402
+from agent_gateway.approval_notifications import ApprovalNotificationDestination, NotificationRefused  # noqa: E402
 from agent_gateway.approval_policy import (  # noqa: E402
   ApprovalDecision as PolicyApprovalDecision,
   ApprovalRequest,
@@ -173,7 +173,7 @@ def test_delivery_success_and_failure_preserve_pending_approval_state(tmp_path: 
     assert success_record.state == "pending_user"
 
     async def failing_sender(_row: dict[str, Any]) -> None:
-      raise RuntimeError("temporary telegram outage")
+      raise NotificationRefused("temporary telegram outage")
 
     failed_store = SQLiteApprovalStore(
       tmp_path / "failed.sqlite3",
@@ -203,7 +203,7 @@ def test_retry_failed_approval_notifications_requeues_without_duplicate_sends(tm
     async def flaky_sender(row: dict[str, Any]) -> None:
       send_attempts.append(row)
       if len(send_attempts) == 1:
-        raise RuntimeError("temporary telegram outage")
+        raise NotificationRefused("temporary telegram outage")
 
     store = SQLiteApprovalStore(
       tmp_path / "approvals.sqlite3",
@@ -220,7 +220,7 @@ def test_retry_failed_approval_notifications_requeues_without_duplicate_sends(tm
     failed_rows = await store.list_approval_notification_outbox(request.approval_id)
     assert failed_rows[0]["state"] == "failed_retryable"
     assert failed_rows[0]["attempt_count"] == 1
-    assert failed_rows[0]["last_error"] == "RuntimeError"
+    assert failed_rows[0]["last_error"] == "NotificationRefused"
 
     retry = await store.retry_failed_approval_notifications(request.approval_id)
     assert retry == {
@@ -279,7 +279,7 @@ def test_notification_retry_and_delivery_skip_resolved_approvals(tmp_path: Path)
     assert pending_rows[0]["state"] == "pending"
 
     async def failing_sender(_row: dict[str, Any]) -> None:
-      raise RuntimeError("temporary telegram outage")
+      raise NotificationRefused("temporary telegram outage")
 
     failed_store = SQLiteApprovalStore(
       tmp_path / "failed.sqlite3",
@@ -312,13 +312,7 @@ def test_lifecycle_persistence_failure_emits_no_notification_intent() -> None:
       def __init__(self) -> None:
         self.notifications: list[ApprovalRequest] = []
 
-      async def create(self, request: ApprovalRequest) -> ApprovalRequest:
-        return request
-
-      async def update_request(self, request: ApprovalRequest) -> ApprovalRequest:
-        return request
-
-      async def transition_state(self, *_args: Any, **_kwargs: Any) -> ApprovalRequest:
+      async def admit_ask(self, *_args: Any, **_kwargs: Any) -> Any:
         raise RuntimeError("approval persistence failed")
 
       async def enqueue_pending_approval_notification(self, request: ApprovalRequest) -> None:
@@ -365,7 +359,6 @@ def test_lifecycle_persistence_failure_emits_no_notification_intent() -> None:
         current_skill_admission_fn=lambda: None,
         redact_for_approval_request_fn=lambda _tool_name, _tool_input: ({}, "hash"),
         resolve_tool_class_fn=lambda _tool_name: "irreversible",
-        effective_trade_approval_decision_fn=lambda _tool_name, _tool_args, decision: decision,
         await_user_approval_via_pending_tools_fn=lambda *_args, **_kwargs: None,
       )
 

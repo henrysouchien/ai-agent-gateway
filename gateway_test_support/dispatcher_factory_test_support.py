@@ -6,8 +6,6 @@ from agent_gateway.dispatcher_factory import GatewayDispatcherDeps
 from agent_gateway.mcp_client import McpClientManager
 from agent_gateway.session import GatewaySession
 from agent_gateway.tool_dispatcher_helpers import (
-  ApprovalDecision,
-  ApprovalRequest,
   InterceptContext,
   InterceptDecision,
   ToolResult,
@@ -24,12 +22,6 @@ def _never_needs_approval(
 
 async def _local_handler(_tool_input: object) -> ToolResult:
   return {"ok": True}, None
-
-
-async def _request_approval(
-  _request: ApprovalRequest,
-) -> ApprovalDecision:
-  return ApprovalDecision(approved=False)
 
 
 async def _allow_interceptor(

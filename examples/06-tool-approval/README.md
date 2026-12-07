@@ -22,10 +22,13 @@ uvicorn agent:app --reload --port 8000
 
 ## Initialize A Session
 
+Name a human client channel at init. An approval is decided by a human caller only, and with no
+credentials resolver the session's caller kind comes from the channel the caller sends.
+
 ```bash
 SESSION_TOKEN=$(curl -s http://127.0.0.1:8000/api/chat/init \
   -H 'Content-Type: application/json' \
-  -d '{"api_key":"demo-key","user_id":"demo-user"}' \
+  -d '{"api_key":"demo-key","user_id":"demo-user","context":{"channel":"web"}}' \
   | python3 -c 'import json,sys; print(json.load(sys.stdin)["session_token"])')
 export SESSION_TOKEN
 ```

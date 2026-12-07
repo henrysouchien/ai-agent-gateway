@@ -5,6 +5,7 @@ import logging
 import shutil
 
 from ..session import GatewaySession
+from ._backends._docker import drain_pending_docker_removals
 
 log = logging.getLogger(__name__)
 
@@ -26,6 +27,12 @@ async def cleanup_code_execution(session: GatewaySession) -> None:
   reader = session.code_execution_frame_reader
   session.code_execution_frame_reader = None
   try:
+    try:
+      await drain_pending_docker_removals()
+    except asyncio.CancelledError as exc:
+      cancelled = exc
+    except BaseException as exc:
+      log.warning("code_execute pending docker container removal failed", exc_info=exc)
     outcomes = await asyncio.gather(
       *(kernel.aclose() for kernel in kernels),
       *((reader.aclose(),) if reader is not None else ()),

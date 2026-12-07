@@ -1,9 +1,8 @@
 from __future__ import annotations
 
-import json
+from collections.abc import Mapping
 from typing import Any
 
-_REPAIR_HINT_EXAMPLE_LIMIT = 600
 _DATA_GOT_DETAILS_ENTRY_LIMIT = 5
 _DATA_GOT_DETAILS_CHAR_LIMIT = 500
 
@@ -23,7 +22,7 @@ def classify_semantic_tool_error(result: Any) -> dict[str, Any] | None:
   status = result.get("status")
   if isinstance(status, str) and status.strip().lower() == "error":
     empty_detail = not status_error_has_detail(result)
-    payload = {
+    payload: dict[str, Any] = {
       "code": "tool_status_error",
       "message": _semantic_error_message(
         result,
@@ -39,8 +38,58 @@ def classify_semantic_tool_error(result: Any) -> dict[str, Any] | None:
       payload["sub_code"] = nested_code
     elif empty_detail:
       payload["sub_code"] = "empty_error_detail"
+    owner_data = _owner_error_data(result)
+    if owner_data is not None:
+      payload["data"] = owner_data
+    retryable = result.get("retryable")
+    if not isinstance(retryable, bool) and isinstance(result.get("error"), Mapping):
+      nested_retryable = result["error"].get("retryable")
+      if isinstance(nested_retryable, bool):
+        retryable = nested_retryable
+    if isinstance(retryable, bool):
+      payload["retryable"] = retryable
     return payload
 
+  # `status: unavailable` beside a typed `error_type` is the owner's refusal to
+  # answer (Risk's TransactionProviderUnavailableError.to_payload), the failure
+  # its REST route returns as 503. An `unavailable` read with no typed refusal is
+  # an answer about a section (`reason`), not a failed call.
+  error_type = result.get("error_type")
+  if (
+    isinstance(status, str)
+    and status.strip().lower() == "unavailable"
+    and isinstance(error_type, str)
+    and error_type.strip()
+  ):
+    semantic: dict[str, Any] = {
+      "code": "tool_status_unavailable",
+      "message": _semantic_error_message(result, "Tool result reported status=unavailable"),
+      "source": "status",
+      "status": status,
+      "sub_code": error_type.strip(),
+    }
+    retry_after_seconds = result.get("retry_after_seconds")
+    if isinstance(retry_after_seconds, int) and not isinstance(retry_after_seconds, bool):
+      semantic["retry_after_seconds"] = retry_after_seconds
+    return semantic
+
+  return None
+
+
+def _owner_error_data(result: dict[str, Any]) -> dict[str, Any] | None:
+  """The owner's typed repair facts (`reason`, `got`, `fix`, `example`, `next_call`).
+
+  A refusal carries them in `error.data`, in an FMS envelope's `fms_error.data`
+  (Risk's research adapter returns the FMS refusal there, beside an `error` that is
+  only a string), or in the result's own `data`. They travel on the classified
+  error as they are, so a consumer reads the owner's fields instead of text folded
+  into `message`.
+  """
+  for holder in (result.get("error"), result.get("fms_error"), result):
+    if isinstance(holder, dict):
+      data = holder.get("data")
+      if isinstance(data, dict) and data:
+        return dict(data)
   return None
 
 
@@ -52,42 +101,7 @@ def _semantic_error_message(result: dict[str, Any], fallback: str) -> str:
     validation_summary = _validation_errors_summary(nested)
   if validation_summary and "validation_errors:" not in message:
     message = f"{message}; {validation_summary}"
-  repair_hint = _repair_hint_summary(result, existing_message=message)
-  if repair_hint:
-    message = f"{message}; {repair_hint}"
   return message
-
-
-def _repair_hint_summary(result: dict[str, Any], *, existing_message: str = "") -> str:
-  """Surface structured repair hints (data.fix / data.example) to the model.
-
-  FMS door rejections ship a `fix` instruction and a concrete passing
-  `example` inside error.data; without them the model is left guessing
-  field names across retries.
-  """
-  data = None
-  nested = result.get("error")
-  if isinstance(nested, dict):
-    data = nested.get("data")
-  if not isinstance(data, dict):
-    data = result.get("data")
-  if not isinstance(data, dict):
-    return ""
-
-  parts: list[str] = []
-  fix = data.get("fix")
-  if isinstance(fix, str) and fix.strip() and "fix=" not in existing_message:
-    parts.append(f"fix={fix.strip()}")
-  example = data.get("example")
-  if example not in (None, "", {}, []) and "example=" not in existing_message:
-    try:
-      rendered = json.dumps(example, default=str, separators=(",", ":"))
-    except (TypeError, ValueError):
-      rendered = str(example)
-    if len(rendered) > _REPAIR_HINT_EXAMPLE_LIMIT:
-      rendered = rendered[: _REPAIR_HINT_EXAMPLE_LIMIT - 3].rstrip() + "..."
-    parts.append(f"example={rendered}")
-  return "; ".join(parts)
 
 
 def _base_semantic_error_message(result: dict[str, Any], fallback: str) -> str:

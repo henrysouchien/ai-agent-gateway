@@ -20,6 +20,7 @@ from agent_gateway.server_chat_helpers import (
 )
 from agent_gateway.server_models import ChatMessage, ChatRequest
 from agent_gateway.session import SessionStore, SessionStream
+from gateway_test_support.approval_policy_test_support import tenant_approval_store
 from gateway_test_support.model_defaults import SESSION_DRIVER
 from hank_model_transport.user_provider_keys import (
   ResolvedKey, ResolvedUserKeys, UserKeyPools, install_user_key_pools,
@@ -65,7 +66,7 @@ def _session(
   risk_user_id: int = 0,
   enrolled_user_key_providers: frozenset[str] = frozenset(),
 ):
-  return SessionStore().create_session(
+  session = SessionStore().create_session(
     api_key_hash="0123456789abcdef",
     user_id="alice",
     owner_user_id="101",
@@ -87,6 +88,10 @@ def _session(
     model_entitled_capabilities=CAPABILITY_IDS,
     model_entitled_keys=frozenset(INITIAL_MODEL_REGISTRY.models),
   )
+  # A chat turn binds its tenant's approval setting at entry, read from the
+  # store the session reaches; the product session always has one.
+  session.approval_store = tenant_approval_store()
+  return session
 
 
 def _inputs(
@@ -521,7 +526,7 @@ async def test_dispatch_attaches_turn_context_message_on_differ_only() -> None:
   )
   assert last_runner[-1].seen_messages[-1]["content"] == "msg 1\n\n## Context A"
   assert session.last_turn_context_message == "## Context A"
-  session.active_turn = None
+  assert session.active_turn is None
 
   # Turn 2: Context A (unchanged selection) -> NOT attached
   inputs2 = _inputs(context={"workbook": "wb1"})
@@ -536,7 +541,7 @@ async def test_dispatch_attaches_turn_context_message_on_differ_only() -> None:
     prepared_turn=prepared2,
   )
   assert last_runner[-1].seen_messages[-1]["content"] == "msg 2"
-  session.active_turn = None
+  assert session.active_turn is None
 
   # Turn 3: Context B (selection changed) -> attached
   current_context[0] = "## Context B"
@@ -597,6 +602,44 @@ def test_non_anthropic_sessions_keep_independent_handles():
   assert first.session_credential_handle is not None
   assert second.session_credential_handle is not None
   assert first.session_credential_handle.handle_id != second.session_credential_handle.handle_id
+
+
+def test_service_sessions_share_the_deployment_slot_handle_and_a_bind_materializes_on_the_other():
+  from agent_gateway.server_chat_helpers import _capability_execution_resolver_for_session
+  from agent_gateway.session import service_credential_handle_id
+
+  async def builder(*_args: Any, storage_root: Path | None = None, **_kwargs: Any) -> Any:
+    raise AssertionError("resolution must not construct a runtime")
+
+  _configure_builder(builder)
+
+  def service_session(api_key: str):
+    return SessionStore().create_session(
+      api_key_hash="0123456789abcdef", user_id="alice", owner_user_id="101", risk_user_id=101,
+      auth_config={"provider": "anthropic", "billing_mode": "byok", "auth_mode": "api", "api_key": api_key},
+      tenant_id="hank-test", credential_principal="service", allow_service_for_interactive=True,
+      model_entitled_capabilities=CAPABILITY_IDS,
+      model_entitled_keys=frozenset(INITIAL_MODEL_REGISTRY.models),
+    )
+
+  replaced = service_session("replaced-session-key")
+  replacement = service_session("replacement-session-key")
+  assert replaced.session_credential_handle is not None
+  assert replaced.session_credential_handle == replacement.session_credential_handle
+  assert replaced.session_credential_handle.handle_id == service_credential_handle_id(
+    tenant_id="hank-test", provider="anthropic",
+  )
+
+  bind = _capability_execution_resolver_for_session(
+    session=replaced, build_chat_runtime=builder,
+  ).resolve("session.driver").bind
+  assert bind.credential_principal == "service"
+  assert bind.credential_ref == replaced.session_credential_handle.handle_id
+
+  execution = _capability_execution_resolver_for_session(
+    session=replacement, build_chat_runtime=builder,
+  ).materialize_bind(bind)
+  assert execution.auth_config["api_key"] == "replacement-session-key"
 
 
 @pytest.mark.asyncio

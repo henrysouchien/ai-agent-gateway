@@ -22,6 +22,7 @@ from agent_gateway.skill_limits import (  # noqa: E402
   autonomous_skill_admission_policy_from_mapping,
   autonomous_skill_admission_policy_to_mapping,
   reconcile_skill_admission,
+  skill_admission_of_approval,
   skill_execution_limits_from_mapping,
   skill_execution_limits_to_mapping,
 )
@@ -29,6 +30,23 @@ from agent_gateway.skill_limits import (  # noqa: E402
 
 def _limits() -> SkillExecutionLimits:
   return SkillExecutionLimits()
+
+
+def test_approval_without_skill_has_no_admission() -> None:
+  assert skill_admission_of_approval(None) is None
+
+
+def test_approval_skill_restores_canonical_admission() -> None:
+  admission = ActiveSkillAdmission("quant-research", SkillExecutionLimits())
+  assert skill_admission_of_approval("quant-research") == active_skill_admission_from_mapping(
+    active_skill_admission_to_mapping(admission)
+  )
+
+
+@pytest.mark.parametrize(("skill", "error"), [(7, TypeError), ("", ValueError)])
+def test_approval_skill_rejects_noncanonical_name(skill, error) -> None:
+  with pytest.raises(error):
+    skill_admission_of_approval(skill)
 
 
 @pytest.mark.parametrize("field", ["max_tokens", "max_turns", "max_budget_usd"])

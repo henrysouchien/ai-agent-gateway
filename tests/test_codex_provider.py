@@ -130,7 +130,7 @@ def test_codex_terra_effective_compaction_trigger_is_reachable() -> None:
     160_000, provider.get_model_info("gpt-5.6-terra"), ContainmentSettings(),
   )
 
-  assert trigger == 160_000
+  assert trigger == 231_200
 
 
 def test_codex_gpt56_sol_cost_estimation_is_non_zero() -> None:
@@ -1010,3 +1010,50 @@ def test_usage_not_included_429_keeps_the_shared_verdict() -> None:
   assert failure is not None
   assert failure.kind == "billing"
   assert failure.error_code == "usage_not_included"
+
+
+@pytest.mark.parametrize(
+  ("body", "expected_reset", "warning"),
+  [
+    ('{"error":{"resets_at":2000000000,"resets_in_seconds":60}}', 2000000000, None),
+    ('{"error":{"resets_at":"private-invalid","resets_in_seconds":60}}', None, "malformed resets_at (type=str)"),
+    ('{"error":{"resets_at":null}}', None, "malformed resets_at (type=NoneType)"),
+    ('{"error":{"resets_at":"NaN","resets_in_seconds":60}}', None, "malformed resets_at (type=str)"),
+    ('{"error":{"resets_at":"Infinity","resets_in_seconds":60}}', None, "malformed resets_at (type=str)"),
+    ('{"error":{"resets_at":"-Infinity"}}', None, "malformed resets_at (type=str)"),
+    ('not-json-private', None, "unreadable body"),
+    ('{"error":{"resets_in_seconds":60}}', 1900000060, None),
+    # An instant field never becomes a delay, and a delay field never a past reset.
+    ('{"error":{"resets_at":60,"resets_in_seconds":60}}', None, "malformed resets_at (type=int)"),
+    ('{"error":{"resets_at":0}}', None, "malformed resets_at (type=int)"),
+    ('{"error":{"resets_at":-60}}', None, "malformed resets_at (type=int)"),
+    ('{"error":{"resets_at":"2030-03-17T17:46:40Z"}}', 1900000000, None),
+    ('{"error":{"resets_in_seconds":0}}', None, "malformed resets_in_seconds (type=int)"),
+    ('{"error":{"resets_in_seconds":-3600}}', None, "malformed resets_in_seconds (type=int)"),
+    ('{"error":{"resets_in_seconds":"private-invalid"}}', None, "malformed resets_in_seconds (type=str)"),
+    ('{"error":{"resets_in_seconds":null}}', None, "malformed resets_in_seconds (type=NoneType)"),
+    ('{"error":{}}', None, None),
+  ],
+)
+def test_usage_limit_reset_metadata_preserves_verdict(body, expected_reset, warning, monkeypatch, caplog) -> None:
+  from hank_model_transport.providers import codex_helpers
+
+  monkeypatch.setattr(codex_helpers.time, "time", lambda: 1900000000)
+  response = httpx.Response(
+    429, text=body, request=httpx.Request("POST", "https://example.invalid"),
+  )
+  exc = httpx.HTTPStatusError("usage_limit_reached", request=response.request, response=response)
+  setattr(exc, "error_code", "usage_limit_reached")
+  with caplog.at_level("WARNING", logger="agent_gateway.providers.codex"):
+    failure = CodexProvider().classify_credential_failure(exc)
+  assert failure is not None
+  assert failure.kind == "rate_limit"
+  assert failure.status_code == 429
+  assert failure.error_code == "usage_limit_reached"
+  assert failure.reset_at == expected_reset
+  if warning is None:
+    assert not caplog.records
+  else:
+    assert len(caplog.records) == 1
+    assert warning in caplog.records[0].getMessage()
+    assert "private" not in caplog.text

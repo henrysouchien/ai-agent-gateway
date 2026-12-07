@@ -19,6 +19,8 @@ import json
 import logging
 import os
 import random
+import stat
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field, replace
@@ -52,7 +54,7 @@ from . import mcp_client_oauth_storage as _oauth_storage
 from . import mcp_client_runtime as _runtime_helpers
 from . import mcp_client_startup as _startup_helpers
 from .approval_policy import bounded_approval_display, sha256_args
-from .single_user_policy import needs_human_approval
+from .single_user_policy import approval_constraint_for_mode, needs_human_approval
 from .autonomous_claim_broker import AutonomousClaimSigner
 from .autonomous_runner_claims import get_agent_api_claim_ttl_seconds
 from .claim_signing_authority import (
@@ -138,6 +140,39 @@ PER_USER_REAPER_INTERVAL_SECONDS = 60.0
 # does a new user wait, and the error then carries the pool's count.
 PER_USER_INSTANCE_CAP = 32
 PER_USER_DRAIN_POLL_SECONDS = 0.05
+_MCP_CONFIG_SNAPSHOTS: dict[Path, bytes] = {}
+_MCP_CONFIG_SNAPSHOT_LOCK = threading.Lock()
+
+
+class McpConfigNotRegularFileError(OSError):
+  """The selected MCP configuration exists but is not a regular file."""
+
+
+def mcp_config_snapshot(config_path: Path) -> bytes:
+  """The first successful physical read of a resolved path in this process.
+
+  Placement, startup, product digest logging and parent-side child environment
+  projection share these immutable bytes. A failed read never claims a path.
+  """
+  resolved = config_path.resolve()
+  with _MCP_CONFIG_SNAPSHOT_LOCK:
+    if resolved in _MCP_CONFIG_SNAPSHOTS:
+      return _MCP_CONFIG_SNAPSHOTS[resolved]
+    if not stat.S_ISREG(resolved.stat().st_mode):
+      raise McpConfigNotRegularFileError(str(resolved))
+    content = resolved.read_bytes()
+    _MCP_CONFIG_SNAPSHOTS[resolved] = content
+    return content
+
+
+def reset_mcp_config_snapshots() -> None:
+  """Tests replacing configuration at an already-read path must reset explicitly.
+
+  Production configuration changes require a new process, not a file rewrite.
+  """
+  with _MCP_CONFIG_SNAPSHOT_LOCK:
+    _MCP_CONFIG_SNAPSHOTS.clear()
+
 
 class _RunScopedExpansion(dict):
   """Startup/connect mapping. Not the gateway's full ambient environ."""
@@ -159,10 +194,18 @@ class McpInvocationReport:
   Start with ``certainty="settled"`` because nothing has been sent. Creating
   the SDK call task makes the outcome unknown; receiving its validated result
   settles it, including error responses. SDK validation failures stay unknown.
-  A retry without a result must not erase an earlier unknown outcome.
+  An attempt whose request the HTTP transport saw fail before any byte of it
+  was written (``ToolCallSendObservation.never_sent``) sent nothing and returns
+  the certainty it started with. A retry without a result must not erase an
+  earlier unknown outcome.
+  ``replays_dropped_stream`` records the owner's own decision for this call:
+  whether a dropped response stream is answered by one replay on a fresh
+  session (a declared idempotent read). A call it does not replay and that
+  ends ``unknown`` may have run.
   """
 
   certainty: Literal["settled", "unknown"]
+  replays_dropped_stream: bool = False
 
 
 class _McpCallKwargs(TypedDict, total=False):
@@ -223,6 +266,59 @@ def _is_dropped_response_stream(exc: BaseException) -> bool:
     and "stream ended without a response" in str(candidate).lower()
     for candidate in _config_helpers.iter_exception_tree(exc)
   )
+
+
+# The SDK logs the exception that ended a POST's SSE response at debug, then
+# answers the request with the synthesized "stream ended without a response";
+# that record is the only place the cause (an oversized event's ``SSEError``,
+# a peer reset) exists.
+_SDK_STREAMABLE_HTTP_LOGGER = "mcp.client.streamable_http"
+_SDK_SSE_STREAM_ENDED = "SSE stream ended"
+
+
+class _DroppedResponseStreamCause(logging.Filter):
+  """Raise the SDK's "SSE stream ended" record to one WARNING line; hold its other records at the logger's prior floor."""
+
+  def __init__(self, logger: logging.Logger, prior_level: int) -> None:
+    super().__init__()
+    self._logger = logger
+    self._prior_level = prior_level
+
+  def _floor(self) -> int:
+    if self._prior_level != logging.NOTSET:
+      return self._prior_level
+    parent = self._logger.parent
+    return parent.getEffectiveLevel() if parent is not None else logging.WARNING
+
+  def filter(self, record: logging.LogRecord) -> bool:
+    exc = record.exc_info[1] if record.exc_info else None
+    if record.msg != _SDK_SSE_STREAM_ENDED or exc is None:
+      return record.levelno >= self._floor()
+    where = ""
+    if isinstance(exc, httpx2.RequestError):
+      try:
+        url = exc.request.url
+      except RuntimeError:
+        pass
+      else:
+        # Host and path only: a query or userinfo can carry a credential.
+        where = f" from {url.scheme}://{url.netloc.decode('ascii')}{url.path}"
+    record.msg = "MCP response stream ended without a response%s: %s: %s"
+    record.args = (where, type(exc).__name__, exc)
+    record.exc_info = None
+    record.exc_text = None
+    record.levelno = logging.WARNING
+    record.levelname = logging.getLevelName(logging.WARNING)
+    return True
+
+
+def _surface_dropped_response_stream_causes() -> None:
+  """Let the SDK's debug record of a dropped response stream reach the gateway log at WARNING, once per process."""
+  logger = logging.getLogger(_SDK_STREAMABLE_HTTP_LOGGER)
+  if any(isinstance(existing, _DroppedResponseStreamCause) for existing in logger.filters):
+    return
+  logger.addFilter(_DroppedResponseStreamCause(logger, logger.level))
+  logger.setLevel(logging.DEBUG)
 
 
 def _stdio_recovery_delay(attempt: int) -> float:
@@ -556,10 +652,13 @@ class _PerUserGatewaySubject:
     ):
       raise ValueError("gateway session has no canonical per-user subject")
     user_email = str(session.user_email or "").strip().lower() or None
+    # The claim names the person by Risk's users.id, the id it is checked equal to above, never
+    # the gateway's own name for the session's user (a roster slug at the relay door): Risk keys a
+    # person's state by that id (Risk's isolation design, D1).
     return cls(
       user_id=owner_user_id,
       user_email=user_email,
-      claim_user_id=session.user_id,
+      claim_user_id=owner_user_id,
       claim_user_email=session.user_email or None,
     )
 
@@ -686,16 +785,20 @@ class RegisteredMcpPlannedToolCall:
 
   def materialize_authorized_input(
     self,
-    tool_call_id: str,
+    approval_id: str,
   ) -> dict[str, object]:
-    """Mint the registered post-approval credential into provider input."""
+    """Mint the registered post-approval credential into provider input.
+
+    The credential names the approval the call was authorized under, never the
+    provider's tool call id, which repeats across runs.
+    """
 
     prepared = self.prepared_call.materialize_input()
     from .raw_patch_authorization_store import encode_reference
 
     return {
       **prepared,
-      "authorization_ref": encode_reference(tool_call_id),
+      "authorization_ref": encode_reference(approval_id),
     }
 
 
@@ -712,6 +815,15 @@ class _DeclaredDownTool:
   server_name: str
   logical_server_id: str
   declaration: ToolRegistrationDeclaration
+
+
+@dataclass(frozen=True)
+class _AttestedPolicyNames:
+  """Each server's exposed name -> logical policy name, as one published topology attests it."""
+
+  definitions: tuple[object, ...]
+  routing: tuple[Dict[str, str], ...]
+  by_server: Dict[str, Mapping[str, str]]
 
 
 class McpClientManager:
@@ -768,6 +880,7 @@ class McpClientManager:
     ] | None = None,
     provider_symbol_resolver: Callable[[Any], Any] | None = None,
   ) -> None:
+    _surface_dropped_response_stream_causes()
     self._lock = asyncio.Lock()
     self._started = False
     self._configured_transport_server_names: Set[str] | None = None
@@ -915,6 +1028,8 @@ class McpClientManager:
     # Live routes with no exact static registration: out of the model-visible
     # surface, reported by readiness, answered with a typed call error.
     self._refused_mcp_routes: tuple[RefusedMcpRoute, ...] = ()
+    # Tool names offered by two or more servers: withheld, reported by readiness.
+    self._duplicate_tool_names: Dict[str, tuple[str, ...]] = {}
     self._dispatch_to_original: Dict[str, str] = {}
     self._allowed_servers = self._canonical_server_names(allowed_servers) if allowed_servers is not None else None
     self._builtin_tool_names = set(builtin_tool_names or set())
@@ -931,6 +1046,7 @@ class McpClientManager:
     self._startup_timeout = startup_timeout
     self._default_tool_timeout = default_tool_timeout
     self._strip_input_fields = strip_input_fields or set()
+    self._attested_policy_names: _AttestedPolicyNames | None = None
 
   def _canonical_server_name(self, server_name: str) -> str:
     return self._server_aliases.get(server_name, server_name)
@@ -1040,6 +1156,27 @@ class McpClientManager:
       )
     return set(configured)
 
+  def get_configured_server_configs(
+    self,
+    server_names: AbstractSet[str],
+  ) -> Dict[str, Dict[str, Any]]:
+    """The configuration entry this manager connects for each named logical server.
+
+    Read as startup reads it: the configured file plus the inline servers, an
+    alias resolved to its canonical server, and a logical route's transport
+    entry under the logical name. A name with no entry is absent. Another
+    transport that starts the same servers (the Agent SDK's) reads this, not
+    the file.
+    """
+
+    configured = self._configured_server_configs()
+    found: Dict[str, Dict[str, Any]] = {}
+    for server_name in sorted(server_names):
+      entry = configured.get(self._transport_server_name(server_name))
+      if isinstance(entry, dict):
+        found[server_name] = copy.deepcopy(entry)
+    return found
+
   async def startup(self, allowed_servers: Set[str] | None = None) -> None:
     async with self._lock:
       if self._started:
@@ -1137,6 +1274,7 @@ class McpClientManager:
       candidate._registered_mcp_descriptors_by_exposed_name
     )
     self._refused_mcp_routes = candidate._refused_mcp_routes
+    self._duplicate_tool_names = candidate._duplicate_tool_names
     for state in states:
       if state.stdio_eof is not None and state.stdio_watch_task is None:
         state.stdio_watch_task = asyncio.create_task(self._reconnect_stdio_on_eof(state))
@@ -1249,12 +1387,14 @@ class McpClientManager:
     self,
     session: _connection_helpers.McpConnectionSession,
     *,
+    name: str,
     stdio_child: _connection_helpers.StdioChildProgress | None = None,
   ) -> None:
     await _connection_helpers.verify_stdio_session_stable(
       self,
       session,
       self._connection_runtime(),
+      name=name,
       stdio_child=stdio_child,
     )
 
@@ -1270,10 +1410,49 @@ class McpClientManager:
       ]
     return copy.deepcopy(self._tool_definitions)
 
+  def get_tool_section_headers(self) -> Dict[str, Dict[str, str]]:
+    """Each exposed tool's declared section headings, for its card's detail line.
+
+    Read from the accepted catalog's tool metadata for each accepted route owner
+    (`_tool_to_server`), where the listing parsed the producer's `hank/section-headers`
+    declaration; it is never on a tool definition, so no provider or surface hash sees it.
+    """
+    headers: Dict[str, Dict[str, str]] = {}
+    if self._tool_to_server:
+      for exposed_name, server_name in self._tool_to_server.items():
+        state = self._servers.get(server_name)
+        if state is None:
+          continue
+        tool_name = (
+          exposed_name[len(state.tool_prefix):]
+          if state.tool_prefix and exposed_name.startswith(state.tool_prefix)
+          else exposed_name
+        )
+        meta = state.tool_metadata.get(tool_name)
+        declared = meta.get(_connection_helpers.SECTION_HEADERS_META_KEY) if meta else None
+        if isinstance(declared, Mapping):
+          headers[exposed_name] = dict(declared)
+      return headers
+    for state in self._servers.values():
+      for tool_name, meta in state.tool_metadata.items():
+        declared = meta.get(_connection_helpers.SECTION_HEADERS_META_KEY) if meta else None
+        if isinstance(declared, Mapping):
+          exposed_name = f"{state.tool_prefix}{tool_name}" if state.tool_prefix else tool_name
+          headers[exposed_name] = dict(declared)
+    return headers
+
   def get_refused_mcp_routes(self) -> tuple[RefusedMcpRoute, ...]:
     """Return the live routes refused for lack of an exact static registration."""
 
     return self._refused_mcp_routes
+
+  def get_duplicate_tool_names(self) -> list[dict[str, Any]]:
+    """Return each withheld tool name with every server that offers it."""
+
+    return [
+      {"name": name, "servers": list(servers)}
+      for name, servers in sorted(self._duplicate_tool_names.items())
+    ]
 
   def get_refused_mcp_route(self, exposed_name: str) -> RefusedMcpRoute | None:
     """Return the refusal record for one exposed name, if it was refused."""
@@ -1397,6 +1576,7 @@ class McpClientManager:
     policy = descriptor.declaration.semantics.approval
     approval_required = needs_human_approval(
       descriptor.declaration.semantics.effect,
+      approval_constraint_for_mode(policy.mode),
     )
     approval_reuse_key = None
     if approval_required and policy.cache_key is not None:
@@ -2065,15 +2245,57 @@ class McpClientManager:
     server_name = self._tool_to_server.get(name)
     if server_name is None:
       return None
-    try:
-      matches = tuple(
-        binding.logical_name
-        for binding in self.get_server_tool_route_bindings({server_name})
-        if binding.exposed_name == name
+    return self._policy_names_of_server(server_name).get(name)
+
+  def _policy_names_of_server(self, server_name: str) -> Mapping[str, str]:
+    """One server's exposed name -> logical policy name; nothing where its routes do not attest.
+
+    Attesting rebuilds every route binding of the server, and callers ask one name at a
+    time, so a server is attested once per published topology. Publication and shutdown
+    replace the definition containers, and a kept answer read from other containers, or
+    under name-routing maps that no longer say what they said, is discarded here.
+    """
+    definitions = (
+      self._servers,
+      self._tool_definitions,
+      self._logical_tool_definitions,
+      self._logical_alias_generation,
+    )
+    routing = (
+      self._tool_to_server,
+      self._prefixed_to_original,
+      self._dispatch_to_original,
+      self._logical_server_routes,
+    )
+    attested = self._attested_policy_names
+    if (
+      attested is None
+      or any(held is not live for held, live in zip(attested.definitions, definitions))
+      or attested.routing != routing
+    ):
+      attested = _AttestedPolicyNames(
+        definitions=definitions,
+        routing=tuple(dict(names) for names in routing),
+        by_server={},
       )
-    except (TypeError, ValueError):
-      return None
-    return matches[0] if len(matches) == 1 else None
+      self._attested_policy_names = attested
+    names = attested.by_server.get(server_name)
+    if names is None:
+      attesting: Dict[str, str] = {}
+      ambiguous: set[str] = set()
+      try:
+        for binding in self.get_server_tool_route_bindings({server_name}):
+          if binding.exposed_name in attesting:
+            ambiguous.add(binding.exposed_name)
+          attesting[binding.exposed_name] = binding.logical_name
+      except (TypeError, ValueError):
+        attesting = {}
+      # Two routes under one exposed name attest no single policy name.
+      for exposed_name in ambiguous:
+        attesting.pop(exposed_name, None)
+      names = attesting
+      attested.by_server[server_name] = names
+    return names
 
   def get_provider_id_for_tool(self, name: str) -> str | None:
     """Return the trusted provider selected by this tool's transport route."""
@@ -2519,13 +2741,14 @@ class McpClientManager:
     )
     await host.close()
 
-  def _schedule_drain(self, state: _PerUserServerState, reason: str) -> None:
+  def _schedule_drain(self, state: _PerUserServerState, reason: str) -> asyncio.Task[None] | None:
     if state.draining:
-      return
+      return None
     state.draining = True
     task = asyncio.create_task(self._close_per_user_when_drained(state, reason))
     self._drain_tasks.add(task)
     task.add_done_callback(self._drain_tasks.discard)
+    return task
 
   def _retire_per_user_spawn_lock(self, key: tuple[str, str]) -> None:
     lock = self._per_user_spawn_locks.get(key)
@@ -2553,6 +2776,33 @@ class McpClientManager:
   def _ensure_per_user_reaper(self) -> None:
     if self._per_user_reaper_task is None or self._per_user_reaper_task.done():
       self._per_user_reaper_task = asyncio.create_task(self._run_per_user_reaper())
+
+  def _live_per_user_count(
+    self,
+    server_name: str,
+    *,
+    excluding_host: _PerUserChildHost | None = None,
+  ) -> int:
+    """Count every live or starting per-user child permit for ``server_name``.
+
+    Each live host in ``_per_user_hosts`` holds one permit across
+    ``serving -> draining -> closed``; ``_per_user_spawn_reservations`` holds
+    permits for starting/abandoned hosts before ``ready`` settles. Cache
+    membership alone never releases a permit while a host is still draining.
+    """
+    live_hosts = sum(
+      1
+      for host in self._per_user_hosts
+      if host.server_name == server_name
+      and host.ready.done()
+      and host is not excluding_host
+    )
+    hostless_cached = sum(
+      1
+      for (candidate_server, _candidate_user), state in self._per_user_servers.items()
+      if candidate_server == server_name and state.host is None
+    )
+    return live_hosts + hostless_cached + self._per_user_spawn_reservations.get(server_name, 0)
 
   async def _get_per_user_server(
     self,
@@ -2609,38 +2859,54 @@ class McpClientManager:
                 self._schedule_drain(expired, "broker_mint_failed")
             raise
         current = self._per_user_servers.get(key)
-        old_state = None
-        if current is not None:
-          old_state = self._per_user_servers.pop(key, None)
-        else:
-          server_count = sum(
-            candidate_server == server_name
-            for candidate_server, _candidate_user in self._per_user_servers
-          )
-          server_count += self._per_user_spawn_reservations.get(server_name, 0)
-          if server_count >= PER_USER_INSTANCE_CAP:
-            idle = [
-              (candidate.last_used_at, candidate_key, candidate)
-              for candidate_key, candidate in self._per_user_servers.items()
-              if candidate_key[0] == server_name and candidate.active_calls == 0
-            ]
-            if not idle:
-              pool = (
-                f"({server_count} of {PER_USER_INSTANCE_CAP} instances in use); "
-                "retry when a running call finishes"
-              )
-              raise _PerUserMcpError(
-                "mcp_user_authority_unavailable" if http else "sheets_unavailable",
-                (
-                  f"Per-user MCP instance capacity reached {pool}"
-                  if http
-                  else f"Google Sheets per-user instance capacity reached {pool}"
-                ),
-              )
-            _, evict_key, evicted = min(idle)
-            self._per_user_servers.pop(evict_key, None)
-            self._schedule_drain(evicted, "instance_cap_eviction")
-            self._retire_per_user_spawn_lock(evict_key)
+        # An idle, non-draining current child hands its permit over to its replacement
+        # (and is restored if spawn fails). For eviction of another user's idle child,
+        # await the scheduled drain task so its permit is released only on actual host
+        # transport exit before spawning the replacement (w-82a8dc, Dispatch F4).
+        replaceable_idle = (
+          current is not None
+          and current.active_calls == 0
+          and not current.draining
+        )
+        server_count = self._live_per_user_count(
+          server_name,
+          excluding_host=current.host if (current is not None and replaceable_idle) else None,
+        )
+        if replaceable_idle and current is not None and current.host is None:
+          server_count = max(0, server_count - 1)
+        if server_count >= PER_USER_INSTANCE_CAP:
+          idle = [
+            (candidate.last_used_at, candidate_key, candidate)
+            for candidate_key, candidate in self._per_user_servers.items()
+            if candidate_key[0] == server_name
+            and candidate_key != key
+            and candidate.active_calls == 0
+            and not candidate.draining
+          ]
+          if not idle:
+            if force and discard_current_on_failure and current is not None:
+              expired = self._per_user_servers.pop(key, None)
+              if expired is not None:
+                self._schedule_drain(expired, "capacity_refused_expired")
+            pool = (
+              f"({server_count} of {PER_USER_INSTANCE_CAP} instances in use); "
+              "retry when a running call finishes"
+            )
+            raise _PerUserMcpError(
+              "mcp_user_authority_unavailable" if http else "sheets_unavailable",
+              (
+                f"Per-user MCP instance capacity reached {pool}"
+                if http
+                else f"Google Sheets per-user instance capacity reached {pool}"
+              ),
+            )
+          _, evict_key, evicted = min(idle)
+          self._per_user_servers.pop(evict_key, None)
+          drain_task = self._schedule_drain(evicted, "instance_cap_eviction")
+          if isinstance(drain_task, asyncio.Task):
+            await drain_task
+          self._retire_per_user_spawn_lock(evict_key)
+        old_state = self._per_user_servers.pop(key, None) if current is not None else None
         self._per_user_spawn_reservations[server_name] = (
           self._per_user_spawn_reservations.get(server_name, 0) + 1
         )
@@ -2683,17 +2949,24 @@ class McpClientManager:
     )
 
   def resolve_tool_name(self, server_name: str, original_name: str) -> str | None:
-    """Return the exposed tool name for a server-owned tool."""
+    """Return the exposed tool name for a server-owned tool; a refused route resolves to ``None``."""
     server_name = self._canonical_server_name(server_name)
+    refused_names = self._refused_mcp_exposed_names()
     if server_name in self._logical_server_routes:
       for exposed_name, owner in self._tool_to_server.items():
-        if owner == server_name and self.get_original_tool_name(exposed_name) == original_name:
+        if (
+          owner == server_name
+          and exposed_name not in refused_names
+          and self.get_original_tool_name(exposed_name) == original_name
+        ):
           return exposed_name
       return None
     state = self._servers.get(server_name)
     if state is None:
       return None
     exposed_name = f"{state.tool_prefix}{original_name}" if state.tool_prefix else original_name
+    if exposed_name in refused_names:
+      return None
     return exposed_name if self._tool_to_server.get(exposed_name) == server_name else None
 
   def _translate_provider_symbol(
@@ -2771,6 +3044,19 @@ class McpClientManager:
       )
       return fallback_class
 
+  def _has_call_tool_only_override(self) -> bool:
+    has_call_tool_override = (
+      "call_tool" in self.__dict__
+      or type(self).call_tool is not McpClientManager.call_tool
+    )
+    if not has_call_tool_override:
+      return False
+    has_call_tool_reporting_override = (
+      "call_tool_reporting" in self.__dict__
+      or type(self).call_tool_reporting is not McpClientManager.call_tool_reporting
+    )
+    return not has_call_tool_reporting_override
+
   async def call_tool(
     self,
     name: str,
@@ -2781,7 +3067,12 @@ class McpClientManager:
     allow_uncertain_replay: bool = True,
     trusted_dispatch_scope: Mapping[str, object] | None = None,
   ) -> Tuple[Any | None, Dict[str, Any] | None]:
-    return await self.call_tool_reporting(
+    target = (
+      self._call_tool_reporting_impl
+      if self._has_call_tool_only_override()
+      else self.call_tool_reporting
+    )
+    return await target(
       name,
       tool_input,
       meta,
@@ -2793,6 +3084,47 @@ class McpClientManager:
     )
 
   async def call_tool_reporting(
+    self,
+    name: str,
+    tool_input: Dict[str, Any] | PreparedToolCall,
+    meta: Dict[str, Any] | None = None,
+    abort_event: asyncio.Event | None = None,
+    gateway_session: Any | None = None,
+    allow_uncertain_replay: bool = True,
+    trusted_dispatch_scope: Mapping[str, object] | None = None,
+    *,
+    invocation_report: McpInvocationReport,
+  ) -> Tuple[Any | None, Dict[str, Any] | None]:
+    # A subclass or test double that overrides only `call_tool` (on the class or
+    # instance) must not be silently bypassed when the dispatcher calls
+    # `call_tool_reporting`. Subclasses that call `super().call_tool(...)` enter
+    # `_call_tool_reporting_impl` directly, avoiding recursion. Dual wrappers
+    # that wrap both `call_tool` and `call_tool_reporting` (e.g. `api/mcp_client.py`)
+    # and observers that wrap only `call_tool_reporting` (e.g. provider readiness)
+    # go straight through `_call_tool_reporting_impl`.
+    if self._has_call_tool_only_override():
+      invocation_report.certainty = "settled"
+      return await self.call_tool(
+        name,
+        tool_input,
+        meta=meta,
+        abort_event=abort_event,
+        gateway_session=gateway_session,
+        allow_uncertain_replay=allow_uncertain_replay,
+        trusted_dispatch_scope=trusted_dispatch_scope,
+      )
+    return await self._call_tool_reporting_impl(
+      name,
+      tool_input,
+      meta,
+      abort_event,
+      gateway_session,
+      allow_uncertain_replay,
+      trusted_dispatch_scope,
+      invocation_report=invocation_report,
+    )
+
+  async def _call_tool_reporting_impl(
     self,
     name: str,
     tool_input: Dict[str, Any] | PreparedToolCall,
@@ -2840,6 +3172,7 @@ class McpClientManager:
       and registered_descriptor.declaration.semantics.idempotent
       and registered_descriptor.declaration.semantics.effect in _READ_ONLY_POLICY_CLASSES
     )
+    invocation_report.replays_dropped_stream = dropped_stream_replay_allowed
     server_name = self._tool_to_server.get(name)
     if not server_name:
       if still_down and self._tool_registration_catalog is not None:
@@ -2916,6 +3249,8 @@ class McpClientManager:
         return None, _sheets_gateway_error(payload)
       return None, {
         "code": "mcp_tool_error",
+        "sub_code": "mcp_server_unavailable",
+        "pre_dispatch": True,
         "message": f"MCP server unavailable: {server_name}",
       }
     down_error = (
@@ -2966,6 +3301,7 @@ class McpClientManager:
           return None, {
             "code": "mcp_tool_error",
             "sub_code": "missing_user_identity",
+            "pre_dispatch": True,
             "message": "User-scoped MCP requires an authenticated user identity.",
           }
         payload = _gateway_sheets_error_payload(
@@ -2990,6 +3326,7 @@ class McpClientManager:
           return None, {
             "code": "mcp_tool_error",
             "sub_code": exc.code,
+            "pre_dispatch": True,
             "message": str(exc),
           }
         action = "connect_sheets" if exc.code == "sheets_not_connected" else "retry"
@@ -3341,11 +3678,14 @@ class McpClientManager:
     if meta is not None:
       call_kwargs["meta"] = meta
     started = time.monotonic()
-    call_task = asyncio.create_task(session.call_tool(
-      original_name,
-      tool_input,
-      **call_kwargs,
-    ))
+    observation = _connection_helpers.ToolCallSendObservation()
+    call_task = asyncio.create_task(
+      session.call_tool(original_name, tool_input, **call_kwargs),
+      context=_connection_helpers.tool_call_context(observation),
+    )
+    certainty_before_send = (
+      invocation_report.certainty if invocation_report is not None else None
+    )
     if invocation_report is not None:
       invocation_report.certainty = "unknown"
     abort_task: asyncio.Task[Any] | None = None
@@ -3385,7 +3725,14 @@ class McpClientManager:
         ):
           invocation_report.certainty = "settled"
         raise asyncio.CancelledError()
-      result = await call_task
+      try:
+        result = await call_task
+      except Exception:
+        # The transport saw this attempt's request fail before any byte of it
+        # was written: the attempt sent nothing, so it adds no unknown outcome.
+        if invocation_report is not None and certainty_before_send is not None and observation.never_sent:
+          invocation_report.certainty = certainty_before_send
+        raise
       if invocation_report is not None:
         invocation_report.certainty = "settled"
       return result
@@ -4007,6 +4354,7 @@ class McpClientManager:
     async with self._lock:
       self._registered_mcp_descriptors_by_exposed_name = MappingProxyType({})
       self._refused_mcp_routes = ()
+      self._duplicate_tool_names = {}
       if not self._started and not self._servers:
         return
 
@@ -4103,8 +4451,10 @@ class McpClientManager:
       logical_server_routes=self._logical_server_routes,
       logical_tool_aliases=self._logical_tool_aliases,
       policy_server_for_tool=policy_server_for_tool,
+      withheld_sources=result.withheld_sources,
       transport_only_servers=self._transport_only_server_names(),
     )
+    self._duplicate_tool_names = result.duplicate_tool_names | alias_result.withheld_aliases
     self._tool_definitions = alias_result.tool_definitions
     self._tool_to_server = alias_result.tool_to_server
     self._dispatch_to_original = alias_result.dispatch_to_original
@@ -4156,8 +4506,9 @@ class McpClientManager:
       close_timeout_seconds=close_timeout_seconds,
       logger=log,
       suppress_warnings=_suppress_mcp_stdio_termination_fallback_warnings,
-      wait_for=asyncio.wait_for,
     )
 
   def _read_claude_config(self) -> Dict[str, Any]:
-    return _runtime_helpers.read_claude_config(self._config_path, json_load=json.load)
+    return _runtime_helpers.read_claude_config(
+      self._config_path, json_load=json.load, read_bytes=mcp_config_snapshot,
+    )

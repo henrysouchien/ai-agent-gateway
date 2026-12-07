@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import hashlib
 from itertools import count
 import json
@@ -23,17 +24,18 @@ from agent_gateway.autonomous_launch_envelope import (
 )
 from model_authority.bind import CapabilityBind
 from model_authority.current import INITIAL_MODEL_REGISTRY, INITIAL_MODEL_SELECTION_POLICY
-from agent_gateway.control_plane import runs as runs_module
 from agent_gateway.control_plane import runs_helpers as helpers_module
 from agent_gateway.control_plane import runs_models as models_module
 from agent_gateway.claim_signing_authority import GatewayClaimSigningAuthority
+from agent_gateway.launch_facts import LaunchFacts
 from agent_gateway.skill_limits import (
   AutonomousSkillAdmissionPolicy,
   SkillExecutionLimits,
 )
 from agent_gateway.session import GatewaySession
+from agent_gateway.tool_availability import parse_tool_rules_document
 
-from .manifest_helpers import TASK_MANIFEST_VERSION, write_v6_manifest
+from .manifest_helpers import TASK_MANIFEST_VERSION, read_run_manifest, store_run_manifest, write_v6_manifest
 from gateway_test_support.control_plane_identity import fake_identity_resolver
 from gateway_test_support.control_plane_autonomous import (
   API_KEY,
@@ -54,6 +56,7 @@ def test_control_plane_run_status_vocab_normalizes_internal_states() -> None:
     "failed",
     "interrupted",
     "cancelled",
+    "paused",
   }
 
 
@@ -116,7 +119,6 @@ semantic_metadata:
   scheduling:
     eligibility: ineligible
     opt_in: not_required
-  allowed_profiles: [analyst]
 ---
 Run the resumable test skill.
 """,
@@ -183,10 +185,38 @@ def test_dispatch_leaves_skill_launchability_to_the_runner(
   assert len(processes) == 2
 
 
+def test_dispatch_of_a_skill_the_directory_does_not_define_is_refused_typed(
+  monkeypatch,
+  tmp_path,
+) -> None:
+  processes, _envs = _install_fake_spawn(monkeypatch)
+  skills_dir = tmp_path / "skills"
+  _write_resumable_skill(skills_dir)
+  app = _make_app(monkeypatch, tmp_path, control_skills_dir=skills_dir)
+
+  with TestClient(app) as client:
+    refused = client.post(
+      "/api/control/runs",
+      headers=_headers(_control_session(client, "alice")),
+      json={
+        "kind": "autonomous",
+        "profile": "analyst",
+        "mode": "skill",
+        "skill": "absent-skill",
+      },
+    )
+
+  assert refused.status_code == 422, refused.text
+  assert refused.json()["detail"]["code"] == "operation_unavailable"
+  assert "Skill 'absent-skill' not found" in refused.json()["detail"]["detail"]
+  assert processes == []
 
 
 class _EmptyControlSkillCatalog:
   def list_skills(self) -> tuple:
+    return ()
+
+  def list_unlisted_skill_names(self) -> tuple:
     return ()
 
   def resolve_skill(self, _name: object) -> object:
@@ -484,6 +514,57 @@ def test_autonomous_resume_uses_live_role_in_both_directions(
     assert "ANALYST_DEV_MODE" not in envs[1]
 
 
+def test_autonomous_start_and_resume_seal_the_dispatching_sessions_capabilities(
+  monkeypatch,
+  tmp_path,
+) -> None:
+  """POST /api/control/runs and its resume hand the dispatching session's capabilities to the
+  launch: the child's sealed session holds them, so an enrolled invite admitted at launch can
+  dispatch the route admission checked (R24 operation-admission (1))."""
+  processes, envs = _install_fake_spawn(monkeypatch)
+  skills_dir = tmp_path / "skills"
+  _write_resumable_skill(skills_dir)
+  app = _make_app(monkeypatch, tmp_path, control_skills_dir=skills_dir)
+
+  def sealed(env: dict[str, str]) -> tuple[str, ...]:
+    return verify_autonomous_launch_envelope(
+      HMAC_KEY,
+      Path(env[AUTONOMOUS_CAPABILITY_ENVELOPE_FILE_ENV]).read_text(encoding="utf-8"),
+    ).session_authority.ordinary_authority.capabilities
+
+  with TestClient(app) as client:
+    session_payload = _control_session(client, "alice")
+    session = app.state.auth.session_store.get_session(session_payload["session_id"])
+    assert session is not None
+    session.capabilities = frozenset({"enrolled_idea_workbench_write"})
+    headers = {"Authorization": f"Bearer {app.state.auth.issue_token(session)}"}
+    started = client.post(
+      "/api/control/runs",
+      headers=headers,
+      json={
+        "kind": "autonomous",
+        "profile": "analyst",
+        "mode": "skill",
+        "skill": "resumable-skill",
+        "context": "Original work packet",
+      },
+    )
+    assert started.status_code == 200, started.text
+    assert sealed(envs[0]) == ("enrolled_idea_workbench_write",)
+
+    original = app.state.subprocess_registry._tasks["bg_0"]
+    original.state = "failed"
+    original.exit_code = 1
+    original.completed_at = time.time()
+    processes[0].returncode = 1
+    session.capabilities = frozenset({"team_workspace_write"})
+    headers = {"Authorization": f"Bearer {app.state.auth.issue_token(session)}"}
+    resumed = client.post("/api/control/runs/bg_0/resume", headers=headers, json={})
+    assert resumed.status_code == 200, resumed.text
+    # Resume follows current authority: the resuming session's capabilities, not the original's.
+    assert sealed(envs[1]) == ("team_workspace_write",)
+
+
 
 
 
@@ -601,6 +682,7 @@ def test_live_two_user_run_matrix_is_disjoint_and_cross_user_actions_are_404(
       user_email=kwargs.get("user_email"),
       user_aliases=list(kwargs.get("user_aliases") or []),
       identity_status=kwargs.get("identity_status") or "legacy_user_id_fallback",
+      job_id=kwargs.get("job_id"),
       state="running",
       exit_code=None,
       error=None,
@@ -622,9 +704,21 @@ def test_live_two_user_run_matrix_is_disjoint_and_cross_user_actions_are_404(
       schedule_id=None,
       schedule_name=None,
       capability_bind=None,
+      admitted_context=None,
+      process_reap=None,
       log_path=log_path,
       events_path=None,
       tool_result_spill_dir=None,
+      child_completion=None,
+      shutdown_window_expiry=None,
+      pause_requested_at_ns=None,
+      cancellation_requested=False,
+      shutdown_requested=False,
+      is_owned_by=(
+        lambda owner_user_id, _owner=str(kwargs.get("owner_user_id") or "").strip(): (
+          bool(_owner) and _owner == str(owner_user_id or "").strip()
+        )
+      ),
       cmd=["recorded-fake-run"],
     )
     return {"task_id": task_id, "run_id": task_id}
@@ -636,6 +730,7 @@ def test_live_two_user_run_matrix_is_disjoint_and_cross_user_actions_are_404(
   async def fake_cancel(task_id: str) -> dict[str, Any]:
     record = registry._tasks[task_id]
     record.state = "killed"
+    record.cancellation_requested = True
     record.proc.returncode = -15
     record.completed_at = time.time()
     return {"task_id": task_id, "state": "killed"}
@@ -732,6 +827,10 @@ def test_autonomous_control_route_requires_and_uses_installed_claim_authority(
   record = SimpleNamespace(
     task_id="bg_stub",
     control_run_id="bg_stub",
+    owner_user_id="alice",
+    event_lines=[],
+    cancellation_requested=False,
+    shutdown_requested=False,
     log_path=tmp_path / "bg_stub.log",
     started_at=1,
     cmd=["stub-runner"],
@@ -745,15 +844,13 @@ def test_autonomous_control_route_requires_and_uses_installed_claim_authority(
     return {"task_id": record.task_id}
 
   installed_app.state.subprocess_registry.start = stub_start
-  monkeypatch.setattr(
-    runs_module,
-    "_autonomous_task_for_user",
-    lambda registry, task_id, owner_user_id: record,
+  installed_app.state.subprocess_registry.run_for_owner = (
+    lambda _control_run_id, _owner_user_id: record
   )
   monkeypatch.setattr(
-    runs_module,
+    helpers_module,
     "_autonomous_run_from_task",
-    lambda _record, *, skills_dir=None: models_module.AutonomousRunResponse(
+    lambda _record, *, registry, pending_approval_refs: models_module.AutonomousRunResponse(
       kind="autonomous",
       run_id=record.control_run_id,
       task_id=record.task_id,
@@ -899,7 +996,7 @@ def test_autonomous_runs_are_scoped_by_canonical_owner_alias(monkeypatch, tmp_pa
       }
     ]
 
-    manifest = json.loads((_autonomous_log_dir(tmp_path) / "bg_0.task.json").read_text(encoding="utf-8"))
+    manifest = read_run_manifest(_autonomous_log_dir(tmp_path))
     assert manifest["manifest_version"] == TASK_MANIFEST_VERSION
     assert manifest["owner_user_id"] == "1"
     assert manifest["user_id"] == "1"
@@ -965,7 +1062,7 @@ def test_autonomous_dispatch_persists_redacted_dispatch_scope(monkeypatch, tmp_p
     assert envelope.session_authority.dispatch_scope is not None
     assert envelope.session_authority.dispatch_scope.receipt() == dispatch_scope
 
-    manifest = json.loads((_autonomous_log_dir(tmp_path) / "bg_0.task.json").read_text(encoding="utf-8"))
+    manifest = read_run_manifest(_autonomous_log_dir(tmp_path))
     assert manifest["dispatch_scope"] == dispatch_scope
 
     detail = client.get("/api/control/runs/bg_0", headers=_headers(alice))
@@ -1187,7 +1284,8 @@ def test_rehydrated_autonomous_run_event_derived_fields(monkeypatch, tmp_path) -
   assert runs[0]["skill_run_ids"] == ["skill-run-1"]
   assert runs[0]["current_verdict"] == {
     "verdict_token": "monitor",
-    "confidence": "medium",
+    # A log written before the one scale holds a lower-case label; it reads as its label.
+    "confidence": "MEDIUM",
     "one_line_summary": "Watch the setup",
     "skill_run_id": "skill-run-1",
   }
@@ -1450,6 +1548,183 @@ def test_blocked_run_projects_failed_and_resume_route_accepts_it(
   assert resumed.json()["resumed_from"] == "bg_0"
 
 
+def _inbox_kinds(record) -> list[str]:
+  return [
+    json.loads(line)["kind"]
+    for line in record.operator_inbox_path.read_text(encoding="utf-8").splitlines()
+  ]
+
+
+def _wait_for_settled_state(client: TestClient, run_id: str, headers) -> dict[str, Any]:
+  # Bounds a hang, never a speed.
+  deadline = time.monotonic() + 30
+  while True:
+    payload = client.get(f"/api/control/runs/{run_id}", headers=headers).json()
+    if payload["state"] != "running" or time.monotonic() >= deadline:
+      return payload
+    time.sleep(0.02)
+
+
+def test_dispatch_and_resume_on_a_busy_approval_ledger_are_the_named_retryable_refusal(
+  monkeypatch,
+  tmp_path,
+) -> None:
+  from agent_gateway import approval_store
+
+  processes, _envs = _install_fake_spawn(monkeypatch)
+  skills_dir = tmp_path / "skills"
+  _write_resumable_skill(skills_dir)
+  app = _make_app(monkeypatch, tmp_path, control_skills_dir=skills_dir)
+  dispatch = {
+    "kind": "autonomous",
+    "profile": "analyst",
+    "mode": "skill",
+    "skill": "resumable-skill",
+    "context": "Original work packet",
+  }
+  refusal = {
+    "error": "approval_ledger_unavailable",
+    "detail": "Approval store unavailable",
+    "retryable": True,
+  }
+
+  with TestClient(app) as client:
+    alice = _control_session(client, "alice", email="alice@example.com")
+    first = client.post("/api/control/runs", headers=_headers(alice), json=dispatch)
+    assert first.status_code == 200, first.text
+    record = app.state.subprocess_registry._tasks["bg_0"]
+    record.state = "failed"
+    record.exit_code = 1
+    record.completed_at = time.time()
+    processes[0].returncode = 1
+
+    # The launch reads its owner's approval_policy row from the gateway's ledger.
+    # Another opener holds the ledger's custody lock, so that read is refused.
+    monkeypatch.setattr(approval_store, "_CUSTODY_WAIT_SECONDS", 0.05)
+    ledger_dir = app.state.gateway_approval_store.path.parent
+    holder = os.open(ledger_dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+      fcntl.flock(holder, fcntl.LOCK_EX)
+      busy_dispatch = client.post("/api/control/runs", headers=_headers(alice), json=dispatch)
+      busy_resume = client.post("/api/control/runs/bg_0/resume", headers=_headers(alice), json={})
+    finally:
+      os.close(holder)
+
+    assert busy_dispatch.status_code == 503, busy_dispatch.text
+    assert busy_dispatch.json() == refusal
+    assert busy_resume.status_code == 503, busy_resume.text
+    assert busy_resume.json() == refusal
+    assert sorted(app.state.subprocess_registry._tasks) == ["bg_0"]
+
+    dispatched = client.post("/api/control/runs", headers=_headers(alice), json=dispatch)
+    resumed = client.post("/api/control/runs/bg_0/resume", headers=_headers(alice), json={})
+
+  assert dispatched.status_code == 200, dispatched.text
+  assert resumed.status_code == 200, resumed.text
+  assert resumed.json()["resumed_from"] == "bg_0"
+
+
+def test_pause_route_stops_a_resumable_run_that_resume_then_continues(
+  monkeypatch,
+  tmp_path,
+) -> None:
+  processes, _envs = _install_fake_spawn(monkeypatch)
+  skills_dir = tmp_path / "skills"
+  _write_resumable_skill(skills_dir)
+  app = _make_app(monkeypatch, tmp_path, control_skills_dir=skills_dir)
+
+  with TestClient(app) as client:
+    alice = _control_session(client, "alice", email="alice@example.com")
+    bob = _control_session(client, "bob", email="bob@example.com")
+    start = client.post(
+      "/api/control/runs",
+      headers=_headers(alice),
+      json={
+        "kind": "autonomous",
+        "profile": "analyst",
+        "mode": "skill",
+        "skill": "resumable-skill",
+        "context": "Original work packet",
+      },
+    )
+    assert start.status_code == 200, start.text
+    record = app.state.subprocess_registry._tasks["bg_0"]
+    live = client.get("/api/control/runs/bg_0", headers=_headers(alice)).json()
+    assert live["state"] == "running"
+    assert live["pausable"] is True
+    assert live["resumable"] is False
+
+    foreign = client.post("/api/control/runs/bg_0/pause", headers=_headers(bob))
+    assert foreign.status_code == 404, foreign.text
+    assert _inbox_kinds(record) == []
+
+    first = client.post("/api/control/runs/bg_0/pause", headers=_headers(alice))
+    repeat = client.post("/api/control/runs/bg_0/pause", headers=_headers(alice))
+    assert first.status_code == 200, first.text
+    assert repeat.status_code == 200, repeat.text
+    assert first.json()["state"] == repeat.json()["state"] == "running"
+    assert _inbox_kinds(record) == ["operator_pause"]
+
+    # The child stops at its safe boundary: its paused root terminal is
+    # acknowledged over the event channel, then it exits cleanly.
+    processes[0]._event_channel.complete(
+      {
+        "type": "stream_complete",
+        "terminal_disposition": "interrupted",
+        "reason": "operator_pause",
+      },
+      timeout_seconds=20,
+    )
+    processes[0].returncode = 0
+    paused = _wait_for_settled_state(client, "bg_0", _headers(alice))
+    assert paused["state"] == "paused"
+    assert paused["resumable"] is True
+    assert paused["pausable"] is False
+    assert paused["terminal_receipt"]["disposition"] == "paused"
+
+    again = client.post("/api/control/runs/bg_0/pause", headers=_headers(alice))
+    assert again.status_code == 200, again.text
+    assert again.json()["state"] == "paused"
+    assert _inbox_kinds(record) == ["operator_pause"]
+
+    resumed = client.post("/api/control/runs/bg_0/resume", headers=_headers(alice), json={})
+
+  assert resumed.status_code == 200, resumed.text
+  assert resumed.json()["resumed_from"] == "bg_0"
+
+
+def test_pause_route_refuses_a_task_run_naming_cancel_and_steer(
+  monkeypatch,
+  tmp_path,
+) -> None:
+  _install_fake_spawn(monkeypatch)
+  app = _make_app(monkeypatch, tmp_path)
+
+  with TestClient(app) as client:
+    alice = _control_session(client, "alice", email="alice@example.com")
+    start = client.post(
+      "/api/control/runs",
+      headers=_headers(alice),
+      json={
+        "kind": "autonomous",
+        "profile": "analyst",
+        "mode": "task",
+        "task": "Review the portfolio",
+      },
+    )
+    assert start.status_code == 200, start.text
+    record = app.state.subprocess_registry._tasks["bg_0"]
+    live = client.get("/api/control/runs/bg_0", headers=_headers(alice)).json()
+    refused = client.post("/api/control/runs/bg_0/pause", headers=_headers(alice))
+    inbox = _inbox_kinds(record)
+
+  assert live["pausable"] is False
+  assert refused.status_code == 409, refused.text
+  assert refused.json()["detail"]["error"] == "autonomous_run_not_resumable"
+  assert refused.json()["detail"]["alternatives"] == ["cancel", "steer"]
+  assert inbox == []
+
+
 def _turn_estimate_cost_detail(monkeypatch, tmp_path):
   _write_rehydrate_manifest(
     tmp_path,
@@ -1507,6 +1782,9 @@ def test_autonomous_state_passes_interrupted_through() -> None:
 def _interrupted_terminal_detail(
   monkeypatch,
   tmp_path,
+  *,
+  reason: str = "client_disconnect",
+  pause_requested_at_ns: int | None = None,
 ) -> httpx2.Response:
   skills_dir = tmp_path / "skills"
   _write_resumable_skill(skills_dir)
@@ -1521,6 +1799,10 @@ def _interrupted_terminal_detail(
     error=None,
     completed_at=220.0,
   )
+  if pause_requested_at_ns is not None:
+    stored = read_run_manifest(_autonomous_log_dir(tmp_path), "bg_9")
+    stored["pause_requested_at_ns"] = pause_requested_at_ns
+    store_run_manifest(_autonomous_log_dir(tmp_path), stored)
   _write_rehydrate_events(
     tmp_path,
     "bg_9",
@@ -1528,7 +1810,7 @@ def _interrupted_terminal_detail(
       {
         "type": "stream_complete",
         "terminal_disposition": "interrupted",
-        "reason": "operator_pause",
+        "reason": reason,
         "run_id": "run-interrupted-terminal",
         "control_run_id": "run-interrupted-terminal",
         "ts": 219,
@@ -1564,6 +1846,21 @@ def test_interrupted_terminal_projects_resumable_interrupted_control_run(
   payload = detail.json()
   assert payload["state"] == "interrupted"
   assert payload["resumable"] is True
+
+
+def test_rehydrated_operator_pause_terminal_projects_resumable_paused_run(
+  monkeypatch,
+  tmp_path,
+) -> None:
+  detail = _interrupted_terminal_detail(
+    monkeypatch, tmp_path, reason="operator_pause", pause_requested_at_ns=1,
+  )
+  payload = detail.json()
+  assert payload["state"] == "paused"
+  assert payload["resumable"] is True
+  assert payload["pausable"] is False
+  assert payload["error"] is None
+  assert payload["terminal_receipt"]["disposition"] == "paused"
 
 
 @pytest.mark.parametrize(
@@ -1791,6 +2088,220 @@ def test_autonomous_resume_starts_linked_run_for_resumable_interrupted_skill(mon
     assert "resume from the latest safe point" in resumed_record.context
     assert "tighten scope" in resumed_record.context
     assert "prior log line" in resumed_record.context
+
+
+_OBJECTIVE = "Job job_1, brief revision 1, for the analyst.\nScope: build the model."
+
+
+def _signed_objective(env: dict[str, str]) -> str | None:
+  return verify_autonomous_launch_envelope(
+    HMAC_KEY,
+    Path(env[AUTONOMOUS_CAPABILITY_ENVELOPE_FILE_ENV]).read_text(encoding="utf-8"),
+  ).workload.objective
+
+
+def test_a_skill_dispatch_carries_its_objective_and_owner_resume_copies_it(
+  monkeypatch,
+  tmp_path,
+) -> None:
+  processes, envs = _install_fake_spawn(monkeypatch)
+  skills_dir = tmp_path / "skills"
+  _write_resumable_skill(skills_dir)
+  app = _make_app(monkeypatch, tmp_path, control_skills_dir=skills_dir)
+
+  with TestClient(app) as client:
+    alice = _control_session(client, "alice", email="alice@example.com")
+    start = client.post(
+      "/api/control/runs",
+      headers=_headers(alice),
+      json={
+        "kind": "autonomous",
+        "profile": "analyst",
+        "mode": "skill",
+        "skill": "resumable-skill",
+        "ticker": "MSFT",
+        "objective": f"  {_OBJECTIVE}\n",
+        "channel": "tui",
+      },
+    )
+    assert start.status_code == 200, start.text
+    original = app.state.subprocess_registry._tasks["bg_0"]
+    assert original.objective == _OBJECTIVE
+    assert _signed_objective(envs[0]) == _OBJECTIVE
+
+    original.state = "failed"
+    original.exit_code = 1
+    original.completed_at = time.time()
+    processes[0].returncode = 1
+    resumed = client.post(
+      "/api/control/runs/bg_0/resume",
+      headers=_headers(alice),
+      json={"message": "resume from the latest safe point"},
+    )
+    assert resumed.status_code == 200, resumed.text
+
+  successor = app.state.subprocess_registry._tasks["bg_1"]
+  assert successor.resumed_from == "bg_0"
+  assert successor.objective == _OBJECTIVE
+  assert _signed_objective(envs[1]) == _OBJECTIVE
+
+
+def test_autonomous_dispatch_refuses_an_objective_outside_skill_mode_or_without_text(
+  monkeypatch,
+  tmp_path,
+) -> None:
+  processes, envs = _install_fake_spawn(monkeypatch)
+  app = _make_app(monkeypatch, tmp_path)
+
+  cases = (
+    ({"mode": "task", "task": "summarize", "objective": _OBJECTIVE}, "objective requires mode='skill'"),
+    ({"mode": "pack", "pack": "daily-risk-pack", "objective": _OBJECTIVE}, "objective requires mode='skill'"),
+    ({"mode": "once", "objective": _OBJECTIVE}, "objective requires mode='skill'"),
+    ({"objective": _OBJECTIVE}, "objective requires mode='skill'"),
+    ({"mode": "skill", "skill": "earnings-review", "objective": "  \n "}, "objective must be non-empty text"),
+    ({"mode": "skill", "skill": "earnings-review", "objective": "a\x00b"}, "objective must not contain NUL"),
+  )
+
+  with TestClient(app) as client:
+    alice = _control_session(client, "alice")
+    for overrides, expected_detail in cases:
+      response = client.post(
+        "/api/control/runs",
+        headers=_headers(alice),
+        json={"kind": "autonomous", "profile": "analyst", **overrides},
+      )
+      assert response.status_code == 422, response.text
+      assert expected_detail in response.text
+
+  assert app.state.subprocess_registry._tasks == {}
+  assert processes == []
+  assert envs == []
+
+
+_TOOL_RULES = {
+  "version": 1,
+  "rules": [
+    {"when": {"run_kind": "skill_run"}, "groups": {"portfolio-trading-mcp": "off"}},
+    {"groups": {"roam-research": "on_demand"}},
+  ],
+}
+
+
+def test_a_dispatch_stores_its_tool_rules_and_an_owner_resume_carries_them(
+  monkeypatch,
+  tmp_path,
+) -> None:
+  processes, _envs = _install_fake_spawn(monkeypatch)
+  skills_dir = tmp_path / "skills"
+  _write_resumable_skill(skills_dir)
+  app = _make_app(monkeypatch, tmp_path, control_skills_dir=skills_dir)
+
+  with TestClient(app) as client:
+    alice = _control_session(client, "alice", email="alice@example.com")
+    start = client.post(
+      "/api/control/runs",
+      headers=_headers(alice),
+      json={
+        "kind": "autonomous",
+        "profile": "analyst",
+        "mode": "skill",
+        "skill": "resumable-skill",
+        "ticker": "MSFT",
+        "tool_rules": _TOOL_RULES,
+        "channel": "tui",
+      },
+    )
+    assert start.status_code == 200, start.text
+    original = app.state.subprocess_registry._tasks["bg_0"]
+    assert original.launch_tool_rules == parse_tool_rules_document(_TOOL_RULES, source="test")
+    assert read_run_manifest(_autonomous_log_dir(tmp_path))["launch_tool_rules"] == _TOOL_RULES
+
+    original.state = "failed"
+    original.exit_code = 1
+    original.completed_at = time.time()
+    processes[0].returncode = 1
+    resumed = client.post(
+      "/api/control/runs/bg_0/resume",
+      headers=_headers(alice),
+      json={"message": "resume from the latest safe point"},
+    )
+    assert resumed.status_code == 200, resumed.text
+
+  assert app.state.subprocess_registry._tasks["bg_1"].launch_tool_rules == parse_tool_rules_document(
+    _TOOL_RULES, source="test",
+  )
+  assert read_run_manifest(_autonomous_log_dir(tmp_path), "bg_1")["launch_tool_rules"] == _TOOL_RULES
+
+
+def test_a_dispatch_without_tool_rules_writes_a_manifest_without_the_key(
+  monkeypatch,
+  tmp_path,
+) -> None:
+  _install_fake_spawn(monkeypatch)
+  app = _make_app(monkeypatch, tmp_path)
+
+  with TestClient(app) as client:
+    alice = _control_session(client, "alice")
+    start = client.post(
+      "/api/control/runs",
+      headers=_headers(alice),
+      json={"kind": "autonomous", "profile": "analyst", "mode": "task", "task": "summarize"},
+    )
+    assert start.status_code == 200, start.text
+
+  assert app.state.subprocess_registry._tasks["bg_0"].launch_tool_rules is None
+  assert "launch_tool_rules" not in read_run_manifest(_autonomous_log_dir(tmp_path))
+
+
+@pytest.mark.parametrize(
+  ("tool_rules", "finding"),
+  [
+    ({"version": 2, "rules": []}, "control-door launch tool_rules: version: must be 1"),
+    (
+      {"version": 1, "rules": [{"groups": {"fred-mcp": "hidden"}}]},
+      "control-door launch tool_rules: rules[0].groups.fred-mcp",
+    ),
+    (
+      {"version": 1, "rules": [{"groups": {"fred-mcp": ["off"]}}]},
+      "control-door launch tool_rules: rules[0].groups.fred-mcp",
+    ),
+    (
+      {
+        "version": 1,
+        "rules": [
+          {"when": {"skill": "comp-sheet"}, "groups": {"fred-mcp": "off"}},
+          {"when": {"run_kind": "skill_run"}, "groups": {"fred-mcp": "shown"}},
+        ],
+      },
+      "control-door launch tool_rules: rules[1].groups.fred-mcp: conflicts with rules[0]",
+    ),
+  ],
+)
+def test_a_dispatch_with_tool_rules_that_do_not_parse_is_refused_at_the_door(
+  monkeypatch,
+  tmp_path,
+  tool_rules: dict[str, Any],
+  finding: str,
+) -> None:
+  processes, envs = _install_fake_spawn(monkeypatch)
+  app = _make_app(monkeypatch, tmp_path)
+
+  with TestClient(app) as client:
+    alice = _control_session(client, "alice")
+    response = client.post(
+      "/api/control/runs",
+      headers=_headers(alice),
+      json={
+        "kind": "autonomous", "profile": "analyst", "mode": "task", "task": "summarize",
+        "tool_rules": tool_rules,
+      },
+    )
+
+  assert response.status_code == 422, response.text
+  assert finding in response.text
+  assert app.state.subprocess_registry._tasks == {}
+  assert processes == []
+  assert envs == []
 
 
 def test_frozen_true_resume_fact_survives_source_deletion_and_control_reads(
@@ -2209,7 +2720,6 @@ semantic_metadata:
   scheduling:
     eligibility: ineligible
     opt_in: not_required
-  allowed_profiles: [analyst]
 ---
 Update the model.
 """,
@@ -2297,6 +2807,46 @@ def test_autonomous_dispatch_rejects_control_session_channel_override(monkeypatc
     assert app.state.subprocess_registry._tasks == {}
 
 
+def test_autonomous_dispatch_applies_the_channels_profile_allowlist(monkeypatch, tmp_path) -> None:
+  """A session on a channel admitted only to `community` cannot launch a run as
+  `analyst`: the dispatch applies the channel's profile allowlist as chat init
+  does, with chat init's answer. A permitted profile launches; a channel the
+  allowlist does not name is unrestricted."""
+  processes, _envs = _install_fake_spawn(monkeypatch)
+  app = _make_app(
+    monkeypatch, tmp_path,
+    channel_profile_allowlist={"discord": frozenset({"community"})},
+  )
+
+  with TestClient(app) as client:
+    discord = _control_session(client, "alice", channel="discord")
+    refused = client.post(
+      "/api/control/runs",
+      headers=_headers(discord),
+      json={"kind": "autonomous", "profile": "analyst", "mode": "task", "task": "summarize"},
+    )
+    assert refused.status_code == 403, refused.text
+    assert refused.json()["detail"] == "Profile 'analyst' is not permitted on channel 'discord'"
+    assert app.state.subprocess_registry._tasks == {}
+    assert processes == []
+
+    permitted = client.post(
+      "/api/control/runs",
+      headers=_headers(discord),
+      json={"kind": "autonomous", "profile": "community", "mode": "task", "task": "summarize"},
+    )
+    assert permitted.status_code == 200, permitted.text
+
+    tui = _control_session(client, "bob", channel="tui")
+    unrestricted = client.post(
+      "/api/control/runs",
+      headers=_headers(tui),
+      json={"kind": "autonomous", "profile": "analyst", "mode": "task", "task": "summarize"},
+    )
+    assert unrestricted.status_code == 200, unrestricted.text
+  assert len(processes) == 2
+
+
 def test_autonomous_dispatch_rejects_retired_dev_mode_before_spawn(monkeypatch, tmp_path) -> None:
   processes, envs = _install_fake_spawn(monkeypatch)
   app = _make_app(monkeypatch, tmp_path)
@@ -2381,7 +2931,10 @@ def test_autonomous_dispatch_validation_error_returns_422_and_releases_slot(monk
       },
     )
     assert invalid.status_code == 422
-    assert invalid.json()["detail"] == "autonomous launch workload fields are incompatible with its mode"
+    assert invalid.json()["detail"] == (
+      "autonomous launch workload fields are incompatible with its mode "
+      "(mode='task'; offending fields: context)"
+    )
 
     valid = client.post(
       "/api/control/runs",
@@ -2565,6 +3118,39 @@ def test_autonomous_dispatch_admits_the_community_profile(
   assert len(processes) == 1
 
 
+def test_autonomous_dispatch_rejects_unknown_profile_with_422(
+  monkeypatch,
+  tmp_path,
+) -> None:
+  processes, _envs = _install_fake_spawn(monkeypatch)
+  profiles = {
+    "analyst": SimpleNamespace(name="analyst", supports_autonomous_execution=True),
+  }
+  app = _make_app(
+    monkeypatch,
+    tmp_path,
+    control_profile_names_provider=lambda: profiles,
+    control_profile_loader=profiles.__getitem__,
+  )
+
+  with TestClient(app) as client:
+    alice = _control_session(client, "alice")
+    response = client.post(
+      "/api/control/runs",
+      headers=_headers(alice),
+      json={
+        "kind": "autonomous",
+        "profile": "no_such_profile_probe",
+        "mode": "task",
+        "task": "summarize",
+      },
+    )
+
+  assert response.status_code == 422, response.text
+  assert "Unknown profile" in response.json()["detail"]
+  assert len(processes) == 0
+
+
 def test_autonomous_run_response_preserves_waiting_and_queued_states(monkeypatch, tmp_path) -> None:
   _install_fake_spawn(monkeypatch)
   app = _make_app(monkeypatch, tmp_path)
@@ -2688,6 +3274,48 @@ def test_message_to_an_interrupted_resumable_run_continues_it_with_the_message(m
   resumed_record = app.state.subprocess_registry._tasks["bg_1"]
   assert resumed_record.context is not None
   assert "pick this up from the cache" in resumed_record.context
+
+
+def test_message_to_a_parked_run_on_a_busy_approval_ledger_is_the_named_retryable_refusal(
+  monkeypatch,
+  tmp_path,
+) -> None:
+  from agent_gateway import approval_store
+
+  processes, _envs = _install_fake_spawn(monkeypatch)
+  skills_dir = tmp_path / "skills"
+  _write_resumable_skill(skills_dir)
+  app = _make_app(monkeypatch, tmp_path, control_skills_dir=skills_dir)
+  message = {"message": "pick this up from the cache", "message_id": "busy-1"}
+
+  with TestClient(app) as client:
+    alice = _control_session(client, "alice", email="alice@example.com")
+    _start_ended_resumable_run(
+      client, app, processes, alice, internal_state="interrupted", skill="resumable-skill"
+    )
+
+    # Reviving the run reads its owner's approval settings from the ledger.
+    monkeypatch.setattr(approval_store, "_CUSTODY_WAIT_SECONDS", 0.05)
+    ledger_dir = app.state.gateway_approval_store.path.parent
+    holder = os.open(ledger_dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+      fcntl.flock(holder, fcntl.LOCK_EX)
+      busy = client.post("/api/control/runs/bg_0/messages", headers=_headers(alice), json=message)
+    finally:
+      os.close(holder)
+
+    assert busy.status_code == 503, busy.text
+    assert busy.json() == {
+      "error": "approval_ledger_unavailable",
+      "detail": "Approval store unavailable",
+      "retryable": True,
+    }
+    assert sorted(app.state.subprocess_registry._tasks) == ["bg_0"]
+
+    released = client.post("/api/control/runs/bg_0/messages", headers=_headers(alice), json=message)
+
+  assert released.status_code == 200, released.text
+  assert released.json()["run"]["resumed_from"] == "bg_0"
 
 
 def test_message_to_a_settled_run_stays_terminal(monkeypatch, tmp_path) -> None:
@@ -2896,6 +3524,126 @@ def test_autonomous_dispatch_once_mode_rejects_task_skill_ticker_and_context(mon
   assert app.state.subprocess_registry._tasks == {}
   assert processes == []
   assert envs == []
+
+
+@pytest.mark.parametrize(
+  "field,value",
+  [
+    ("model_version_ref", True),
+    ("model_version_ref", {"model_id": ""}),
+    ("model_version_ref", {"model_id": "m", "version": 0}),
+    ("model_version_ref", {"model_id": "m", "version": 1, "extra": 1}),
+    ("model_version_ref", {"model_id": "m", "version": "7"}),
+    ("model_version_ref", {"model_id": "m", "version": True}),
+    ("forecast_assumption_set_ref", {"junk": 1}),
+    ("scenario_set_ref", "scn_" + "0" * 32),
+    ("critical_factors_ref", []),
+    ("critical_factors_ref", {"artifact_id": "cf", "content_sha256": "short"}),
+    ("source_bundle_id", ""),
+    ("source_bundle_id", 7),
+  ],
+)
+def test_autonomous_dispatch_refuses_a_malformed_ref_with_a_typed_422(
+  monkeypatch, tmp_path, field: str, value: object,
+) -> None:
+  processes, envs = _install_fake_spawn(monkeypatch)
+  skills_dir = tmp_path / "skills"
+  _write_resumable_skill(skills_dir)
+  app = _make_app(monkeypatch, tmp_path, control_skills_dir=skills_dir)
+
+  with TestClient(app) as client:
+    alice = _control_session(client, "alice")
+    response = client.post(
+      "/api/control/runs",
+      headers=_headers(alice),
+      json={
+        "kind": "autonomous",
+        "profile": "analyst",
+        "mode": "skill",
+        "skill": "resumable-skill",
+        field: value,
+      },
+    )
+
+  assert response.status_code == 422, response.text
+  assert field in json.dumps(response.json()["detail"])
+  assert processes == []
+  assert envs == []
+
+
+def test_autonomous_dispatch_admits_well_formed_refs(monkeypatch, tmp_path) -> None:
+  processes, envs = _install_fake_spawn(monkeypatch)
+  skills_dir = tmp_path / "skills"
+  _write_resumable_skill(skills_dir)
+  app = _make_app(monkeypatch, tmp_path, control_skills_dir=skills_dir)
+
+  with TestClient(app) as client:
+    alice = _control_session(client, "alice")
+    response = client.post(
+      "/api/control/runs",
+      headers=_headers(alice),
+      json={
+        "kind": "autonomous",
+        "profile": "analyst",
+        "mode": "skill",
+        "skill": "resumable-skill",
+        "model_version_ref": {"model_id": "model-1", "version": 7},
+        "scenario_set_ref": {"set_id": "scn_" + "0" * 32, "content_sha256": "a" * 64},
+        "source_bundle_id": "bundle-1",
+      },
+    )
+
+  assert response.status_code == 200, response.text
+  record = app.state.subprocess_registry._tasks["bg_0"]
+  assert record.launch_facts == {
+    "model_version_ref": {"model_id": "model-1", "version": 7},
+    "scenario_set_ref": {
+      "schema_version": "scenario-set-ref.v1",
+      "set_id": "scn_" + "0" * 32,
+      "content_sha256": "a" * 64,
+    },
+    "source_bundle_id": "bundle-1",
+  }
+
+
+def test_autonomous_dispatch_persists_typed_industry_and_artifact_ref(
+  monkeypatch,
+  tmp_path,
+) -> None:
+  _install_fake_spawn(monkeypatch)
+  app = _make_app(monkeypatch, tmp_path)
+
+  with TestClient(app) as client:
+    alice = _control_session(client, "alice")
+    response = client.post(
+      "/api/control/runs",
+      headers=_headers(alice),
+      json={
+        "kind": "autonomous",
+        "profile": "analyst",
+        "mode": "skill",
+        "skill": "summarize-artifact",
+        "industry": "  Enterprise Software  ",
+        "artifact_ref": {
+          "artifact_id": "art-doc-9",
+          "content_sha256": "f" * 64,
+        },
+      },
+    )
+
+  assert response.status_code == 200, response.text
+  record = app.state.subprocess_registry._tasks["bg_0"]
+  assert record.launch_facts == {
+    "industry": "Enterprise Software",
+    "artifact_ref": {
+      "schema_version": "artifact-ref.v1",
+      "artifact_id": "art-doc-9",
+      "content_sha256": "f" * 64,
+    },
+  }
+  facts = LaunchFacts.from_record(record)
+  assert facts.supplied()["industry"] == "Enterprise Software"
+  assert facts.supplied()["artifact"] == facts.artifact_ref
 
 
 def test_autonomous_dispatch_task_and_skill_modes_are_mutually_exclusive(monkeypatch, tmp_path) -> None:
@@ -3161,3 +3909,31 @@ def test_control_dispatch_keeps_pack_mode_exclusive(monkeypatch, tmp_path) -> No
   assert "mode='pack' requires pack" in missing_pack.text
   assert with_skill.status_code == 422, with_skill.text
   assert pack_on_once.status_code == 422, pack_on_once.text
+
+
+@pytest.mark.parametrize("state", ["running", "interrupted"])
+@pytest.mark.parametrize("door", ["resume", "messages"])
+def test_job_bound_run_http_continuation_requires_job(monkeypatch, tmp_path, state, door):
+  processes, _ = _install_fake_spawn(monkeypatch)
+  skills = tmp_path / "skills"
+  _write_resumable_skill(skills)
+  app = _make_app(monkeypatch, tmp_path, control_skills_dir=skills)
+  with TestClient(app) as client:
+    alice = _control_session(client, "alice")
+    started = client.post("/api/control/runs", headers=_headers(alice),
+      json={"kind": "autonomous", "profile": "analyst", "mode": "skill",
+        "skill": "resumable-skill"})
+    assert started.status_code == 200, started.text
+    record = app.state.subprocess_registry._tasks["bg_0"]
+    record.job_id = "job_" + "1" * 32
+    record.state = state
+    if state == "interrupted":
+      record.completed_at = time.time()
+      processes[0].returncode = 1
+    response = client.post(f"/api/control/runs/bg_0/{door}", headers=_headers(alice),
+      json={} if door == "resume" else {"message": "continue", "message_id": "direct-1"})
+    assert response.status_code == 409, response.text
+    verb = "steer" if state == "running" else "resume"
+    assert f"hank job {verb} {record.job_id}" in response.json()["detail"]
+    assert len(processes) == 1
+    assert record.resumed_as == []

@@ -314,10 +314,11 @@ def _project_summary(
     persist_state=profile.persist_state,
     typed_contract=_clean_text(metadata.get("typed_contract")),
     catalog=advertised,
-    profiles=_text_list(
-      semantic.get("allowed_profiles"),
-      field_name="semantic allowed_profiles",
-    ),
+    # Not derived here. This fallback parses raw front matter and holds no
+    # profile policy; Hank passes the compiled catalog, which projects
+    # definition.eligible_profiles. None means "not derived", not "eligible
+    # for no profile".
+    profiles=None,
     modes=_text_list(
       _first_present(metadata, "modes", "compatible_modes"),
       field_name="modes",
@@ -335,6 +336,8 @@ def _project_summary(
     ),
     schedule_eligible=schedule_eligible,
     can_launch=can_launch,
+    # Not derived here: this fallback holds no launcher to ask.
+    launch_refusal=None,
     can_schedule=schedule_eligible and can_launch,
     blocked_reason=blocked_reason,
     path=path.as_posix(),
@@ -369,6 +372,7 @@ def _project_detail(
     credential_requirements=summary.credential_requirements,
     schedule_eligible=summary.schedule_eligible,
     can_launch=summary.can_launch,
+    launch_refusal=summary.launch_refusal,
     can_schedule=summary.can_schedule,
     blocked_reason=summary.blocked_reason,
     path=summary.path,
@@ -385,11 +389,11 @@ class DirectoryControlSkillCatalog:
   def __init__(self, root: str | Path) -> None:
     object.__setattr__(self, "_root", Path(root))
 
-  def list_skills(self) -> tuple[ControlSkillSummary, ...]:
+  def _skill_paths(self) -> tuple[Path, ...]:
     try:
       if not self._root.exists():
         return ()
-      paths = tuple(sorted(
+      return tuple(sorted(
         path
         for path in self._root.glob("*.md")
         if path.is_file() and is_control_skill_name(path.stem)
@@ -399,6 +403,29 @@ class DirectoryControlSkillCatalog:
         code="invalid",
         selector=None,
       ) from exc
+
+  def list_unlisted_skill_names(self) -> tuple[str, ...]:
+    """Every skill the directory defines but withholds from the listing.
+
+    The read stops at each frontmatter, as the listing's does; a member
+    whose frontmatter does not parse is left to ``list_skills``' warning.
+    """
+
+    withheld: list[str] = []
+    for path in self._skill_paths():
+      try:
+        contained_path = _contained_skill_path(self._root, path)
+        if contained_path is None or not contained_path.is_file():
+          continue
+        _read_pinned_skill_source(contained_path, advertised_only=True)
+      except _SkillWithheldFromListing:
+        withheld.append(path.stem)
+      except Exception:
+        continue
+    return tuple(withheld)
+
+  def list_skills(self) -> tuple[ControlSkillSummary, ...]:
+    paths = self._skill_paths()
     projected: list[ControlSkillSummary] = []
     for path in paths:
       try:

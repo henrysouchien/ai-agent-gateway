@@ -31,6 +31,7 @@ from agent_gateway.tool_result_spill import (  # noqa: E402
   SpillLimitExceeded,
   SpillReadAccessDenied,
   SpillReadInvalidInput,
+  SpillReadOperationalFailure,
   SpillReadUnavailable,
   SpillSink,
   make_tool_result_read_handler,
@@ -914,7 +915,9 @@ async def test_exact_reader_handler_reports_expired_reference_without_fallback(
   assert result is None
   assert error == {
     "code": "spill_unavailable",
+    "type": "bad_input",
     "message": "spill is missing or expired",
+    "state_unchanged": True,
     "next_call": None,
   }
 
@@ -956,7 +959,9 @@ async def test_spill_unavailable_names_its_cause_and_the_producing_call(
   assert result is None
   assert error == {
     "code": "spill_unavailable",
+    "type": "bad_input" if cause == "expired" else "operational_failure",
     "message": message,
+    "state_unchanged": True,
     "next_call": {
       "tool_name": "session_query",
       "arguments": {"tool_call_id": "call-big"},
@@ -1407,6 +1412,8 @@ async def test_explicit_cross_root_spill_grants_retain_tenant_storage_and_read_l
     journal, granted, spill_ref, sink=_sink(reader_root, max_file_bytes=8),
   )
   assert result is None and error["code"] == "spill_unavailable"
+  assert error["type"] == "operational_failure"
+  assert error["message"] == "spill member exceeds the reader limit"
   # Authored result content cannot replace the server publication record.
   isolated = AgentSessionLog(tmp_path / "other-journal.jsonl")
   await isolated.append({
@@ -1487,3 +1494,157 @@ async def test_cold_custody_reader_preserves_publication_integrity(
   )
   assert result is None
   assert error["code"] in {"spill_unavailable", "spill_access_denied"}
+
+
+@pytest.mark.asyncio
+async def test_spill_owner_io_integrity_and_size_faults_raise_operational_failure(
+  tmp_path: Path,
+  monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  """Owner storage, integrity, and size faults carry operational_failure while keeping spill_unavailable."""
+  import os
+
+  monkeypatch.setenv("AGENT_GATEWAY_MAX_MODEL_TOOL_RESULT_CHARS", "16000")
+  sink = _sink(
+    tmp_path / "spills",
+    capabilities=SpillCapabilities(code_execute=True, spill_read=True),
+  )
+  Path(sink()).mkdir(parents=True)
+  journal = AgentSessionLog(tmp_path / "session.jsonl")
+  spill_ref, _durable, _live, _provider = await publish_custody_spill(
+    sink, _job("root"), journal,
+    tool_use_id="call-io", payload={"payload": "x" * 40_000},
+  )
+  pointer_name = spill_ref.split(":", 3)[2]
+  # 1) OSError (EIO) on pointer read must not be masked as missing/expired bad_input.
+  real_open = os.open
+
+  def _eio_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+    if isinstance(path, str) and path == pointer_name:
+      raise OSError(errno.EIO, "disk read failed")
+    return real_open(path, flags, *args, **kwargs)
+
+  with monkeypatch.context() as mp:
+    mp.setattr(os, "open", _eio_open)
+    with pytest.raises(SpillReadOperationalFailure, match="spill is unavailable"):
+      read_spill_result(sink, spill_ref=spill_ref)
+    result, error = await _read_custody_spill(journal, _job("root"), spill_ref, sink=sink)
+    assert result is None
+    assert error == {
+      "code": "spill_unavailable",
+      "type": "operational_failure",
+      "message": "spill is unavailable",
+      "state_unchanged": True,
+      "next_call": {
+        "tool_name": "session_query",
+        "arguments": {"tool_call_id": "call-io"},
+      },
+    }
+
+  # 2) Root identity change raises SpillReadOperationalFailure.
+  real_fstat = os.fstat
+  calls = {"n": 0}
+
+  def _changed_root_fstat(fd: int) -> os.stat_result:
+    st = real_fstat(fd)
+    calls["n"] += 1
+    if calls["n"] == 1:
+      values = list(st)
+      values[1] = st.st_ino + 1
+      return os.stat_result(values)
+    return st
+
+  with monkeypatch.context() as mp:
+    mp.setattr(os, "fstat", _changed_root_fstat)
+    with pytest.raises(SpillReadOperationalFailure, match="spill root identity changed"):
+      read_spill_result(sink, spill_ref=spill_ref)
+
+  # 3) Response metadata exceeding the wire budget raises SpillReadOperationalFailure.
+  with monkeypatch.context() as mp:
+    mp.setattr(spill_module, "_spill_read_result_fits", lambda _payload: False)
+    with pytest.raises(SpillReadOperationalFailure, match="exceeds its limit"):
+      read_spill_result(sink, spill_ref=spill_ref)
+
+  # 4) Member SHA/UTF-8 integrity mismatches raise SpillReadOperationalFailure.
+  manifest_dir = tmp_path / "manifest"
+  manifest_dir.mkdir()
+  manifest_sink, manifest_pub = _publish_chunked_json(manifest_dir, "integrity")
+  manifest = json.loads(Path(manifest_pub.abspath).read_text(encoding="utf-8"))
+  chunk_name = next(m["filename"] for m in manifest["members"] if m["role"] == "chunks")
+  (manifest_dir / chunk_name).write_bytes(b"corrupted")
+  with pytest.raises(SpillReadOperationalFailure, match="spill member integrity mismatch"):
+    read_spill_result(manifest_sink, spill_ref=manifest_pub.spill_ref, member_ref=chunk_name)
+
+  # 5) Unadmitted member access carries integrity_refusal.
+  result, error = await _read_custody_spill(
+    journal, _job("root"), spill_ref, sink=sink, member_ref="../secret.txt",
+  )
+  assert result is None
+  assert error == {
+    "code": "spill_access_denied",
+    "type": "integrity_refusal",
+    "message": "spill member is not admitted by this reference",
+    "state_unchanged": True,
+  }
+
+
+@pytest.mark.asyncio
+async def test_spill_root_scan_continues_past_unhealthy_non_matching_root(
+  tmp_path: Path,
+  monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  """An operational failure on a non-matching root does not block finding a healthy root."""
+  import os
+
+  monkeypatch.setenv("AGENT_GATEWAY_MAX_MODEL_TOOL_RESULT_CHARS", "16000")
+  parent_dir = tmp_path / "spills"
+  parent_dir.mkdir()
+  parent_sink = _sink(
+    parent_dir,
+    capabilities=SpillCapabilities(code_execute=True, spill_read=True),
+  )
+  bad_child = job_spill_sink(parent_sink, "bad-child")
+  good_child = job_spill_sink(parent_sink, "good-child")
+  bad_dir = Path(bad_child())
+  good_dir = Path(good_child())
+  bad_dir.mkdir(parents=True)
+  good_dir.mkdir(parents=True)
+
+  journal = AgentSessionLog(tmp_path / "session.jsonl")
+  spill_ref, _durable, _live, _provider = await publish_custody_spill(
+    good_child, _job("good-child"), journal,
+    tool_use_id="call-healthy", payload={"payload": "y" * 40_000},
+  )
+
+  # Force bad_child ahead of good_child in the root scan and inject EACCES on bad_dir.
+  monkeypatch.setattr(
+    spill_module,
+    "_job_roots",
+    lambda _base: [parent_dir, bad_dir, good_dir],
+  )
+  real_open = os.open
+
+  def _eacces_on_bad_root(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+    if Path(path) == bad_dir:
+      raise OSError(errno.EACCES, "permission denied")
+    return real_open(path, flags, *args, **kwargs)
+
+  with monkeypatch.context() as mp:
+    mp.setattr(os, "open", _eacces_on_bad_root)
+    assert spill_module.resolve_spill_producer(parent_sink, spill_ref) == good_dir
+    assert await spill_module.resolve_job_spill_producer(
+      parent_sink, spill_ref, durable_log=journal,
+    ) == (good_dir,)
+    result, error = await _read_custody_spill(
+      journal, _job("root"), spill_ref, sink=parent_sink,
+    )
+    assert error is None and result is not None
+
+    # When no healthy root holds the spill, the operational failure still surfaces.
+    missing_ref = spill_ref.rsplit(":", 1)[0] + ":" + "0" * 64
+    with pytest.raises(SpillReadOperationalFailure, match="spill is unavailable"):
+      spill_module.resolve_spill_producer(parent_sink, missing_ref)
+    with pytest.raises(SpillReadOperationalFailure, match="spill is unavailable"):
+      await spill_module.resolve_job_spill_producer(
+        parent_sink, missing_ref, durable_log=journal,
+      )

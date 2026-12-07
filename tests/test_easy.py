@@ -23,6 +23,9 @@ if str(PKG_DIR) not in sys.path:
   sys.path.insert(0, str(PKG_DIR))
 
 import agent_gateway.sub_agent as sub_agent_module
+from functools import partial
+from agent.autonomous.launch_admission import answer_tool_question
+from api.product_tool_registration import product_tool_registration_composition
 from agent_gateway import EventLog, McpClientManager, ToolResultContext, create_agent
 from agent_gateway.registry_scope import NoRegistryScope
 from agent_gateway.tool_result_spill import SpillSink, TOOL_RESULT_READ_TOOL_DEF
@@ -609,6 +612,7 @@ def test_create_agent_with_credentials_resolver_skips_env_bootstrap(monkeypatch:
     return ResolverResult(
       user_id="alice",
       channel="excel",
+      signed_in_person=True,
       auth_config=AuthConfig.from_dict(
         {
           "provider": "anthropic",
@@ -1080,6 +1084,8 @@ def test_create_agent_skills_dir_registers_run_agent_handler_tool_def_and_builti
     "test",
     api_key="test-key",
     skills_dir=skills_dir,
+    agent_type="analyst",
+    tool_answerer=partial(answer_tool_question, catalog=product_tool_registration_composition().catalog, claim_signing_authority=None, storage_root=None, commercial_work_start=None),
     mcp_servers={"filesystem": {"command": "npx", "args": ["-y", "server"]}},
   )
 
@@ -1105,11 +1111,41 @@ def test_create_agent_rejects_skills_dir_with_operation_catalog(
       operation_catalog=_EmptyOperationCatalog(),
     )
 
+@pytest.mark.parametrize("missing", ["tool_answerer", "agent_type"])
+@pytest.mark.parametrize("source", ["skills_dir", "operation_catalog"])
+def test_create_agent_requires_authority_for_automatic_run_agent(
+  tmp_path: Path,
+  source: str,
+  missing: str,
+) -> None:
+  from typing import Any
+
+  from agent_gateway.admission import AgentTypeRequired, ToolAnswererRequired
+
+  skills_dir = tmp_path / "skills"
+  skills_dir.mkdir()
+  options: dict[str, Any] = (
+    {"skills_dir": skills_dir}
+    if source == "skills_dir"
+    else {"operation_catalog": _EmptyOperationCatalog()}
+  )
+  expected_error: type[ValueError]
+  if missing == "tool_answerer":
+    options["agent_type"] = "analyst"
+    expected_error = ToolAnswererRequired
+  else:
+    options["tool_answerer"] = partial(answer_tool_question, catalog=product_tool_registration_composition().catalog, claim_signing_authority=None, storage_root=None, commercial_work_start=None)
+    expected_error = AgentTypeRequired
+  with pytest.raises(expected_error):
+    create_agent("test", api_key="test-key", **options)
+
+
 
 def test_create_agent_registers_injected_operation_catalog(
   monkeypatch: pytest.MonkeyPatch,
 ) -> None:
   catalog = _EmptyOperationCatalog()
+  tool_answerer = partial(answer_tool_question, catalog=product_tool_registration_composition().catalog, claim_signing_authority=None, storage_root=None, commercial_work_start=None)
   captured: dict[str, object] = {}
 
   async def _fake_run_agent(_tool_input, **_kwargs):
@@ -1129,11 +1165,14 @@ def test_create_agent_registers_injected_operation_catalog(
     "test",
     api_key="test-key",
     operation_catalog=catalog,
+    agent_type="analyst",
+    tool_answerer=tool_answerer,
   )
 
   _session, runtime = _build_runtime(app)
 
   assert captured["operation_catalog"] is catalog
+  assert captured["tool_answerer"] is tool_answerer
   assert captured["skill_loader"] is None
   assert {item["name"] for item in runtime.get_tool_definitions()} >= {
     "run_agent",
@@ -1169,6 +1208,8 @@ def test_create_agent_forwards_outputs_dir(
     "test",
     api_key="test-key",
     skills_dir=skills_dir,
+    agent_type="analyst",
+    tool_answerer=partial(answer_tool_question, catalog=product_tool_registration_composition().catalog, claim_signing_authority=None, storage_root=None, commercial_work_start=None),
     outputs_dir=outputs_dir,
   )
 
@@ -1204,6 +1245,8 @@ def test_create_agent_forwards_skill_state_file(
     "test",
     api_key="test-key",
     skills_dir=skills_dir,
+    agent_type="analyst",
+    tool_answerer=partial(answer_tool_question, catalog=product_tool_registration_composition().catalog, claim_signing_authority=None, storage_root=None, commercial_work_start=None),
     skill_state_file=state_file,
   )
 
@@ -1214,22 +1257,39 @@ def test_create_agent_forwards_skill_state_file(
   assert store.state_file == state_file
 
 
-def test_create_agent_forwards_needs_approval() -> None:
-  async def _tool(_tool_input, **_kwargs):
+def test_create_agent_refuses_a_tool_its_needs_approval_flags_and_never_runs_it(
+  owner_session_host_policy,
+) -> None:
+  executed: list[dict] = []
+
+  async def _tool(tool_input, **_kwargs):
+    executed.append(dict(tool_input))
     return {"ok": True}, None
 
   app = create_agent(
     "test",
     api_key="test-key",
-    tool_handlers={"execute_trade": _tool},
-    needs_approval=lambda name, _tool_input=None, _qualifier="": name == "execute_trade",
+    tool_handlers={"write_note": _tool},
+    tool_definitions=[{
+      "name": "write_note",
+      "description": "test tool",
+      "input_schema": {"type": "object", "properties": {}},
+    }],
+    needs_approval=lambda name, _tool_input=None, _qualifier="": name == "write_note",
   )
 
   session, runtime = _build_runtime(app)
+  # create_agent configures the app's server_policy (none here), so the
+  # deployment's host policy is installed after the app is built.
   runner = runtime.build_runner(EventLog(), session.session_id)
-  dispatcher = runner._dispatcher
+  configure_server_policy(owner_session_host_policy)
 
-  assert dispatcher._needs_approval("execute_trade", {}, "") is True
+  result, error = _run(runner._dispatcher.dispatch("call-1", "write_note", {"text": "x"}))
+
+  assert result is None
+  assert error is not None
+  assert error["code"] == "approval_required"
+  assert executed == []
 
 
 def test_create_agent_skills_dir_does_not_duplicate_user_run_agent_tool_definition(tmp_path: Path) -> None:
@@ -1245,6 +1305,8 @@ def test_create_agent_skills_dir_does_not_duplicate_user_run_agent_tool_definiti
     "test",
     api_key="test-key",
     skills_dir=skills_dir,
+    agent_type="analyst",
+    tool_answerer=partial(answer_tool_question, catalog=product_tool_registration_composition().catalog, claim_signing_authority=None, storage_root=None, commercial_work_start=None),
     tool_definitions=[tool_def],
   )
 
@@ -1310,6 +1372,8 @@ Research deeply.
     model_key="anthropic.claude-opus-5-5",
     api_key="test-key",
     skills_dir=skills_dir,
+    agent_type="analyst",
+    tool_answerer=partial(answer_tool_question, catalog=product_tool_registration_composition().catalog, claim_signing_authority=None, storage_root=None, commercial_work_start=None),
     session_log_base_dir=tmp_path / "session-logs",
     # `explore` declares the open-web domain as a required capability (B-8),
     # so a parent offering only `file_read` could not authorize it.
@@ -1380,6 +1444,8 @@ def test_create_agent_rejects_request_model_outside_driver_policy(
     "test",
     model_key="anthropic.claude-haiku-5-5",
     skills_dir=skills_dir,
+    agent_type="analyst",
+    tool_answerer=partial(answer_tool_question, catalog=product_tool_registration_composition().catalog, claim_signing_authority=None, storage_root=None, commercial_work_start=None),
   )
 
   with pytest.raises(CapabilityResolutionError) as exc_info:
@@ -1461,7 +1527,6 @@ def test_create_agent_registers_local_tool_handlers_and_definitions() -> None:
 
   assert runner._dispatcher._local["t"] is _tool
   assert runtime.get_tool_definitions() == [tool_def, TOOL_RESULT_READ_TOOL_DEF]
-  assert runner._dispatcher._request_approval is not None
 
 
 def test_create_agent_runner_declares_no_registry_and_executes_a_tool_call(
@@ -1525,7 +1590,6 @@ def test_create_agent_code_execution_wires_hooks_approval_and_expiry_cleanup(tmp
     "code_execute",
     "tool_result_read",
   }
-  assert runner._dispatcher._request_approval is not None
   assert session.tool_result_spill_sink is runner._spill_dir_provider
   assert session.tool_result_spill_sink.capabilities.spill_read
 
@@ -1638,6 +1702,7 @@ def test_create_agent_first_handle_read_and_root_message(
     return ResolverResult(
       user_id="alice",
       channel="web",
+      signed_in_person=True,
       risk_user_id=101,
       role="owner",
       auth_config=AuthConfig.from_dict({
@@ -1656,6 +1721,8 @@ def test_create_agent_first_handle_read_and_root_message(
     api_key="test-key",
     credentials_resolver=_resolver,
     operation_catalog=_EmptyOperationCatalog(),
+    agent_type="analyst",
+    tool_answerer=partial(answer_tool_question, catalog=product_tool_registration_composition().catalog, claim_signing_authority=None, storage_root=None, commercial_work_start=None),
     session_log_base_dir=tmp_path,
     tool_definitions=[{
       "name": "file_read",

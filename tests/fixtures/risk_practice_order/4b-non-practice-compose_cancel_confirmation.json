@@ -1,0 +1,18 @@
+{
+  "instruction_id": "6302f885-8269-4a8f-a0cb-4eae7a2cf0be",
+  "instruction_sha256": "33b99203bcb10f950c511d4441f01590e3f04b76b69f88439d26609e85b82398",
+  "expires_at": "2026-11-18T02:33:16.032743+00:00",
+  "account_id": "...6572",
+  "logical_account_id": null,
+  "account_name": null,
+  "account_name_source": null,
+  "provider": "schwab",
+  "brokerage_order_id": "9001",
+  "order": {
+    "instrument": "AAPL",
+    "side": "BUY",
+    "quantity": 1.0,
+    "status": "ACCEPTED"
+  },
+  "order_statement": null
+}

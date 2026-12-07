@@ -115,33 +115,33 @@ def _gateway_sources(credentials, *, user_scope: object = 1, call_class: str = "
   )
 
 
-def test_setup_tokens_precede_payg_key_with_exact_kind_source_and_identity(
+def test_owner_pool_excludes_shared_payg_key_and_service_scope_uses_payg(
   anthropic_pool,
 ) -> None:
+  """Piece 3 (w-a04733): owner agent pool carries seats only; shared PAYG serves service scope only."""
   _pool, credentials, _store = anthropic_pool
-  sources = _gateway_sources(credentials)
-  assert sources.tokens == (_SEAT_A, _SEAT_B, _API_KEY)
-  assert len(sources.credentials) == 3
-  seat_a, seat_b, key = sources.credentials
-  assert (seat_a.tier, seat_b.tier, key.tier) == ("org", "org", "payg")
+  owner_sources = _gateway_sources(credentials, user_scope=1)
+  assert owner_sources.tokens == (_SEAT_A, _SEAT_B)
+  assert len(owner_sources.credentials) == 2
+  seat_a, seat_b = owner_sources.credentials
+  assert (seat_a.tier, seat_b.tier) == ("org", "org")
+  for seat in (seat_a, seat_b):
+    assert seat.record is not None
+    assert seat.record.credential_kind == "auth_token"
+
+  service_sources = _gateway_sources(credentials, user_scope=None, call_class="programmatic")
+  assert service_sources.tokens == (_API_KEY,)
+  key = service_sources.credentials[0]
+  assert key.tier == "payg"
   assert key.record is not None
   assert key.record.credential_kind == "api_key"
   assert key.record.source == "env:ANTHROPIC_API_KEY"
   assert key.record.identity == _KEY_IDENTITY
   assert key.key == _KEY_IDENTITY
   assert key.generation_ref
-  for seat in (seat_a, seat_b):
-    assert seat.record is not None
-    assert seat.record.credential_kind == "auth_token"
-    assert seat.record.source != key.record.source
-    assert seat.key != key.key
-  assert sum(
-    member.record is not None and member.record.credential_kind == "api_key"
-    for member in sources.credentials
-  ) == 1
 
 
-def test_programmatic_calls_only_use_payg_even_with_unparked_oauth_seats(anthropic_pool) -> None:
+def test_programmatic_calls_only_use_payg_on_service_scope(anthropic_pool) -> None:
   pool, credentials, store = anthropic_pool
   enroll_anthropic_setup_token(
     "sk-ant-oat01-user-own-account",
@@ -151,21 +151,21 @@ def test_programmatic_calls_only_use_payg_even_with_unparked_oauth_seats(anthrop
   agent_sources = _gateway_sources(credentials, user_scope=1)
   assert all(pool.blocked_until(member) == 0.0 for member in agent_sources.credentials)
 
-  config = credentials.get_anthropic_config(user_scope=1, call_class="programmatic")
-  assert config["call_class"] == "programmatic"
-  assert config["auth_mode"] == "api"
-  assert config["api_key"] == _API_KEY
-  assert config["auth_token"] == ""
-  pool_config = {ANTHROPIC_DEPLOYMENT_API_KEY_FIELD: config[ANTHROPIC_DEPLOYMENT_API_KEY_FIELD]}
+  # Service scope programmatic calls bind the shared PAYG key and never draw OAuth seats.
+  svc_config = credentials.get_anthropic_config(user_scope=None, call_class="programmatic")
+  assert svc_config["call_class"] == "programmatic"
+  assert svc_config["auth_mode"] == "api"
+  assert svc_config["api_key"] == _API_KEY
+  assert svc_config["auth_token"] == ""
+  pool_config = {ANTHROPIC_DEPLOYMENT_API_KEY_FIELD: svc_config[ANTHROPIC_DEPLOYMENT_API_KEY_FIELD]}
   sources = resolve_anthropic_credentials(
-    pool_config, user_scope=1, call_class="programmatic",
+    pool_config, user_scope=None, call_class="programmatic",
   )
   assert sources.tokens == (_API_KEY,)
   assert sources.credentials[0].tier == "payg"
-  assert config["credential_source"] == _selected_source(sources.credentials[0])
-  assert resolve_anthropic_credentials({
-    **pool_config, "call_class": "programmatic",
-  }, user_scope=1).tokens == (_API_KEY,)
+  assert svc_config["credential_source"] == _selected_source(sources.credentials[0])
+  # User-scoped programmatic calls never cross over to the shared PAYG key or OAuth seats.
+  assert _gateway_sources(credentials, user_scope=1, call_class="programmatic").tokens == ()
 
 
 @pytest.mark.parametrize("call_class", ["invalid", ""])
@@ -190,7 +190,7 @@ def test_config_derives_oauth_mode_from_first_member_not_legacy_mode(
   assert config["auth_mode"] == "oauth"
   assert config["auth_token"] == _SEAT_A
   assert config["api_key"] == ""
-  seat_a, seat_b, key = _gateway_sources(credentials, user_scope=1).credentials
+  seat_a, seat_b = _gateway_sources(credentials, user_scope=1).credentials
   assert config["credential_source"] == _selected_source(seat_a)
 
   pool.block(seat_a, until=_RESET_AT)
@@ -199,13 +199,6 @@ def test_config_derives_oauth_mode_from_first_member_not_legacy_mode(
   assert seat_config["auth_token"] == _SEAT_B
   assert seat_config["api_key"] == ""
   assert seat_config["credential_source"] == _selected_source(seat_b)
-
-  pool.block(seat_b, until=_RESET_AT)
-  key_config = credentials.get_anthropic_config(user_scope=1)
-  assert key_config["auth_mode"] == "api"
-  assert key_config["api_key"] == _API_KEY
-  assert key_config["auth_token"] == ""
-  assert key_config["credential_source"] == _selected_source(key)
 
 
 @pytest.mark.parametrize("kind", ["rate_limit", "auth"])
@@ -224,13 +217,7 @@ def test_seat_failure_parks_until_reset_and_rotates_next_oauth_seat(
   assert rotated["auth_mode"] == "oauth"
   assert rotated["auth_token"] == _SEAT_B
   assert rotated["api_key"] == ""
-  assert rotated[ANTHROPIC_DEPLOYMENT_API_KEY_FIELD] == config[ANTHROPIC_DEPLOYMENT_API_KEY_FIELD]
-  merged = merge_refreshed_auth_config(config, rotated)
-  assert merged[ANTHROPIC_DEPLOYMENT_API_KEY_FIELD] == config[ANTHROPIC_DEPLOYMENT_API_KEY_FIELD]
-  later_pool = resolve_anthropic_credentials({
-    name: value for name, value in merged.items() if name != "credential_source"
-  })
-  assert _API_KEY in later_pool.tokens
+  assert ANTHROPIC_DEPLOYMENT_API_KEY_FIELD not in rotated
   sources = _gateway_sources(credentials, user_scope=1)
   assert rotated["credential_source"] == _selected_source(sources.credentials[1])
   assert rotated["credential_source"] != config["credential_source"]
@@ -242,74 +229,24 @@ def test_seat_failure_parks_until_reset_and_rotates_next_oauth_seat(
   assert at_reset is not None and at_reset.token == _SEAT_A
 
 
-@pytest.mark.parametrize("kind", ["rate_limit", "billing", "auth"])
-def test_bound_payg_key_failure_parks_key_and_returns_to_oauth_pool(
-  anthropic_pool, kind: Literal["rate_limit", "billing", "auth"],
-) -> None:
-  pool, credentials, _store = anthropic_pool
-  base_config = credentials.get_anthropic_config(user_scope=1)
-  seat_a, _seat_b, key = _gateway_sources(credentials, user_scope=1).credentials
-  config = anthropic_generation_auth_config(
-    key.generation_ref, user_scope=1, base_config=base_config,
-  )
-  rotated = AnthropicProvider().next_credential(config, ProviderCredentialFailure(
-    provider="anthropic", kind=kind,
-    status_code=429 if kind == "rate_limit" else 403, reset_at=_RESET_AT,
-  ))
-  assert rotated is not None
-  assert rotated["auth_mode"] == "oauth"
-  assert rotated["auth_token"] == _SEAT_A
-  assert rotated["api_key"] == ""
-  assert rotated["credential_source"] == _selected_source(seat_a)
-  assert rotated[ANTHROPIC_DEPLOYMENT_API_KEY_FIELD] == key.generation_ref
-  assert pool.blocked_until(key) == _RESET_AT
-  assert pool.blocked_until(seat_a) == 0.0
-
-
-def test_oauth_seat_failure_falls_through_to_api_key_only_after_both_seats_cool_down(anthropic_pool) -> None:
-  pool, credentials, _store = anthropic_pool
-  sources = _gateway_sources(credentials, user_scope=1)
-  seat_a, seat_b, key = sources.credentials
-  config = credentials.get_anthropic_config(user_scope=1)
-  assert config["auth_token"] == _SEAT_A
-  pool.block(seat_b, until=_RESET_AT)
-  rotated = AnthropicProvider().next_credential(config, ProviderCredentialFailure(
-    provider="anthropic", kind="rate_limit", status_code=429, reset_at=_RESET_AT,
-  ))
-  assert rotated is not None
-  assert rotated["auth_mode"] == "api"
-  assert rotated["api_key"] == _API_KEY
-  assert rotated["auth_token"] == ""
-  assert rotated["credential_source"] == _selected_source(key)
-  assert pool.blocked_until(seat_a) == _RESET_AT
-  assert pool.blocked_until(seat_b) == _RESET_AT
-  assert pool.blocked_until(key) == 0.0
-  at_reset = select_anthropic_credential_source(sources, now=_RESET_AT)
-  assert at_reset is not None and at_reset.token == _SEAT_A
-
-
 def test_absent_api_key_preserves_generation_but_empty_retires_it(
   anthropic_pool, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
   _pool, credentials, store = anthropic_pool
-  config = credentials.get_anthropic_config(user_scope=1)
-  key = _gateway_sources(credentials, user_scope=1).credentials[-1]
+  config = credentials.get_anthropic_config(user_scope=None)
+  key = _gateway_sources(credentials, user_scope=None).credentials[0]
   config = anthropic_generation_auth_config(
-    key.generation_ref, user_scope=1, base_config=config,
+    key.generation_ref, user_scope=None, base_config=config,
   )
   original_bytes = store.read_bytes()
   monkeypatch.delenv("ANTHROPIC_API_KEY")
-  absent_config = credentials.get_anthropic_config(user_scope=1)
+  absent_config = credentials.get_anthropic_config(user_scope=None)
   assert ANTHROPIC_DEPLOYMENT_API_KEY_FIELD not in absent_config
-  absent_sources = _gateway_sources(credentials, user_scope=1)
-  assert _API_KEY not in absent_sources.tokens
-  assert absent_sources.tokens == (_SEAT_A, _SEAT_B)
+  assert _gateway_sources(credentials, user_scope=None).tokens == ()
   assert store.read_bytes() == original_bytes
-  # Bound gateway material explicitly retains membership even without ambient
-  # visibility; absence does not retire the stored generation.
   assert resolve_anthropic_credentials(config).credentials[0].generation_ref == key.generation_ref
   exact_config = anthropic_generation_auth_config(
-    key.generation_ref, user_scope=1, base_config=config,
+    key.generation_ref, user_scope=None, base_config=config,
   )
   assert exact_config["api_key"] == _API_KEY
   assert exact_config[ANTHROPIC_DEPLOYMENT_API_KEY_FIELD] == key.generation_ref
@@ -324,30 +261,25 @@ def test_absent_api_key_preserves_generation_but_empty_retires_it(
   assert store.read_bytes() == original_bytes
 
   monkeypatch.setenv("ANTHROPIC_API_KEY", "")
-  empty_sources = _gateway_sources(credentials, user_scope=1)
-  assert empty_sources.tokens == (_SEAT_A, _SEAT_B)
+  assert _gateway_sources(credentials, user_scope=None).tokens == ()
   assert store.read_bytes() != original_bytes
   retired_bytes = store.read_bytes()
   with pytest.raises(AnthropicSourceError) as exc:
     resolve_anthropic_credentials(config)
   assert exc.value.reason == "removed"
   assert store.read_bytes() == retired_bytes
-  rotated = AnthropicProvider().next_credential(config, ProviderCredentialFailure(
-    provider="anthropic", kind="rate_limit", status_code=429, reset_at=_RESET_AT,
-  ))
-  assert rotated is not None and rotated["auth_token"] == _SEAT_A
-  assert rotated[ANTHROPIC_DEPLOYMENT_API_KEY_FIELD] == key.generation_ref
 
 
 def test_exact_generation_lookup_is_read_only_for_key_and_seat(
   anthropic_pool, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
   _pool, credentials, store = anthropic_pool
-  sources = _gateway_sources(credentials, user_scope=1)
-  deployment_key_ref = sources.credentials[-1].generation_ref
+  seat_sources = _gateway_sources(credentials, user_scope=1)
+  key_sources = _gateway_sources(credentials, user_scope=None)
+  deployment_key_ref = key_sources.credentials[0].generation_ref
   original_bytes = store.read_bytes()
   monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat01-unobserved-new-seat")
-  for member in sources.credentials:
+  for member in (*seat_sources.credentials, *key_sources.credentials):
     exact = resolve_anthropic_credentials({
       "credential_source": member.source_metadata(),
       ANTHROPIC_DEPLOYMENT_API_KEY_FIELD: deployment_key_ref,
@@ -357,50 +289,6 @@ def test_exact_generation_lookup_is_read_only_for_key_and_seat(
     assert exact.credentials[0].source_metadata() == member.source_metadata()
     assert len(exact.credentials) == 1
     assert store.read_bytes() == original_bytes
-
-
-def test_rotating_last_seat_to_payg_changes_request_headers_without_network(anthropic_pool) -> None:
-  pytest.importorskip("anthropic")
-  httpx2 = pytest.importorskip("httpx2")
-  pool, credentials, _store = anthropic_pool
-  provider = AnthropicProvider()
-  config = credentials.get_anthropic_config(user_scope=1)
-  seat_b = _gateway_sources(credentials, user_scope=1).credentials[1]
-  pool.block(seat_b, until=_RESET_AT)
-  rotated = provider.next_credential(config, ProviderCredentialFailure(
-    provider="anthropic", kind="rate_limit", status_code=429, reset_at=_RESET_AT,
-  ))
-  assert rotated is not None
-  requests = []
-
-  def handle_request(request):
-    requests.append(request)
-    return httpx2.Response(200, json={
-      "id": "msg_synthetic", "type": "message", "role": "assistant",
-      "model": "claude-sonnet-5", "content": [{"type": "text", "text": "hello"}],
-      "stop_reason": "end_turn", "stop_sequence": None,
-      "usage": {"input_tokens": 1, "output_tokens": 1},
-    })
-
-  async def send_requests():
-    for bound in (config, merge_refreshed_auth_config(config, rotated)):
-      client = provider.create_client(bound)
-      try:
-        async with httpx2.AsyncClient(transport=httpx2.MockTransport(handle_request)) as http_client:
-          async with client.with_options(http_client=http_client) as local_client:
-            await local_client.messages.create(
-              model="claude-sonnet-5", max_tokens=16,
-              messages=[{"role": "user", "content": "hello"}],
-            )
-      finally:
-        await provider.close_client(client)
-
-  asyncio.run(send_requests())
-  assert len(requests) == 2
-  assert requests[0].headers.get_list("authorization") == [f"Bearer {_SEAT_A}"]
-  assert "x-api-key" not in requests[0].headers
-  assert requests[1].headers.get_list("x-api-key") == [_API_KEY]
-  assert "authorization" not in requests[1].headers
 
 
 def test_ambient_api_key_is_not_a_pool_input_even_after_gateway_enrollment(anthropic_pool) -> None:
@@ -423,7 +311,8 @@ def test_child_pool_environment_names_exclude_operator_api_key() -> None:
   assert "ANTHROPIC_API_KEY" not in ANTHROPIC_CREDENTIAL_POOL_ENV_NAMES
 
 
-def test_gateway_pool_ranks_user_accounts_then_setup_then_org_then_payg(anthropic_pool) -> None:
+def test_gateway_pool_ranks_user_accounts_then_setup_then_org_without_shared_payg(anthropic_pool) -> None:
+  """Piece 3 (w-a04733): user pools exclude shared PAYG; service scope gets shared PAYG only."""
   _pool, credentials, store = anthropic_pool
   user_token = "sk-ant-oat01-user-own-account"
   org_token = "sk-ant-oat01-org-account"
@@ -436,35 +325,27 @@ def test_gateway_pool_ranks_user_accounts_then_setup_then_org_then_payg(anthropi
   )
   enroll_anthropic_setup_token(org_token, store_path=store)
   sources = _gateway_sources(credentials, user_scope=1)
-  assert sources.tokens == (user_token, _SEAT_A, _SEAT_B, org_token, _API_KEY)
-  assert tuple(member.tier for member in sources.credentials) == ("private", "org", "org", "org", "payg")
+  assert sources.tokens == (user_token, _SEAT_A, _SEAT_B, org_token)
+  assert tuple(member.tier for member in sources.credentials) == ("private", "org", "org", "org")
   config = credentials.get_anthropic_config(user_scope=1)
   assert config["auth_mode"] == "oauth"
   assert config["auth_token"] == user_token
   assert config["credential_source"] == _selected_source(sources.credentials[0])
-  # Non-owner (user 2 with own store, user 13 invite, user 3 with no store),
-  # unscoped (None), and ownerless environments never admit operator seats.
-  assert _gateway_sources(credentials, user_scope=2).tokens == (
-    "sk-ant-oat01-other-user-account", _API_KEY,
-  )
-  assert _gateway_sources(credentials, user_scope=13).tokens == (_API_KEY,)
-  assert _gateway_sources(credentials, user_scope=3).tokens == (_API_KEY,)
+  assert ANTHROPIC_DEPLOYMENT_API_KEY_FIELD not in config
+  # Non-owner user 2 sees only their own enrolled account; keyless users 13 & 3 see empty;
+  # unscoped (service scope) sees the shared PAYG key only.
+  assert _gateway_sources(credentials, user_scope=2).tokens == ("sk-ant-oat01-other-user-account",)
+  assert _gateway_sources(credentials, user_scope=13).tokens == ()
+  assert _gateway_sources(credentials, user_scope=3).tokens == ()
   assert _gateway_sources(credentials, user_scope=None).tokens == (_API_KEY,)
   invite_cfg = credentials.get_anthropic_config(user_scope=13)
-  assert invite_cfg["auth_mode"] == "api"
-  assert invite_cfg["api_key"] == _API_KEY
+  assert invite_cfg["api_key"] == ""
   assert invite_cfg["auth_token"] == ""
   with pytest.raises(AnthropicSourceError) as seat_denied:
     anthropic_generation_auth_config(
       sources.credentials[1].generation_ref, user_scope=13, base_config=invite_cfg,
     )
   assert seat_denied.value.reason == "unobservable"
-  bound_sources = resolve_anthropic_credentials({
-    ANTHROPIC_DEPLOYMENT_API_KEY_FIELD: config[ANTHROPIC_DEPLOYMENT_API_KEY_FIELD],
-    "auth_token": _SEAT_B,
-    ANTHROPIC_OPERATOR_SEATS_ADMITTED_FIELD: True,
-  }, user_scope=1)
-  assert bound_sources.tokens == (_SEAT_B, user_token, _SEAT_A, org_token, _API_KEY)
 
 
 def test_without_configured_owner_operator_seats_are_admitted_to_nobody(
@@ -472,12 +353,16 @@ def test_without_configured_owner_operator_seats_are_admitted_to_nobody(
 ) -> None:
   _pool, credentials, _store = anthropic_pool
   monkeypatch.delenv("GATEWAY_USER_KEYS", raising=False)
-  for scope in (1, 13, None):
+  for scope in (1, 13):
     cfg = credentials.get_anthropic_config(user_scope=scope)
-    assert cfg["auth_mode"] == "api"
-    assert cfg["api_key"] == _API_KEY
+    assert cfg["api_key"] == ""
     assert cfg["auth_token"] == ""
-    assert _gateway_sources(credentials, user_scope=scope).tokens == (_API_KEY,)
+    assert _gateway_sources(credentials, user_scope=scope).tokens == ()
+  svc = credentials.get_anthropic_config(user_scope=None)
+  assert svc["auth_mode"] == "api"
+  assert svc["api_key"] == _API_KEY
+  assert svc["auth_token"] == ""
+  assert _gateway_sources(credentials, user_scope=None).tokens == (_API_KEY,)
 
 
 def test_unstamped_web_user_byok_config_draws_no_operator_seat_on_any_placement(
@@ -528,12 +413,13 @@ def test_operator_seats_admitted_owner_config_draws_and_selects_seat_on_any_plac
     assert selected is not None and selected.token == seat
 
 
-def test_gateway_hop_rebind_preserves_deployment_key_membership(
+def test_gateway_hop_rebind_rotates_owner_seats_without_shared_payg(
   anthropic_pool, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+  """Piece 3 (w-a04733): owner seat rotation cycles seats only and returns None when all seats cool down."""
   pool, credentials, _store = anthropic_pool
   config = credentials.get_anthropic_config(user_scope=1)
-  seat_a, seat_b, key = _gateway_sources(credentials, user_scope=1).credentials
+  seat_a, seat_b = _gateway_sources(credentials, user_scope=1).credentials
   execution = stub_bound_capability_execution(
     provider=AnthropicProvider(), model="claude-sonnet-5", effort="none",
     auth_config=config, credential_ref=seat_a.generation_ref,
@@ -543,18 +429,14 @@ def test_gateway_hop_rebind_preserves_deployment_key_membership(
   assert rebound is not None
   assert rebound.auth_config["auth_token"] == _SEAT_B
   assert rebound.auth_config["api_key"] == ""
-  assert rebound.auth_config[ANTHROPIC_DEPLOYMENT_API_KEY_FIELD] == key.generation_ref
+  assert ANTHROPIC_DEPLOYMENT_API_KEY_FIELD not in rebound.auth_config
   pool.block(seat_b, until=_RESET_AT + 1_000.0)
-  payg = CapabilityExecutionResolver._rebind_unparked_account(rebound)
-  assert payg is not None
-  assert payg.auth_config["api_key"] == _API_KEY
-  assert payg.auth_config[ANTHROPIC_DEPLOYMENT_API_KEY_FIELD] == key.generation_ref
+  assert CapabilityExecutionResolver._rebind_unparked_account(rebound) is None
   monkeypatch.setattr(anthropic_provider.time, "time", lambda: _RESET_AT + 1.0)
-  returned = CapabilityExecutionResolver._rebind_unparked_account(payg)
+  returned = CapabilityExecutionResolver._rebind_unparked_account(rebound)
   assert returned is not None
   assert returned.auth_config["auth_token"] == _SEAT_A
   assert returned.auth_config["api_key"] == ""
-  assert returned.auth_config[ANTHROPIC_DEPLOYMENT_API_KEY_FIELD] == key.generation_ref
 
 
 def test_non_gateway_hop_never_admits_ambient_deployment_key(anthropic_pool) -> None:

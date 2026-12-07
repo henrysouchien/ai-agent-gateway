@@ -857,3 +857,55 @@ def test_fleet_snapshot_merges_provider_model_buckets() -> None:
     assert root_only.cost_known is True
 
   _run(case())
+
+
+def test_dlq_replay_is_idempotent_across_crash_before_ack_and_concurrent_drains(tmp_path: Path) -> None:
+  """F5: re-recording the same event_id after crash-before-ack or concurrent drain must not double-count."""
+  ledger = SqliteUsageLedger(tmp_path / "usage.db")
+  spool_path = tmp_path / "usage_dlq.jsonl"
+  event_a = _event(user_id="alice", request_id="req-a")
+  write_dlq(event_a, spool_path)
+
+  # Simulate crash after ledger commit but before spool acknowledgement.
+  _run(ledger.record(event_a))
+  assert spool_path.exists()
+
+  # Second drain replays the unacknowledged spool line; ledger must deduplicate on event_id.
+  _run(replay_dlq(ledger, spool_path, user_id="alice"))
+  total = _run(ledger.get_total("alice", drain_dlq=False))
+  assert total.event_count == 1
+  assert total.cost_usd == pytest.approx(0.125)
+  assert not spool_path.exists()
+
+
+def test_dlq_replay_preserves_concurrent_append_during_drain(tmp_path: Path) -> None:
+  """F5: event B appended while replay_dlq is awaiting record(A) must never be lost."""
+  ledger = SqliteUsageLedger(tmp_path / "usage.db")
+  spool_path = tmp_path / "usage_dlq.jsonl"
+  event_a = _event(user_id="alice", request_id="req-a")
+  event_b = _event(user_id="alice", request_id="req-b")
+  write_dlq(event_a, spool_path)
+
+  appended = False
+  orig_record = ledger.record
+
+  class _AppendingLedger:
+    async def record(self, event: UsageEvent) -> None:
+      nonlocal appended
+      await orig_record(event)
+      if not appended:
+        appended = True
+        write_dlq(event_b, spool_path)
+
+    async def get_total(self, *args, **kwargs):
+      return await ledger.get_total(*args, **kwargs)
+
+  stats1 = _run(replay_dlq(_AppendingLedger(), spool_path, user_id="alice"))
+  assert stats1["replayed"] == 1
+  assert spool_path.exists(), "event B appended during drain must survive in the spool"
+
+  stats2 = _run(replay_dlq(ledger, spool_path, user_id="alice"))
+  assert stats2["replayed"] == 1
+  total = _run(ledger.get_total("alice", drain_dlq=False))
+  assert total.event_count == 2
+  assert total.cost_usd == pytest.approx(0.25)

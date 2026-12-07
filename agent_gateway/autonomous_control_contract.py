@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import hashlib
 import json
-from typing import Any, BinaryIO
+from types import MappingProxyType
+from typing import Any, BinaryIO, Mapping
 
 
 AUTONOMOUS_CONTROL_RECORD_VERSION = 1
@@ -23,6 +24,29 @@ AUTONOMOUS_OPERATOR_RECORD_FIELDS = frozenset({
   "text",
   "sent_at_ns",
 })
+# The operator's request that the run stop at its next safe boundary. The
+# child never hands it to the model: its tailer sets the run's pause event.
+AUTONOMOUS_OPERATOR_PAUSE_RECORD_FIELDS = frozenset({
+  "version",
+  "kind",
+  "task_id",
+  "control_run_id",
+  "session_id",
+  "channel_id",
+  "requested_at_ns",
+})
+AUTONOMOUS_OPERATOR_ANSWER_RECORD_FIELDS = frozenset({
+  "version", "kind", "task_id", "control_run_id", "session_id", "channel_id",
+  "decision_id", "tool_call_id", "answer", "sent_at_ns",
+})
+# The operator inbox is closed over these kinds; each kind over its fields.
+AUTONOMOUS_OPERATOR_INBOX_RECORD_KINDS: Mapping[str, frozenset[str]] = (
+  MappingProxyType({
+    "operator_message": AUTONOMOUS_OPERATOR_RECORD_FIELDS,
+    "operator_pause": AUTONOMOUS_OPERATOR_PAUSE_RECORD_FIELDS,
+    "operator_answer": AUTONOMOUS_OPERATOR_ANSWER_RECORD_FIELDS,
+  })
+)
 AUTONOMOUS_APPROVAL_RECORD_FIELDS = frozenset({
   "version",
   "kind",
@@ -80,22 +104,22 @@ def read_bounded_control_line(
 def decode_closed_control_record(
   raw_line: bytes,
   *,
-  kind: str,
-  fields: frozenset[str],
+  kinds: Mapping[str, frozenset[str]],
 ) -> tuple[dict[str, Any], bytes]:
+  """One strict control line; its ``kind`` names the closed field set it carries."""
   if not raw_line.endswith(b"\n"):
     raise RuntimeError(
-      f"incomplete autonomous {kind} control record"
+      "incomplete autonomous control record"
     )
   try:
     body = raw_line[:-1].strip().decode("utf-8", errors="strict")
   except UnicodeDecodeError as exc:
     raise RuntimeError(
-      f"malformed autonomous {kind} control record"
+      "malformed autonomous control record"
     ) from exc
   if not body:
     raise RuntimeError(
-      f"autonomous {kind} inbox contains an empty record"
+      "autonomous control inbox contains an empty record"
     )
   try:
     record = json.loads(
@@ -105,20 +129,28 @@ def decode_closed_control_record(
     )
   except (TypeError, ValueError, json.JSONDecodeError) as exc:
     raise RuntimeError(
-      f"malformed autonomous {kind} control record"
+      "malformed autonomous control record"
     ) from exc
-  if not isinstance(record, dict) or set(record) != fields:
+  if not isinstance(record, dict):
+    raise RuntimeError(
+      "autonomous control record violates its closed contract"
+    )
+  kind = record.get("kind")
+  fields = kinds.get(kind) if type(kind) is str else None
+  if fields is None:
+    raise RuntimeError(
+      "autonomous control record kind is invalid"
+    )
+  if set(record) != fields:
     raise RuntimeError(
       f"autonomous {kind} control record violates its closed contract"
     )
   if (
     type(record["version"]) is not int
     or record["version"] != AUTONOMOUS_CONTROL_RECORD_VERSION
-    or type(record["kind"]) is not str
-    or record["kind"] != kind
   ):
     raise RuntimeError(
-      f"autonomous {kind} control record version or kind is invalid"
+      f"autonomous {kind} control record version is invalid"
     )
   canonical = json.dumps(
     record,
@@ -155,6 +187,8 @@ def encode_closed_control_record(payload: dict[str, Any]) -> bytes:
 
 __all__ = [
   "AUTONOMOUS_APPROVAL_RECORD_FIELDS",
+  "AUTONOMOUS_OPERATOR_INBOX_RECORD_KINDS",
+  "AUTONOMOUS_OPERATOR_PAUSE_RECORD_FIELDS",
   "AUTONOMOUS_CONTROL_RECORD_MAX_BYTES",
   "AUTONOMOUS_CONTROL_RECORD_VERSION",
   "AUTONOMOUS_CONTROL_RECORDS_PER_DRAIN",

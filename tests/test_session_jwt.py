@@ -19,9 +19,9 @@ from agent_gateway.session import (
   AuthManager,
   JWT_ALGORITHM,
   SessionStore,
-  caller_kind_for_channel,
 )
 from agent_gateway.session_capabilities import TEAM_WORKSPACE_WRITE_CAPABILITY
+from gateway_test_support.signed_in_session import sign_in
 from agent_gateway.ttl_policy import SESSION_TTL
 
 _JWT_SECRET = "jwt-secret-with-at-least-32-bytes"
@@ -75,15 +75,15 @@ def test_tool_callback_bearer_is_the_sessions_identity_marked_agent_once_per_tur
     risk_user_id=101, role="owner",
   )
   session.channel = "excel"
-  session.caller_kind = caller_kind_for_channel("excel")
+  sign_in(session)
   assert session.caller_kind == "human"
   own = auth.issue_token(session)
   assert callable(session.tool_callback_token_issuer)
 
-  delegated = session.tool_callback_token_issuer("turn-1")
+  delegated = asyncio.run(session.tool_callback_token_issuer("turn-1"))
   assert delegated != own
-  assert session.tool_callback_token_issuer("turn-1") == delegated  # one mint per turn
-  assert session.tool_callback_token_issuer("turn-2") != delegated
+  assert asyncio.run(session.tool_callback_token_issuer("turn-1")) == delegated  # one mint per turn
+  assert asyncio.run(session.tool_callback_token_issuer("turn-2")) != delegated
 
   verified, kind = auth.verify_token_caller_kind(delegated)
   assert verified is session and kind == "agent"
@@ -126,21 +126,30 @@ def test_caller_kind_is_positive_on_both_sides(caller_kind, purpose, expected) -
   assert kind == expected
   # The delegated bearer is an agent's whatever the session's own kind.
   _session, delegated_kind = auth.verify_token_caller_kind(
-    auth.issue_tool_callback_token(session, turn_id="turn-1")
+    asyncio.run(auth.issue_tool_callback_token(session, turn_id="turn-1"))
   )
   assert delegated_kind == "agent"
 
 
 @pytest.mark.parametrize(
-  ("channel", "caller_kind"),
+  "claims",
   [
-    ("excel", "human"), ("web", "human"), ("cli", "human"),
-    ("tui", "human"), ("telegram", "human"), ("discord", "human"),
-    ("mcp", "agent"), ("public", None), (None, None),
+    {"purpose": "human"},
+    {"purpose": AGENT_TOOL_CALLBACK_PURPOSE},
+    {"purpose": AGENT_TOOL_CALLBACK_PURPOSE, "turn_id": ""},
+    {"turn_id": "turn-1"},
   ],
 )
-def test_chat_init_caller_kind_follows_the_client_channel(channel, caller_kind) -> None:
-  assert caller_kind_for_channel(channel) == caller_kind
+def test_delegated_bearer_claims_are_the_gateways_shape_only(claims: dict[str, object]) -> None:
+  store = SessionStore(ttl=3600)
+  auth = AuthManager(secret=_JWT_SECRET, valid_keys={"gateway-key"}, session_store=store)
+  session = store.create_session(api_key_hash="hash", user_id="alice", risk_user_id=101, role="owner")
+  payload = jwt.decode(auth.issue_token(session), _JWT_SECRET, algorithms=[JWT_ALGORITHM])
+  forged = jwt.encode({**payload, **claims}, _JWT_SECRET, algorithm=JWT_ALGORITHM)
+  with pytest.raises(HTTPException) as refused:
+    auth.verify_token(forged)
+  assert refused.value.status_code == 401
+  assert refused.value.detail == "Invalid delegated bearer claims"
 
 
 def test_auth_manager_rejects_short_hs256_secret() -> None:
@@ -257,7 +266,7 @@ def test_expired_session_runs_immediate_cleanup_once_and_waits_for_blockers() ->
     store.add_expiry_blocker(lambda item: active[0])
 
     await store.expire_session_async(session.session_id)
-    assert session._expired is True
+    assert session.life.value == "RETIRING"
     assert store.get_session(session.session_id) is None
     assert session.session_id in store.sessions
     assert immediate == [session.session_id]
@@ -371,7 +380,7 @@ def test_expiry_blocker_malformed_or_unknown_retains_session(
 
     await store.expire_session_async(session.session_id)
 
-    assert session._expired is True
+    assert session.life.value == "RETIRING"
     assert session.session_id in store.sessions
     assert store.get_session(session.session_id) is None
 
@@ -396,4 +405,30 @@ def test_session_token_stays_valid_past_expires_at(
   store.expire_session(session.session_id)
   with pytest.raises(HTTPException) as exc_info:
     auth.verify_token(token)
+  assert exc_info.value.status_code == 401
+
+
+def test_second_client_init_same_excel_key_does_not_displace_live_pane_session() -> None:
+  """Regression for w-e17d44: a second authenticated client sharing the same Excel
+  API key must mint an isolated session without invalidating or causing 401s on
+  the live Excel pane's session token."""
+  store = SessionStore(ttl=3600)
+  auth = AuthManager(secret=_JWT_SECRET, valid_keys={"excel-shared-key"}, session_store=store)
+  key_hash = "excel-shared-key-hash"
+
+  pane_session = store.create_session(api_key_hash=key_hash, user_id="1", risk_user_id=1)
+  pane_token = auth.issue_token(pane_session)
+
+  second_client_session = store.create_session(api_key_hash=key_hash, user_id="1", risk_user_id=1)
+  second_token = auth.issue_token(second_client_session)
+
+  assert pane_session.session_id != second_client_session.session_id
+  assert auth.verify_token(pane_token) is pane_session
+  assert auth.verify_token(second_token) is second_client_session
+
+  # Expiring the second client's session must still leave the live pane session valid.
+  store.expire_session(second_client_session.session_id)
+  assert auth.verify_token(pane_token) is pane_session
+  with pytest.raises(HTTPException) as exc_info:
+    auth.verify_token(second_token)
   assert exc_info.value.status_code == 401

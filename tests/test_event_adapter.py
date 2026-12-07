@@ -14,12 +14,14 @@ from agent_gateway.runner_session_events import REFUSAL_GUIDANCE, build_refusal_
 
 
 def test_v1_wire_projection_covers_every_v1_type() -> None:
-  assert len(V1_WIRE_EVENT_TYPES) == 49
+  assert len(V1_WIRE_EVENT_TYPES) == 51
   assert V1_WIRE_EVENT_TYPES
   assert set(V1_FIELD_PROJECTION) == set(V1_WIRE_EVENT_TYPES)
   assert all("type" in fields for fields in V1_FIELD_PROJECTION.values())
   assert {"soft_budget_steer", "soft_budget_final"} <= V1_WIRE_EVENT_TYPES
   assert "todo_snapshot" in V1_WIRE_EVENT_TYPES
+  assert "input_requested" in V1_WIRE_EVENT_TYPES
+  assert "team_status" in V1_WIRE_EVENT_TYPES
   assert "blocked" not in V1_WIRE_EVENT_TYPES
   assert "blocked" not in V1_FIELD_PROJECTION
   assert "remediating" not in V1_WIRE_EVENT_TYPES
@@ -395,14 +397,24 @@ def test_v1_adapter_preserves_artifact_ready_origin() -> None:
 
 
 def test_citation_validation_projection_carries_content_findings() -> None:
-  # The ruling's finding is surfaced to the analyst: a jsonl row is not that.
+  # A content finding is surfaced to the analyst: a jsonl row is not that.
   findings = [{
-    "code": "stored_state_contradiction", "figure": "185.93", "span_start": 40, "span_end": 46,
-    "cited": ["S3"], "matched_rows": ["record:price_target.low=209.13"],
+    "code": "cited_row_mismatch", "figure": "185.93", "span_start": 40, "span_end": 46,
+    "cited": ["S3"], "matched_rows": ["S3"],
   }]
   event = {"type": "citation_validation", "turn": 2, "violations": [], "violation_count": 0, "content_findings": findings}
   adapted = adapt_event(event, 1)
   assert adapted is not None and adapted["content_findings"] == findings
+
+
+def test_citation_validation_projection_carries_what_code_rendered() -> None:
+  renderings = [{
+    "kind": "date_in_figures", "original": "2025-12-31", "rendered": "31 December 2025",
+    "span_start": 6, "span_end": 22,
+  }]
+  event = {"type": "citation_validation", "turn": 2, "violations": [], "violation_count": 0, "renderings": renderings}
+  adapted = adapt_event(event, 1)
+  assert adapted is not None and adapted["renderings"] == renderings
 
 
 @pytest.mark.parametrize("revised", [False, True])
@@ -415,6 +427,82 @@ def test_citation_validation_projection_preserves_revision_status(revised: bool)
     "revised": revised,
   }
   assert adapt_event(event, 1) == event
+
+
+@pytest.mark.parametrize("value", [0, 22, "22", 2.5, True, -1, None])
+def test_citation_validation_projection_carries_repair_clauses_applied_as_produced(value: object) -> None:
+  # The adapter projects the citation layer's own event; it neither coerces nor drops the
+  # count. The pane parses it at the wire's entry and refuses a malformed value there.
+  event = {"type": "citation_validation", "turn": 2, "violations": [], "violation_count": 0, "repair_clauses_applied": value}
+  assert adapt_event(event, 1) == event
+
+
+def test_citation_validation_projection_keeps_an_absent_repair_count_absent() -> None:
+  event = {"type": "citation_validation", "turn": 2, "violations": [], "violation_count": 0}
+  adapted = adapt_event(event, 1)
+  assert adapted is not None and "repair_clauses_applied" not in adapted
+
+
+def test_citation_validation_tiered_wire_projection_surfaces_only_plane1_errors_and_derivations() -> None:
+  """Plane 1 vs Plane 2 wire boundary: clean tiered turns omit advisory prose AND derivation-only
+  content_findings so every clean checked turn displays its `Checks · N claims checked, 0 flagged`
+  confirmation, while failing turns surface Plane 1 hard_integrity faults and derivations."""
+  clean_turn = {
+    "type": "citation_validation",
+    "schema_version": 1,
+    "turn": 3,
+    "total_claims_detected": 120,
+    "violations": [
+      {"claim_text": "38%", "reason": "no_citation", "detector": "regex", "code": "no_citation"},
+      {"claim_text": "$13.6B", "reason": "unmarked: matches [S1]", "detector": "regex", "code": "unmarked_row_match"},
+    ],
+    "violation_count": 2,
+    "passes_hard_integrity": True,
+    "hard_integrity_count": 0,
+    "advisory_prose_count": 3,
+    "content_findings": [
+      {"code": "cited_value_unmatched", "figure": "30.6%", "span_start": 10, "span_end": 15, "cited": ["S1"], "matched_rows": []},
+      {"code": "derived_from_cited_rows", "figure": "65.5%", "span_start": 20, "span_end": 25, "cited": ["S1"], "matched_rows": ["derived:ratio: 8947 / 13662"]},
+    ],
+    "judge_enabled": False,
+    "judge_called": False,
+    "warning_codes": ["judge_auth_missing", "capability_role_unavailable"],
+  }
+  adapted_clean = adapt_event(clean_turn, 1)
+  assert adapted_clean is not None
+  assert adapted_clean["violations"] == []
+  assert adapted_clean["violation_count"] == 0
+  assert adapted_clean["total_claims_detected"] == 120
+  assert adapted_clean["passes_hard_integrity"] is True
+  assert adapted_clean["hard_integrity_count"] == 0
+  assert adapted_clean["advisory_prose_count"] == 3
+  assert "content_findings" not in adapted_clean
+  assert adapted_clean["warning_codes"] == []
+
+  failing_turn = {
+    **clean_turn,
+    "violations": [
+      *clean_turn["violations"],
+      {"claim_text": "[S99]", "reason": "fabricated_index", "detector": "regex", "code": "fabricated_index"},
+    ],
+    "violation_count": 3,
+    "passes_hard_integrity": False,
+    "hard_integrity_count": 2,
+    "content_findings": [
+      {"code": "cited_value_unmatched", "figure": "30.6%", "span_start": 10, "span_end": 15, "cited": ["S1"], "matched_rows": []},
+      {"code": "unverified_not_in_tool_results", "figure": "$99,888M", "span_start": 30, "span_end": 38, "cited": [], "matched_rows": []},
+      {"code": "derived_from_cited_rows", "figure": "65.5%", "span_start": 20, "span_end": 25, "cited": ["S1"], "matched_rows": ["derived:ratio: 8947 / 13662"]},
+    ],
+  }
+  adapted_fail = adapt_event(failing_turn, 1)
+  assert adapted_fail is not None
+  assert [v["code"] for v in adapted_fail["violations"]] == ["fabricated_index"]
+  assert adapted_fail["violation_count"] == 1
+  assert [f["code"] for f in adapted_fail["content_findings"]] == [
+    "unverified_not_in_tool_results",
+    "derived_from_cited_rows",
+  ]
+  assert adapted_fail["passes_hard_integrity"] is False
 
 
 def test_adapt_event_keeps_tool_calls_planned_turn_and_calls() -> None:
@@ -526,6 +614,26 @@ def test_control_v1_adapter_normalizes_run_state_changed_states(raw_state: str, 
     "control_run_id": "bg_1",
     "state": projected_state,
     "ts": 100,
+  }
+
+
+def test_control_v1_adapter_projects_event_channel_overflow_finding() -> None:
+  finding = {"bound": "event_count", "limit": 100000, "event_count": 99998, "event_bytes": 12345}
+  adapted = ControlV1Adapter().transform(
+    {
+      "type": "event_channel_overflow_finding",
+      "run_id": "bg_1",
+      "control_run_id": "bg_1",
+      "finding": finding,
+      "future_only": "strip-me",
+    }
+  )
+
+  assert adapted == {
+    "type": "event_channel_overflow_finding",
+    "run_id": "bg_1",
+    "control_run_id": "bg_1",
+    "finding": finding,
   }
 
 
@@ -733,3 +841,15 @@ def test_stamped_skill_result_captured_task_id_is_attribution_and_survives_contr
   assert payload["skill_run_id"] == "skill-run-1"
   assert wire is not None
   assert wire["task_id"] == "task-1"
+
+
+@pytest.mark.parametrize("adapter", [V1Adapter(), ControlV1Adapter()])
+def test_terminal_registry_count_survives_projection_without_unknown_fields(adapter):
+  event = {
+    "type": "stream_complete", "terminal_disposition": "completed",
+    "registry_count": 17, "unknown": "private",
+  }
+  assert adapter.transform(event) == {
+    "type": "stream_complete", "terminal_disposition": "completed", "registry_count": 17,
+  }
+  assert event["unknown"] == "private"

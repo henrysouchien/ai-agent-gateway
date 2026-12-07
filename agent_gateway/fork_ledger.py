@@ -419,11 +419,13 @@ def _journal_holds_committed_park(
     == RESEARCH_FILE_CURRENT_PROJECTION_UNAVAILABLE_EVENT_TYPE
   )
   registry = TaskRegistry()
+  # Not complete: the committed prefix past the erasure cutoff, read for one
+  # fork's latest attempt; this throwaway registry's coverage is never read.
   registry.load_from_events([
     {**entry.event, "_durable_seq": entry.seq}
     for entry in entries
     if not current_projection.excludes(entry)
-  ])
+  ], complete=False)
   attempts = [
     (admitted.attempt.attempt_number, task)
     for task in registry.list_tasks()

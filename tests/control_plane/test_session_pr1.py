@@ -191,6 +191,48 @@ def test_control_session_stores_numeric_identity_without_credentials_resolver() 
   assert claims["risk_user_id"] == 101
 
 
+@pytest.mark.parametrize(
+  "context",
+  [{"channel": "tui"}, {"channel": "cli"}, {"channel": "mcp"}, {"channel": "scheduler"}, {}],
+)
+def test_a_roster_less_control_session_is_an_agents_whatever_its_channel(
+  context: dict[str, str],
+) -> None:
+  """With no credentials resolver there is no presence to read: a claimed channel makes
+  no session a person's (Form C section 3.3), so every roster-less control session is an
+  agent's."""
+  caller_kind = "agent"
+  async def _build_chat_runtime(_session, _request, _channel, _auth_manager, *, storage_root: Path | None = None):
+    return ChatRuntime(
+      system_prompt="test",
+      build_runner=_unused_runner,
+      capability_execution=_request.capability_execution,
+    )
+
+  app = create_gateway_app(
+    GatewayServerConfig(
+      jwt_secret="control-plane-test-secret-0123456789",
+      valid_api_keys={"legacy-key"},
+      tenant_id="test-product",
+      model_registry=INITIAL_MODEL_REGISTRY,
+      model_selection_policy=INITIAL_MODEL_SELECTION_POLICY,
+      identity_resolver=fake_identity_resolver,
+      build_chat_runtime=_build_chat_runtime,
+    )
+  )
+
+  with TestClient(app) as client:
+    response = client.post(
+      "/api/control/session",
+      json={"api_key": "legacy-key", "user_id": "101", "context": context},
+    )
+
+  assert response.status_code == 200
+  session, kind = app.state.auth.verify_token_caller_kind(response.json()["session_token"])
+  assert session.kind == "control"
+  assert kind == caller_kind
+
+
 def test_control_session_without_credentials_resolver_declares_no_mcp_authority() -> None:
   auth = AuthManager(
     secret="control-plane-test-secret-0123456789",

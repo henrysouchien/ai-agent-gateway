@@ -471,6 +471,31 @@ def test_provider_summarize_validates_and_carries_reported_identity() -> None:
   assert result.usage["provider_reported_model"] == "claude-opus-5-20260801"
 
 
+def test_provider_summarize_usage_carries_the_request_hashes_of_what_it_sent() -> None:
+  # The summary request's shared prefix with another request is read off the
+  # hashes: the same leading message hashes the same, the appended one is new.
+  history = [{"role": "user", "content": "first"}]
+
+  def hashes(messages: list[dict[str, str]]) -> dict[str, list[str]]:
+    result = asyncio.run(
+      provider_summarize(
+        capability_execution=_send_prompt_execution("claude-opus-5-20260801"),
+        messages=messages,
+        system_prompt=None,
+        max_tokens=1024,
+      )
+    )
+    return result.usage["request_hashes"]
+
+  short = hashes(history)
+  longer = hashes([*history, {"role": "user", "content": "summarize"}])
+
+  assert len(short["messages"]) == 1
+  assert longer["messages"][:1] == short["messages"]
+  assert len(longer["messages"]) == 2
+  assert (short["system"], short["tools"]) == (longer["system"], longer["tools"])
+
+
 def test_provider_summarize_rejects_unadmitted_reported_identity() -> None:
   execution = _send_prompt_execution("claude-unknown")
 

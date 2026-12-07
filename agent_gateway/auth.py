@@ -104,6 +104,14 @@ class ResolverResult:
   channel: str
   auth_config: AuthConfig = field(repr=False)
   credential_principal: CredentialPrincipal
+  #: Set only by the resolver that verified a fresh web subject assertion (or, in a placed
+  #: runtime, saw its own placement's web door key presented): the init that minted this result
+  #: was a person signing in just now. Never true for a roster key or a restored session.
+  signed_in_person: bool = field(default=False, kw_only=True)
+  #: Optional method stated by Risk's verified web assertion; not a presence mark.
+  sign_in_method: Literal["google", "development", "unknown"] | None = field(default=None, kw_only=True)
+  #: Original authentication epoch timestamp (seconds) from Google/dev sign-in or web assertion.
+  signed_in_at: int | None = field(default=None, kw_only=True)
   allow_service_for_interactive: bool = False
   risk_user_id: int | None = None
   role: Literal["owner", "invite"] = "invite"

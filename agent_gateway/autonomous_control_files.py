@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 import json
 import os
 from pathlib import Path
@@ -257,8 +257,7 @@ def iter_closed_json_records(
   *,
   expected_device: int,
   expected_inode: int,
-  kind: str,
-  fields: frozenset[str],
+  kinds: Mapping[str, frozenset[str]],
 ) -> Iterator[dict[str, Any]]:
   fd, _file_stat = _open_verified(
     path,
@@ -277,12 +276,11 @@ def iter_closed_json_records(
         raw_line, line_end, complete = result
         if not complete:
           raise RuntimeError(
-            f"incomplete autonomous {kind} control record"
+            "incomplete autonomous control record"
           )
         payload, _digest = decode_closed_control_record(
           raw_line,
-          kind=kind,
-          fields=fields,
+          kinds=kinds,
         )
         yield payload
         offset = line_end
@@ -296,16 +294,14 @@ def find_closed_json_record(
   *,
   expected_device: int,
   expected_inode: int,
-  kind: str,
-  fields: frozenset[str],
+  kinds: Mapping[str, frozenset[str]],
   predicate: Callable[[dict[str, Any]], bool],
 ) -> dict[str, Any] | None:
   for payload in iter_closed_json_records(
     path,
     expected_device=expected_device,
     expected_inode=expected_inode,
-    kind=kind,
-    fields=fields,
+    kinds=kinds,
   ):
     if predicate(payload):
       return payload

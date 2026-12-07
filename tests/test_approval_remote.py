@@ -7,11 +7,12 @@ import base64
 import hashlib
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import threading
 import time
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, fields, replace
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import MappingProxyType
@@ -26,7 +27,9 @@ from hank_contracts.agent_api import (
 from pydantic import TypeAdapter, ValidationError
 
 from agent_gateway import approval_store as approval_store_module
-from agent_gateway.approval_policy import ApprovalRequest, DelegationGrant
+from agent_gateway.approval_policy import (
+  ApprovalCallerKindError, ApprovalRequest, ApprovalVote, DelegationGrant, decided_by_person,
+)
 from agent_gateway.approval_remote import (
   APPROVAL_REMOTE_PROTOCOL_VERSION,
   ApprovalRemoteIdentityMismatch,
@@ -42,9 +45,12 @@ from agent_gateway.approval_remote import (
   PublishCommitResult,
   PublishReserveResult,
   StandardBase64,
+  OPERATION_METHODS,
   decode_remote_error,
   encode_operation_result,
+  encode_operation_call,
   encode_remote_error,
+  operation_parameter_names,
   parse_remote_request,
 )
 from agent_gateway.approval_store import (
@@ -178,9 +184,36 @@ class _MemoryTransport:
         approval_route_kind="parked",
         policy_generation_ref="gen-1",
         created_at=datetime(2034, 1, 1, tzinfo=UTC),
-        executable_refs=(RootTurnExecutableRef(tool_call_id="c", nonce="n"),),
+        executable_refs=(RootTurnExecutableRef(approval_id="a", tool_call_id="c", nonce="n"),),
       ))
     raise AssertionError(operation)
+
+
+def test_unacknowledged_approved_run_read_round_trip(tmp_path: Path) -> None:
+  store = SQLiteApprovalStore(tmp_path / "approvals.sqlite3")
+  request = replace(_request(), state="approved")
+  asyncio.run(store.create(request))
+  transport = _MemoryTransport()
+
+  def read_run(operation: str, body: bytes) -> tuple[int, bytes]:
+    assert operation == "locator.list_unacknowledged_approved_for_run"
+    parsed_operation, arguments = parse_remote_request(body, url_operation=operation)
+    assert parsed_operation == operation
+    result = asyncio.run(store.list_unacknowledged_approved_requests_for_run(**arguments))
+    return 200, encode_operation_result(operation, result)
+
+  transport.handler = read_run
+  client = BoundApprovalRemoteClient(sync_transport=transport)
+  identity = {
+    "user_id": request.user_id, "request_id": request.request_id,
+    "run_id": request.run_id, "session_id": request.session_id,
+  }
+  loaded = asyncio.run(client.list_unacknowledged_approved_requests_for_run(**identity))
+  assert loaded == [request]
+  for field in identity:
+    assert asyncio.run(client.list_unacknowledged_approved_requests_for_run(
+      **{**identity, field: "other"},
+    )) == []
 
 
 def _client(
@@ -207,6 +240,29 @@ def test_module_import_does_not_load_approval_store() -> None:
   assert completed.returncode == 0, completed.stderr
 
 
+def test_an_older_keeper_either_lacks_an_operation_or_runs_the_same_contract_under_it() -> None:
+  """A runtime meets keepers of earlier revisions until the keeper is redeployed.
+
+  Each recorded table is an earlier keeper's operations (method and payload
+  parameter names). Every operation this runtime sends is unknown to that
+  keeper, which refuses it by name, or names the same method and parameters
+  there; an older keeper never runs another contract under the same name.
+  """
+  recorded = json.loads(
+    (Path(__file__).parent / "fixtures" / "approval_remote_keeper_operations.json").read_text()
+  )
+  current = {
+    operation: [method, list(operation_parameter_names(operation))]
+    for operation, method in OPERATION_METHODS.items()
+  }
+  reused = {
+    (keeper, operation): (older[operation], contract)
+    for keeper, older in recorded.items()
+    for operation, contract in current.items()
+    if operation in older and older[operation] != contract
+  }
+  assert reused == {}
+
 
 
 def test_create_round_trip_sends_no_tenant_selector(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -232,6 +288,25 @@ def test_create_round_trip_sends_no_tenant_selector(monkeypatch: pytest.MonkeyPa
   assert envelope["payload"]["request"]["user_id"] == "owner"
 
 
+def _registered_effects() -> tuple[str, ...]:
+  from agent_workflow_contracts.tool_registration import ToolEffect
+
+  return get_args(ToolEffect)
+
+
+@pytest.mark.parametrize("tool_class", _registered_effects())
+def test_a_request_of_every_registered_effect_round_trips(tool_class: str) -> None:
+  """A registered tool's request carries its effect as its class; the remote store takes each."""
+  client, _transport = _client()
+  request = replace(
+    _request(), tool_class=tool_class, blast_radius_summary=f"{tool_class}:tool",
+  )
+
+  restored = asyncio.run(client.create(request))
+
+  assert restored == request
+
+
 def test_pending_deliveries_payload_has_no_client_limit() -> None:
   client, transport = _client()
 
@@ -243,6 +318,37 @@ def test_pending_deliveries_payload_has_no_client_limit() -> None:
   assert asyncio.run(client.list_pending_autonomous_approval_deliveries()) == []
   payload = json.loads(transport.calls[0][1])["payload"]
   assert payload == {"after_sequence": 0, "through_sequence": None}
+
+
+def test_pending_session_approvals_round_trip_restores_requests_and_nonces() -> None:
+  client, transport = _client()
+  session_ids = frozenset({"sess-a", "sess-b"})
+  expected = [
+    (replace(_request(), session_id="sess-a"), "nonce-a"),
+    (replace(_request(), approval_id="approval-b", session_id="sess-b"), "nonce-b"),
+  ]
+
+  def accept(operation: str, body: bytes) -> tuple[int, bytes]:
+    assert operation == "locator.list_pending_session"
+    decoded_operation, arguments = parse_remote_request(body, url_operation=operation)
+    assert decoded_operation == operation
+    assert arguments == {"tenant_storage_id": "owner", "session_ids": session_ids}
+    assert type(arguments["session_ids"]) is frozenset
+    return 200, encode_operation_result(operation, expected)
+
+  transport.handler = accept
+  restored = asyncio.run(client.list_pending_session_approvals(
+    tenant_storage_id="owner", session_ids=session_ids,
+  ))
+  assert restored == expected
+  assert type(restored) is list
+  assert all(type(item) is tuple for item in restored)
+  assert all(isinstance(request, ApprovalRequest) for request, _nonce in restored)
+  operation, body = transport.calls[0]
+  envelope = json.loads(body)
+  assert operation == envelope["operation"] == "locator.list_pending_session"
+  assert isinstance(envelope["payload"]["session_ids"], list)
+  assert set(envelope["payload"]["session_ids"]) == session_ids
 
 
 
@@ -390,7 +496,7 @@ def test_policy_and_root_turn_round_trip() -> None:
   assert record is not None
   assert record.created_at == datetime(2034, 1, 1, tzinfo=UTC)
   assert record.executable_refs == (
-    RootTurnExecutableRef(tool_call_id="c", nonce="n"),
+    RootTurnExecutableRef(approval_id="a", tool_call_id="c", nonce="n"),
   )
 
 
@@ -510,6 +616,32 @@ def test_domain_code_is_preserved_and_wire_message_is_ignored() -> None:
   transport.handler = wrong_status
   with pytest.raises(ValueError, match="decision changed"):
     asyncio.run(client.get("approval-deadline"))
+
+
+def test_ledger_migration_refusal_preserves_its_name_and_row_key() -> None:
+  error = approval_store_module.ApprovalLedgerMigrationRefused(
+    "approval_executable_bindings approval_id=missing: request missing",
+  )
+  status, body = encode_remote_error(error)
+  restored = decode_remote_error(body)
+  assert status == 503
+  assert type(restored) is approval_store_module.ApprovalLedgerMigrationRefused
+  assert str(restored) == str(error)
+
+
+@pytest.mark.parametrize("retryable", [True, False])
+def test_ledger_unavailable_carries_its_retryable_mark_across_the_wire(retryable: bool) -> None:
+  error = approval_store_module.ApprovalLedgerUnavailable(
+    "approval ledger busy: database is locked" if retryable else "approval store file is unavailable",
+    retryable=retryable,
+  )
+  status, body = encode_remote_error(error)
+  restored = decode_remote_error(body)
+  assert status == 503
+  assert json.loads(body)["retryable"] is retryable
+  assert type(restored) is approval_store_module.ApprovalLedgerUnavailable
+  assert restored.retryable is retryable
+  assert str(restored) == str(error)
 
 
 class _PublicationPeer:
@@ -644,6 +776,12 @@ class _PublicationPeer:
     )
 
 
+def _fixed_claim() -> dict[str, str]:
+  return {
+    AGENT_API_CLAIM_ENV_VARS[field]: f"claim-{field}" for field in AGENT_API_CLAIM_HEADERS
+  }
+
+
 def _serve(peer: _PublicationPeer) -> tuple[ThreadingHTTPServer, str]:
   class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
@@ -670,7 +808,7 @@ def test_idempotent_publication_over_blocking_transport() -> None:
   server, base = _serve(peer)
   try:
     client = BoundApprovalRemoteClient(
-      sync_transport=BlockingApprovalsEgressTransport(base),
+      sync_transport=BlockingApprovalsEgressTransport(base, mint_claim=_fixed_claim),
     )
     first = client.reserve_autonomous_approval_publication(
       "approval-1", tool_call_id="tool-1", nonce="nonce-1", approved=True,
@@ -790,11 +928,11 @@ def test_blocking_transport_refreshes_claim_headers() -> None:
     assert asyncio.run(client.get("approval-1")) is None
     assert seen == ["nonce-1", "nonce-2"]
     async_client = BoundApprovalRemoteClient(
-      sync_transport=BlockingApprovalsEgressTransport(base),
-      async_transport=AsyncApprovalsEgressTransport(base),
+      sync_transport=BlockingApprovalsEgressTransport(base, mint_claim=mint),
+      async_transport=AsyncApprovalsEgressTransport(base, mint_claim=mint),
     )
     assert asyncio.run(async_client.current_policy_generation()) is None
-    assert seen[-1] is None
+    assert seen[-1] == "nonce-3"
   finally:
     claim_server.shutdown()
     claim_server.server_close()
@@ -844,7 +982,9 @@ def test_egress_transport_ignores_ambient_proxy(
     }
     if asynchronous:
       result = asyncio.run(
-        AsyncApprovalsEgressTransport(base).post("policy.current", b"{}"),
+        AsyncApprovalsEgressTransport(base, mint_claim=lambda: claim).post(
+          "policy.current", b"{}",
+        ),
       )
     else:
       result = BlockingApprovalsEgressTransport(
@@ -855,9 +995,7 @@ def test_egress_transport_ignores_ambient_proxy(
     assert proxy_requests == []
     received = {key.lower(): value for key, value in direct_requests[0].items()}
     for field, header in AGENT_API_CLAIM_HEADERS.items():
-      assert received.get(header.lower()) == (
-        None if asynchronous else claim[AGENT_API_CLAIM_ENV_VARS[field]]
-      )
+      assert received.get(header.lower()) == claim[AGENT_API_CLAIM_ENV_VARS[field]]
   finally:
     for server in (direct, proxy):
       server.shutdown()
@@ -914,6 +1052,185 @@ def test_server_decode_rejects_coercion_and_extra_domain_keys() -> None:
   raw["payload"]["request"]["not_a_field"] = "x"
   with pytest.raises(ApprovalRemoteProtocolError):
     parse_remote_request(json.dumps(raw).encode(), url_operation="request.create")
+
+
+def _vote() -> ApprovalVote:
+  return ApprovalVote(
+    vote_id="vote", approval_id=_request().approval_id, decider_id="owner",
+    decider_role="owner", decision="approved", decision_reason=None,
+    decided_at=datetime(2035, 1, 1, tzinfo=UTC), caller_kind="human",
+  )
+
+
+def test_old_vote_decoder_refuses_new_caller_kind() -> None:
+  from agent_gateway.approval_remote import _validate_declared
+
+  @dataclass(frozen=True, kw_only=True)
+  class OldApprovalVote:
+    vote_id: str
+    approval_id: str
+    decider_id: str
+    decider_role: str | None
+    decision: Literal["approved", "denied"]
+    decision_reason: str | None
+    decided_at: datetime
+
+  raw = json.loads(encode_operation_call(
+    "request.vote", {"approval_id": _request().approval_id, "vote": _vote()},
+  ))
+  payload = raw["payload"]["vote"]
+  with pytest.raises(ValidationError) as refused:
+    _validate_declared(OldApprovalVote, payload)
+  assert any(error["type"] == "unexpected_keyword_argument" for error in refused.value.errors())
+  payload.pop("caller_kind")
+  assert _validate_declared(OldApprovalVote, payload).decision == "approved"
+
+
+def test_old_request_decoder_reads_a_new_keepers_request_unless_a_kind_was_recorded() -> None:
+  import dataclasses
+  import typing
+  from agent_gateway.approval_remote import _validate_declared
+
+  hints = typing.get_type_hints(ApprovalRequest)
+  old_fields = []
+  for item in fields(ApprovalRequest):
+    if item.name == "decider_caller_kind":
+      continue
+    if item.default is not dataclasses.MISSING:
+      default = dataclasses.field(default=item.default)
+    elif item.default_factory is not dataclasses.MISSING:
+      default = dataclasses.field(default_factory=item.default_factory)
+    else:
+      default = dataclasses.field()
+    old_fields.append((item.name, hints[item.name], default))
+  old_shape = dataclasses.make_dataclass(
+    "OldApprovalRequest", old_fields, frozen=True, kw_only=True,
+  )
+
+  unrecorded = json.loads(encode_operation_result("request.create", _request()))["result"]
+  assert "decider_caller_kind" not in unrecorded
+  assert _validate_declared(old_shape, unrecorded).approval_id == _request().approval_id
+  from agent_gateway.approval_remote import decode_operation_result
+  assert decode_operation_result(
+    "request.create", encode_operation_result("request.create", _request()),
+  ) == _request()
+
+  recorded = json.loads(encode_operation_result(
+    "request.create", replace(_request(), decider_caller_kind="human"),
+  ))["result"]
+  assert recorded["decider_caller_kind"] == "human"
+  with pytest.raises(ValidationError) as refused:
+    _validate_declared(old_shape, recorded)
+  assert any(error["type"] == "unexpected_keyword_argument" for error in refused.value.errors())
+
+
+@pytest.mark.parametrize("legacy_peer", [False, True])
+def test_vote_caller_kind_round_trips_through_existing_request_port(tmp_path, legacy_peer) -> None:
+  store = SQLiteApprovalStore(tmp_path / "approvals.sqlite3")
+  asyncio.run(store.create(_request()))
+  transport = _MemoryTransport()
+
+  def keeper(operation: str, body: bytes) -> tuple[int, bytes]:
+    if legacy_peer and operation == "request.vote":
+      raw = json.loads(body)
+      raw["payload"]["vote"].pop("caller_kind")
+      body = json.dumps(raw).encode()
+    _operation, arguments = parse_remote_request(body, url_operation=operation)
+    result = asyncio.run(getattr(store, OPERATION_METHODS[operation])(**arguments))
+    return 200, encode_operation_result(operation, result)
+
+  transport.handler = keeper
+  client = BoundApprovalRemoteClient(sync_transport=transport)
+  decided = asyncio.run(client.record_vote(_request().approval_id, _vote()))
+  assert decided.decider_caller_kind == (None if legacy_peer else "human")
+  assert decided_by_person(decided) is (not legacy_peer)
+  loaded = asyncio.run(client.get(_request().approval_id))
+  assert loaded is not None
+  assert loaded == decided
+  assert decided_by_person(loaded) is (not legacy_peer)
+  with sqlite3.connect(store.path) as conn:
+    assert conn.execute("SELECT caller_kind FROM approval_votes").fetchone() == (
+      None if legacy_peer else "human",
+    )
+
+
+def test_pre_change_rows_migrate_without_inventing_a_persons_decision(tmp_path) -> None:
+  store = SQLiteApprovalStore(tmp_path / "approvals.sqlite3")
+  asyncio.run(store.create(_request()))
+  asyncio.run(store.record_vote(_request().approval_id, _vote()))
+  # Recreate the old schema: neither the two columns nor their guards, keeping its recorded vote.
+  with sqlite3.connect(store.path) as conn:
+    for table, column in (("approval_votes", "caller_kind"), ("approval_requests", "decider_caller_kind")):
+      for name in ("insert", "update"):
+        conn.execute(f"DROP TRIGGER {table}_{column}_closed_set_{name}")
+      conn.execute(f"ALTER TABLE {table} DROP COLUMN {column}")
+  migrated = SQLiteApprovalStore(store.path)
+  loaded = asyncio.run(migrated.get(_request().approval_id))
+  assert loaded is not None and loaded.state == "approved"
+  assert loaded.decider_caller_kind is None
+  assert not decided_by_person(loaded)
+  with sqlite3.connect(store.path) as conn:
+    assert conn.execute("SELECT caller_kind FROM approval_votes").fetchone() == (None,)
+
+
+@pytest.mark.parametrize("state", ["pending_user", "auto_approved", "auto_denied", "expired"])
+def test_only_approved_or_denied_human_votes_are_person_decisions(state) -> None:
+  assert not decided_by_person(replace(_request(), state=state, decider_caller_kind="human"))
+  for decision in ("approved", "denied"):
+    assert decided_by_person(replace(_request(), state=decision, decider_caller_kind="human"))
+    assert not decided_by_person(replace(_request(), state=decision, decider_caller_kind="agent"))
+    assert not decided_by_person(replace(_request(), state=decision))
+
+
+def test_auto_approval_has_no_person_provenance(tmp_path) -> None:
+  store = SQLiteApprovalStore(tmp_path / "approvals.sqlite3")
+  asyncio.run(store.create(_request()))
+  decided = asyncio.run(store.transition_state(
+    _request().approval_id, "auto_approved", decider_id="owner", decider_role="owner",
+  ))
+  assert decided.decider_caller_kind is None
+  assert not decided_by_person(decided)
+
+
+@pytest.mark.parametrize("field", ["vote", "request"])
+def test_a_caller_kind_outside_the_closed_set_is_refused_at_construction(field) -> None:
+  with pytest.raises(ApprovalCallerKindError, match="human, agent or none"):
+    if field == "vote":
+      replace(_vote(), caller_kind="person")
+    else:
+      replace(_request(), state="approved", decider_caller_kind="Human")
+
+
+@pytest.mark.parametrize(("table", "column"), [
+  ("approval_votes", "caller_kind"), ("approval_requests", "decider_caller_kind"),
+])
+def test_the_store_refuses_a_caller_kind_outside_the_closed_set(tmp_path, table, column) -> None:
+  store = SQLiteApprovalStore(tmp_path / "approvals.sqlite3")
+  asyncio.run(store.create(_request()))
+  asyncio.run(store.record_vote(_request().approval_id, _vote()))
+  with sqlite3.connect(store.path) as conn, pytest.raises(sqlite3.IntegrityError, match=f"{table}.{column}"):
+    conn.execute(f"UPDATE {table} SET {column} = 'person'")
+
+
+@pytest.mark.parametrize(("table", "column"), [
+  ("approval_votes", "caller_kind"), ("approval_requests", "decider_caller_kind"),
+])
+def test_a_stored_corrupt_caller_kind_refuses_by_name_and_never_reads_as_an_agent(
+  tmp_path, table, column,
+) -> None:
+  store = SQLiteApprovalStore(tmp_path / "approvals.sqlite3")
+  asyncio.run(store.create(_request()))
+  asyncio.run(store.record_vote(_request().approval_id, _vote()))
+  with sqlite3.connect(store.path) as conn:
+    # A ledger written before the rule held: the column without its guard.
+    for name in ("insert", "update"):
+      conn.execute(f"DROP TRIGGER {table}_{column}_closed_set_{name}")
+    conn.execute(f"UPDATE {table} SET {column} = 'person'")
+  if table == "approval_requests":
+    with pytest.raises(ApprovalCallerKindError, match=f"{table}.{column}"):
+      asyncio.run(store.get(_request().approval_id))
+  with pytest.raises(ApprovalCallerKindError, match=f"{table}.{column}"):
+    SQLiteApprovalStore(store.path)
 
 
 def test_non_json_tool_result_is_result_mismatch() -> None:
@@ -1049,11 +1366,11 @@ def test_egress_reconcile_can_wait_beyond_httpx_default_timeout(
   try:
     base = f"http://127.0.0.1:{server.server_port}/egress/approvals"
     if asynchronous:
-      result = asyncio.run(AsyncApprovalsEgressTransport(base).post(
+      result = asyncio.run(AsyncApprovalsEgressTransport(base, mint_claim=_fixed_claim).post(
         "publish.reconcile_duplicate", b"{}",
       ))
     else:
-      result = BlockingApprovalsEgressTransport(base).post(
+      result = BlockingApprovalsEgressTransport(base, mint_claim=_fixed_claim).post(
         "publish.reconcile_duplicate", b"{}",
       )
     assert result == (200, b"{}")
@@ -1069,9 +1386,13 @@ def test_connection_refusal_is_unavailable(asynchronous: bool) -> None:
   server.server_close()
   with pytest.raises(ApprovalRemoteProtocolError) as caught:
     if asynchronous:
-      asyncio.run(AsyncApprovalsEgressTransport(base).post("policy.current", b"{}"))
+      asyncio.run(AsyncApprovalsEgressTransport(base, mint_claim=_fixed_claim).post(
+        "policy.current", b"{}",
+      ))
     else:
-      BlockingApprovalsEgressTransport(base).post("policy.current", b"{}")
+      BlockingApprovalsEgressTransport(base, mint_claim=_fixed_claim).post(
+        "policy.current", b"{}",
+      )
   assert caught.value.code == "unavailable"
   status, _body = encode_remote_error(caught.value)
   assert status == 503

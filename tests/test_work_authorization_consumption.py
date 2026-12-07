@@ -470,3 +470,76 @@ def test_verify_for_attach_then_attach_admits_external_unobserved(tmp_path) -> N
   store = _store(path)
   record = store.attach_once(verified)
   assert record.primary_inference_observability == "external_unobserved"
+
+
+def test_post_commit_readback_error_raises_consumed_not_runnable_not_unconsumed(
+  tmp_path,
+  monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  """S2: if read-back raises after connection.commit(), attach_once must raise
+  WorkAuthorizationConsumedNotRunnable and CommercialWorkStartGate.consume_outcome
+  must return ConsumedNotRunnable (409), never NotConsumed (503)."""
+  from types import SimpleNamespace
+  from agent_gateway.commercial_work_start import (
+    CommercialWorkStartGate,
+    ConsumedNotRunnable,
+    PendingCommercialWorkStart,
+  )
+  from agent_gateway.work_authorization_consumption import (
+    WorkAuthorizationConsumedNotRunnable,
+    WorkAuthorizationConsumptionError,
+  )
+
+  path = tmp_path / "post_commit_readback.sqlite"
+  store = _store(path)
+  verified = _verified()
+  original_get = store.get
+
+  def fail_readback(_authorization_id):
+    raise WorkAuthorizationConsumptionError("simulated sqlite I/O read failure after commit")
+
+  monkeypatch.setattr(store, "get", fail_readback)
+
+  gate = CommercialWorkStartGate(
+    enabled=True,
+    claim_verifier=SimpleNamespace(),  # type: ignore[arg-type]
+    authorization_verifier=SimpleNamespace(),  # type: ignore[arg-type]
+    consumption_store=store,
+    facts_resolver=lambda *_args, **_kwargs: SimpleNamespace(),  # type: ignore[arg-type]
+  )
+  pending = PendingCommercialWorkStart(
+    claim=SimpleNamespace(),  # type: ignore[arg-type]
+    authorization=verified,
+    _gate_binding=gate._binding,
+  )
+  outcome = gate.consume_outcome(pending)
+  assert isinstance(outcome, ConsumedNotRunnable)
+  assert outcome.status_code == 409
+  assert outcome.code == "commercial_work_authority_consumed_not_runnable"
+
+  # Prove the INSERT actually committed durably on disk.
+  monkeypatch.setattr(store, "get", original_get)
+  committed = store.get(verified.authorization_id)
+  assert committed is not None
+  assert committed.authorization_id == verified.authorization_id
+
+  # Also prove a post-commit clock failure raises WorkAuthorizationConsumedNotRunnable.
+  verified_2 = _verified(
+    authorization_id=UUID("00000000-0000-0000-0000-000000000202"),
+    request_id="req-post-commit-clock",
+    token_sha256="sha256:" + "d" * 64,
+  )
+  calls = {"count": 0}
+  real_trusted_now = store._trusted_now
+
+  def fail_second_clock():
+    calls["count"] += 1
+    if calls["count"] >= 2:
+      raise RuntimeError("clock unavailable after commit")
+    return real_trusted_now()
+
+  monkeypatch.setattr(store, "_trusted_now", fail_second_clock)
+  with pytest.raises(WorkAuthorizationConsumedNotRunnable) as exc_info:
+    store.attach_once(verified_2)
+  assert exc_info.value.record is not None
+  assert exc_info.value.record.authorization_id == verified_2.authorization_id

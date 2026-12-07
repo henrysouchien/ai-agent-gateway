@@ -2,6 +2,7 @@ from __future__ import annotations
 from agent_gateway.registry_scope import RegistryScope
 from gateway_test_support.run_context_test_support import run_context_for_test
 from gateway_test_support.autonomous_launch_test_support import TEST_CAPABILITY_BIND
+from gateway_test_support.mcp_meta_transport import answered_call_tool_reporting
 
 import asyncio
 import sys
@@ -81,7 +82,7 @@ def test_dispatcher_preserves_meta_and_authenticated_session_for_user_server(mon
       captured.update(name=name, tool_input=tool_input, kwargs=kwargs)
       return {"ok": True}, None
 
-    monkeypatch.setattr(manager, "call_tool", call_tool)
+    monkeypatch.setattr(manager, "call_tool_reporting", answered_call_tool_reporting(call_tool))
     dispatcher = ToolDispatcher(
       capability_bind=TEST_CAPABILITY_BIND,
       mcp_client=manager,

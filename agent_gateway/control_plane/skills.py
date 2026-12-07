@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import asdict
 
 from fastapi import APIRouter, HTTPException, Request
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from agent_gateway.control_skill_catalog import (
   ControlSkillCatalog,
@@ -12,6 +12,11 @@ from agent_gateway.control_skill_catalog import (
   ControlSkillUnavailableError,
 )
 from agent_gateway.session import AuthManager
+
+
+class SkillLaunchRefusalResponse(BaseModel):
+  code: str
+  message: str
 
 
 class SkillMetadataResponse(BaseModel):
@@ -28,7 +33,7 @@ class SkillMetadataResponse(BaseModel):
   persist_state: bool
   typed_contract: str | None
   catalog: bool
-  profiles: list[str]
+  profiles: list[str] | None = None
   modes: list[str]
   outputs: list[str]
   action_class: str
@@ -37,6 +42,7 @@ class SkillMetadataResponse(BaseModel):
   credential_requirements: list[str]
   schedule_eligible: bool
   can_launch: bool
+  launch_refusal: SkillLaunchRefusalResponse | None
   can_schedule: bool
   blocked_reason: str | None
   path: str
@@ -44,6 +50,13 @@ class SkillMetadataResponse(BaseModel):
 
 class SkillsListResponse(BaseModel):
   skills: list[SkillMetadataResponse]
+  unlisted: list[str] = Field(
+    description=(
+      "Skills withheld from this listing by `catalog: false`. Each is "
+      "defined and dispatchable by name; GET /control/skills/{name} "
+      "returns its record and launch verdict."
+    ),
+  )
 
 
 class SkillDetailResponse(SkillMetadataResponse):
@@ -78,8 +91,12 @@ def build_skills_router(
     summaries = catalog.list_skills()
     if type(summaries) is not tuple:
       raise RuntimeError("control skill catalog returned an invalid list")
+    unlisted = catalog.list_unlisted_skill_names()
+    if type(unlisted) is not tuple:
+      raise RuntimeError("control skill catalog returned an invalid unlisted list")
     return SkillsListResponse(
-      skills=[_response_from_summary(summary) for summary in summaries]
+      skills=[_response_from_summary(summary) for summary in summaries],
+      unlisted=list(unlisted),
     )
 
   @router.get("/{skill_name}", response_model=SkillDetailResponse)

@@ -44,6 +44,7 @@ from gateway_test_support.mcp_meta_transport import (
 @pytest.fixture(autouse=True)
 def _transport_host_policy(owner_session_host_policy):
   # Sessionless MCP fixtures exercise role transport, not local-tool authority.
+  owner_session_host_policy.authority_denies_tool = lambda *_args, **_kwargs: False
   return owner_session_host_policy
 
 
@@ -76,7 +77,6 @@ def _build_interactive_dispatcher(
     run_context=run_context_for_test(registry_scope=NoRegistryScope()),
     event_log=None,
     session_id=session.session_id,
-    request_approval=None,
     needs_approval=lambda *_args: False,
     local_tool_handlers={},
     get_tool_definitions=mcp.get_tool_definitions,

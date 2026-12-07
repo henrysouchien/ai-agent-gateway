@@ -641,16 +641,23 @@ class _FakeApprovalStore:
   async def get(self, approval_id: str) -> Any:
     return self.requests.get(approval_id)
 
-  async def fence_persistent_grants_for_cancellation(self, approval_id: str, **identity: Any):
-    return self.requests[approval_id], True
+  async def quarantine_ask(self, approval_id: str, **identity: Any):
+    from agent_gateway.approval_store import CancellationOutcome
 
-  async def terminalize_pending_for_cancellation(self, approval_id: str, **identity: Any):
     self.cancelled.append(approval_id)
     self.identities[approval_id] = identity
-    return self.requests[approval_id], True, True
-
-  async def revoke_persistent_grants_for_approval(self, approval_id: str) -> int:
-    return 0
+    return CancellationOutcome(
+      outcome="applied",
+      cancellation_id=str(identity.get("cancellation_id") or f"quarantine:{approval_id}"),
+      approval_id=approval_id,
+      operation="quarantine_ask",
+      found_state="pending_user",
+      ended_ask=True,
+      execution="prevented",
+      revoked_grant_ids=(),
+      effects_owed=False,
+      request=self.requests[approval_id],
+    )
 
 
 def _parked(approval_id: str, session_id: str) -> Any:

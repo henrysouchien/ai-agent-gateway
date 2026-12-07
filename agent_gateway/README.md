@@ -43,3 +43,9 @@ Library reference: `../docs/architecture.md`, `../docs/api-reference.md`, `../do
 Operator view: the control-plane modules above and the generated OpenAPI
 document are authoritative for generic `/control` routes. Hank's schema-backed artifact routes and stores live in [`api/agent/shared`](../../../api/agent/shared), outside this library.
 Wire contracts: `../../agent-workflow-contracts/agent_workflow_contracts/README.md`
+
+**`CE-bridge`** — The bridge is the frame protocol: executor-to-host tool_call frames are consumed by the host reader. Use neither sockets nor loopback.
+
+Top-level skill completion: `skill_completion_wal.py` (the single-record WAL and its effects), `desk_marker.py` (the desk identity an effect is bound to) and `skill_completion_resolve.py` (the operator command for a blocked or mismatched record) are documented in [`AGENT_INFRASTRUCTURE.md` *Top-level skill completion WAL*](../../../docs/reference/AGENT_INFRASTRUCTURE.md#top-level-skill-completion-wal).
+
+**`GP60`** — Keep single-writer protection for session-log sequence integrity. The WAL checks its fence token.

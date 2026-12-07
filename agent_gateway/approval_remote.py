@@ -22,6 +22,7 @@ from __future__ import annotations
 import base64
 import inspect
 import json
+import logging
 from collections.abc import Callable, Mapping
 from dataclasses import MISSING, fields
 from datetime import datetime
@@ -57,13 +58,28 @@ from pydantic import (
 
 from agent_gateway.approval_policy import (
   ApprovalConstraintError,
+  ApprovalPolicyMode,
+  ApprovalPolicySetting,
   ApprovalRequest,
   ApprovalReuseMode,
   ApprovalState,
   ApprovalVote,
   DelegationGrant,
   PersistentGrant,
+  TradeDecisionError,
+  TradeRecord,
 )
+from agent_gateway.witness_instance import WitnessInstance
+from agent_gateway.person_connections import (
+  ConnectionChannel,
+  ConnectionLevel,
+  ConnectionList,
+  MintedConnectionCode,
+  PersonConnection,
+  PersonConnectionError,
+  PersonConnectionErrorCode,
+)
+from agent_gateway.single_user_policy import PasskeyError, PasskeyErrorCode
 from agent_gateway.prepared_business_model_store import (
   PreparedBusinessModelChange,
   PreparedBusinessModelError,
@@ -84,26 +100,42 @@ if TYPE_CHECKING:
     ExecutableApprovalBinding,
     PolicyGeneration,
     RootTurnRecord,
+    AdmitAskOutcome,
+    ApprovalSupersession,
+    AskEndedBy,
+    CancellationOutcome,
+    ResumeParkedAskOutcome,
     TargetedPreparedReconciliationResult,
+    VoteOutcome,
   )
 
 
+log = logging.getLogger("agent_gateway.approval_remote")
+
 APPROVALS_EGRESS_URL_ENV = "HANK_APPROVALS_EGRESS_URL"
 APPROVALS_EGRESS_URL = "http://127.0.0.1:8090/egress/approvals"
-APPROVAL_REMOTE_PROTOCOL_VERSION = "hank.approval-remote.v1"
+APPROVAL_REMOTE_PROTOCOL_VERSION = "hank.approval-remote.v2"
 
 ExecutionAuditOutcome: TypeAlias = Literal["success", "tool_error", "cancelled"]
 
 ApprovalRemoteOperation: TypeAlias = Literal[
-  "request.create", "request.create_raw_patch", "request.create_or_get",
-  "request.create_or_get_prepared_bm", "request.get", "request.get_by_tool_call",
-  "request.update", "request.transition", "request.cancel", "request.abort",
-  "request.vote", "request.vote_with_delivery",
-  "locator.locate", "locator.list_parked", "locator.for_decision",
-  "locator.root_turn_for_approval",
+  "request.create", "request.admit", "request.admit_delegated", "request.admit_owner_settled",
+  "request.resume_parked",
+  "request.create_raw_patch", "request.create_or_get_by_approval_id",
+  "request.create_or_get_prepared_bm_by_ask", "request.get", "request.get_for_run",
+  "request.update", "request.transition", "request.cancel", "request.cancel_undecided",
+  "request.quarantine", "request.mark_cancellation_effects_done", "request.abort",
+  "request.reconcile_cancelled_parked",
+  "request.vote", "request.vote_typed", "request.vote_with_delivery",
+  "request.record_continuation_refusal", "request.clear_continuation_refusal",
+  "locator.locate", "locator.list_parked", "locator.list_pending_for_run",
+  "locator.list_unacknowledged_approved_for_run",
+  "locator.list_job_approvals", "locator.for_decision_by_ask",
+  "locator.list_pending_session",
+  "locator.root_turn_for_approval", "locator.successor_of", "locator.ask_ended_by",
   "policy.record", "policy.read", "policy.current", "policy.record_root_turn",
-  "policy.read_root_turn", "policy.link_executable", "policy.reissue",
-  "executable.record", "executable.park", "executable.read",
+  "policy.read_root_turn", "policy.link_executable_for_ask", "policy.reissue",
+  "executable.record", "executable.park_for_ask", "executable.read_for_ask",
   "executable.read_completed", "executable.claim", "executable.complete",
   "grant.create_persistent", "grant.find_persistent", "grant.revoke_persistent",
   "grant.revoke_persistent_for_approval", "grant.fence_cancellation",
@@ -111,23 +143,31 @@ ApprovalRemoteOperation: TypeAlias = Literal[
   "grant.revoke_delegation",
   "prepared_bm.insert_or_verify", "prepared_bm.get", "prepared_bm.transition",
   "prepared_bm.reconcile",
-  "raw_patch.resolve", "raw_patch.bind_prepared", "raw_patch.get_prepared",
+  "raw_patch.resolve_for_owner", "raw_patch.bind_prepared", "raw_patch.get_prepared",
   "raw_patch.consume", "raw_patch.claim", "raw_patch.release",
   "raw_patch.heartbeat", "raw_patch.get_consumption",
   "outbox.get", "outbox.ensure_audited", "outbox.acknowledge", "outbox.failure",
   "outbox.quarantine", "outbox.list_pending", "outbox.high_water",
   "outbox.recovery_window", "publish.reserve", "publish.commit", "publish.abort",
   "publish.reconcile_duplicate",
-  "notification.enqueue", "notification.retry_failed", "notification.get_projection",
+  "notification.enqueue", "notification.retry_failed", "notification.resend_unknown",
+  "notification.get_projection",
   "notification.list_outbox",
-  "audit.execution_outcome",
+  "setting.approval_policy_get", "setting.approval_policy_set_with_connection",
+  "audit.execution_outcome", "trade_decision.record",
+  "connection.code_mint", "connection.list", "connection.set_level",
+  "connection.revoke", "connection.redeem",
+  "connection.redeem_for_person", "connection.verify",
+  "passkey.list", "passkey.register_begin", "passkey.register_finish",
+  "passkey.ceremony_begin", "passkey.vouch_finish", "passkey.revoke",
+  "instance.witness_broker",
 ]
 
 # Payload keys are exactly the method parameter names excluding self. The two
 # context managers have no operation; they call the publish operations below.
 #
 # Server dispatch is not getattr(store, OPERATION_METHODS[operation]) for every
-# key. 63 operations dispatch to the same-named method on the closure's
+# key. Store operations dispatch to the same-named method on the closure's
 # per-storage SQLiteApprovalStore. publish.reserve, publish.commit, and
 # publish.abort are not store methods: they are approval-service operations
 # over the reservation table in that storage's DB, and the store writers are
@@ -135,33 +175,54 @@ ApprovalRemoteOperation: TypeAlias = Literal[
 # dispatches to that store's configured audit_emitter.emit_execution_outcome.
 # A None emitter on that explicit RPC is unavailable, not a silent success and
 # not a dropped getattr.
+#
+# An operation's name is its contract: a method or parameter change takes a new
+# name, so a keeper that predates it answers the unknown name instead of running
+# its own older method under it.
 OPERATION_METHODS: Mapping[str, str] = {
   "request.create": "create",
+  "request.admit": "admit_ask",
+  "request.admit_delegated": "admit_delegated_ask",
+  "request.admit_owner_settled": "admit_owner_settled",
+  "request.resume_parked": "resume_parked_ask",
   "request.create_raw_patch": "create_raw_patch_authorization",
-  "request.create_or_get": "create_or_get_by_tool_call_id",
-  "request.create_or_get_prepared_bm": "create_or_get_with_prepared_business_model_change",
+  "request.create_or_get_by_approval_id": "create_or_get_by_approval_id",
+  "request.create_or_get_prepared_bm_by_ask": "create_or_get_with_prepared_business_model_change",
   "request.get": "get",
-  "request.get_by_tool_call": "get_by_tool_call_id",
+  "request.get_for_run": "get_for_run",
   "request.update": "update_request",
   "request.transition": "transition_state",
   "request.cancel": "terminalize_pending_for_cancellation",
+  "request.cancel_undecided": "cancel_undecided",
+  "request.quarantine": "quarantine_ask",
+  "request.mark_cancellation_effects_done": "mark_cancellation_effects_done",
+  "request.reconcile_cancelled_parked": "reconcile_cancelled_parked_approval_sync",
   "request.abort": "abort_unpublished_approval",
   "request.vote": "record_vote",
+  "request.vote_typed": "record_vote_typed",
   "request.vote_with_delivery": "record_vote_with_autonomous_delivery",
+  "request.record_continuation_refusal": "record_continuation_refusal",
+  "request.clear_continuation_refusal": "clear_continuation_refusal",
   "locator.locate": "locate_request",
   "locator.list_parked": "list_parked_requests",
-  "locator.for_decision": "_locate_request_for_decision",
+  "locator.list_pending_for_run": "list_pending_requests_for_run",
+  "locator.list_unacknowledged_approved_for_run": "list_unacknowledged_approved_requests_for_run",
+  "locator.list_job_approvals": "list_job_approvals",
+  "locator.list_pending_session": "list_pending_session_approvals",
+  "locator.for_decision_by_ask": "_locate_request_for_decision",
   "locator.root_turn_for_approval": "_locate_root_turn_for_approval",
+  "locator.successor_of": "successor_of",
+  "locator.ask_ended_by": "ask_ended_by",
   "policy.record": "record_policy_generation",
   "policy.read": "read_policy_generation",
   "policy.current": "current_policy_generation",
   "policy.record_root_turn": "record_root_turn",
   "policy.read_root_turn": "_read_root_turn_for_executor",
-  "policy.link_executable": "link_root_turn_executable_binding",
+  "policy.link_executable_for_ask": "link_root_turn_executable_binding",
   "policy.reissue": "reissue_parked_approval",
   "executable.record": "record_executable_binding",
-  "executable.park": "park_executable_binding",
-  "executable.read": "_read_executable_binding_for_executor",
+  "executable.park_for_ask": "park_executable_binding",
+  "executable.read_for_ask": "_read_executable_binding_for_executor",
   "executable.read_completed": "_read_completed_executable_result_for_executor",
   "executable.claim": "_claim_executable_binding_for_executor",
   "executable.complete": "_complete_executable_binding_for_executor",
@@ -178,7 +239,7 @@ OPERATION_METHODS: Mapping[str, str] = {
   "prepared_bm.get": "get_prepared_business_model_change",
   "prepared_bm.transition": "transition_prepared_business_model_change",
   "prepared_bm.reconcile": "reconcile_prepared_business_model_change",
-  "raw_patch.resolve": "resolve_raw_patch_authorization_reference",
+  "raw_patch.resolve_for_owner": "resolve_raw_patch_authorization_reference",
   "raw_patch.bind_prepared": "bind_raw_patch_prepared_authorization",
   "raw_patch.get_prepared": "get_raw_patch_prepared_authorization",
   "raw_patch.consume": "consume_raw_patch_authorization",
@@ -200,14 +261,63 @@ OPERATION_METHODS: Mapping[str, str] = {
   "publish.reconcile_duplicate": "reconcile_autonomous_approval_delivery_duplicate",
   "notification.enqueue": "enqueue_pending_approval_notification",
   "notification.retry_failed": "retry_failed_approval_notifications",
+  "notification.resend_unknown": "resend_unknown_approval_notification",
   "notification.get_projection": "get_approval_notification_projection",
   "notification.list_outbox": "list_approval_notification_outbox",
+  "setting.approval_policy_get": "get_approval_policy",
+  "setting.approval_policy_set_with_connection": "set_approval_policy",
   "audit.execution_outcome": "audit_emitter.emit_execution_outcome",
+  "trade_decision.record": "record_trade_decision",
+  "connection.code_mint": "connection_code_mint",
+  "connection.list": "connection_list",
+  "connection.set_level": "connection_set_level",
+  "connection.revoke": "connection_revoke",
+  "connection.redeem": "connection_redeem",
+  "connection.redeem_for_person": "connection_redeem_for_person",
+  "connection.verify": "connection_verify",
+  "passkey.list": "passkey_list",
+  "passkey.register_begin": "passkey_register_begin",
+  "passkey.register_finish": "passkey_register_finish",
+  "passkey.ceremony_begin": "passkey_ceremony_begin",
+  "passkey.vouch_finish": "passkey_vouch_finish",
+  "passkey.revoke": "passkey_revoke",
+  # Read-only, no arguments: what the keeper was started as for a development witness
+  # (`witness_instance.WitnessInstance`: its kind, the router's `--risk-practice-broker` or
+  # `--risk-paper-broker`, and a paper instance's one masked account), or null for neither. The
+  # keeper answers it from its own start argument
+  # (`RuntimeApprovalService(witness_instance=...)`), never from a ledger.
+  "instance.witness_broker": "witness_instance",
 }
+WITNESS_INSTANCE_OPERATION = "instance.witness_broker"
 
-# 67 operations. These four are the dispatch exceptions above. The other 63
-# values are SQLiteApprovalStore method names.
-STORE_METHOD_DISPATCH_COUNT = 63
+# The person's connection record is the keeper's own file, deployment-wide and keyed by the
+# person's Risk user id (docs/queue/connection-ceremony-routes-at-the-approval-owner.md).
+# These operations dispatch to it, not to the closure's per-storage ledger. The person is
+# the closure's storage_id: a `tenant_storage_id` in the payload must equal it (below), and
+# no body names a person or a database. `connection.redeem` names no person: the code does.
+CONNECTION_RECORD_OPERATIONS: tuple[str, ...] = (
+  "connection.code_mint",
+  "connection.list",
+  "connection.set_level",
+  "connection.revoke",
+  "connection.redeem",
+  "connection.redeem_for_person",
+  "connection.verify",
+)
+
+# Per-person WebAuthn passkey registry operations hosted at the keeper alongside the
+# connection record. Each operation binds to the closure's storage_id (`tenant_storage_id`).
+PASSKEY_RECORD_OPERATIONS: tuple[str, ...] = (
+  "passkey.list",
+  "passkey.register_begin",
+  "passkey.register_finish",
+  "passkey.ceremony_begin",
+  "passkey.vouch_finish",
+  "passkey.revoke",
+)
+
+# Four operations dispatch outside SQLiteApprovalStore.
+STORE_METHOD_DISPATCH_COUNT = 98
 RESERVATION_TABLE_OPERATIONS: tuple[str, ...] = (
   "publish.reserve",
   "publish.commit",
@@ -224,30 +334,47 @@ WIRE_INTERNAL_PUBLISH_METHODS: tuple[str, ...] = (
 # runtime_identity_mismatch. Never select a database from the body.
 CREATION_OWNER_FIELDS: Mapping[str, str] = {
   "request.create": "request.user_id",
+  "request.admit": "request.user_id",
+  "request.admit_delegated": "request.user_id",
+  "request.admit_owner_settled": "request.user_id",
   "request.create_raw_patch": "request.user_id",
-  "request.create_or_get": "request.user_id",
-  "request.create_or_get_prepared_bm": "request.user_id",
+  "request.create_or_get_by_approval_id": "request.user_id",
+  "request.create_or_get_prepared_bm_by_ask": "request.user_id",
+  "locator.list_pending_session": "tenant_storage_id",
   "policy.record_root_turn": "tenant_storage_id",
   "executable.record": "tenant_storage_id",
-  "executable.park": "tenant_storage_id",
-  "policy.link_executable": "tenant_storage_id",
+  "executable.park_for_ask": "tenant_storage_id",
+  "policy.link_executable_for_ask": "tenant_storage_id",
   "policy.reissue": "tenant_storage_id",
   "grant.create_persistent": "grant.user_id",
   "grant.create_delegation": "grant.delegator_user_id",
   "notification.enqueue": "request.user_id",
   "audit.execution_outcome": "request.user_id",
+  "setting.approval_policy_get": "tenant_storage_id",
+  "setting.approval_policy_set_with_connection": "tenant_storage_id",
+  "trade_decision.record": "tenant_storage_id",
+  "connection.code_mint": "tenant_storage_id",
+  "connection.list": "tenant_storage_id",
+  "connection.set_level": "tenant_storage_id",
+  "connection.revoke": "tenant_storage_id",
+  "connection.redeem_for_person": "tenant_storage_id",
+  "connection.verify": "tenant_storage_id",
+  "passkey.list": "tenant_storage_id",
+  "passkey.register_begin": "tenant_storage_id",
+  "passkey.register_finish": "tenant_storage_id",
+  "passkey.ceremony_begin": "tenant_storage_id",
+  "passkey.vouch_finish": "tenant_storage_id",
+  "passkey.revoke": "tenant_storage_id",
 }
 
 # While a reservation is active for the same outbox row, these writers return
-# 429 reservation_active (retryable). They do not wait. fence and terminalize
-# match the reservation decision_id, which is the store payload's approval_id
-# (the existing approval id). The other three match
-# (decision_id, tool_call_id, nonce). reconcile is not in this tuple:
-# it blocks until the reservation releases, the remote form of BEGIN IMMEDIATE.
-# A 429 would fail a reconcile the local lock would have waited out.
+# 429 reservation_active (retryable). They do not wait. Cancellation writers
+# match approval_id; delivery writers match (decision_id, tool_call_id, nonce).
+# Delivery duplicate reconciliation instead waits for reservation release.
 RESERVATION_BLOCKED_WRITERS: tuple[str, ...] = (
   "fence_persistent_grants_for_cancellation",
   "terminalize_pending_for_cancellation",
+  "reconcile_cancelled_parked_approval_sync",
   "acknowledge_autonomous_approval_delivery",
   "record_autonomous_approval_delivery_failure",
   "quarantine_autonomous_approval_delivery",
@@ -258,11 +385,16 @@ RESERVATION_BLOCKED_WRITERS: tuple[str, ...] = (
 SERVER_EXCEPTION_MATCH_ORDER: tuple[str, ...] = (
   "ApprovalExecutableBindingError",
   "RootTurnRecordError",
+  "TradeDecisionError",
+  "PersonConnectionError",
+  "PasskeyError",
   "ApprovalConstraintError",
+  "ApprovalLedgerMigrationRefused",
   "ValueError",
   "PreparedBusinessModelError",
   "RawPatchAuthorizationError",
   "PersistentGrantCancellationFenced",
+  "ApprovalLedgerUnavailable",
   "RuntimeError",
   "KeyError",
 )
@@ -303,20 +435,20 @@ class ApprovalRemoteRequest(BaseModel):
   """No storage_id and no placement_generation. Both are closure-derived."""
 
   model_config = ConfigDict(extra="forbid", frozen=True)
-  version: Literal["hank.approval-remote.v1"] = APPROVAL_REMOTE_PROTOCOL_VERSION
+  version: Literal["hank.approval-remote.v2"] = APPROVAL_REMOTE_PROTOCOL_VERSION
   operation: ApprovalRemoteOperation
   payload: dict[str, JsonValue]
 
 
 class ApprovalRemoteResponse(BaseModel):
   model_config = ConfigDict(extra="forbid", frozen=True)
-  version: Literal["hank.approval-remote.v1"] = APPROVAL_REMOTE_PROTOCOL_VERSION
+  version: Literal["hank.approval-remote.v2"] = APPROVAL_REMOTE_PROTOCOL_VERSION
   result: JsonValue
 
 
 class _ErrorBody(BaseModel):
   model_config = ConfigDict(extra="forbid", frozen=True)
-  version: Literal["hank.approval-remote.v1"] = APPROVAL_REMOTE_PROTOCOL_VERSION
+  version: Literal["hank.approval-remote.v2"] = APPROVAL_REMOTE_PROTOCOL_VERSION
   message: str
 
 
@@ -366,6 +498,47 @@ class RootTurnRecordErrorBody(_ErrorBody):
     return self
 
 
+class TradeDecisionErrorBody(_ErrorBody):
+  """domain_code is the exception's .code. Client calls
+  TradeDecisionError(domain_code) and ignores message."""
+
+  exception: Literal["TradeDecisionError"]
+  code: Literal["confirmation_id_reused"]
+  domain_code: Literal["confirmation_id_reused"]
+  retryable: bool = False
+
+
+class PersonConnectionErrorBody(_ErrorBody):
+  """domain_code is the exception's .code. Client calls
+  PersonConnectionError(domain_code) and ignores message."""
+
+  exception: Literal["PersonConnectionError"]
+  code: PersonConnectionErrorCode
+  domain_code: PersonConnectionErrorCode
+  retryable: bool = False
+
+  @model_validator(mode="after")
+  def code_matches_domain(self) -> PersonConnectionErrorBody:
+    if self.code != self.domain_code:
+      raise ValueError("code must equal domain_code")
+    return self
+
+
+class PasskeyErrorBody(_ErrorBody):
+  """domain_code is the exception's .code. Client calls PasskeyError(domain_code)."""
+
+  exception: Literal["PasskeyError"]
+  code: PasskeyErrorCode
+  domain_code: PasskeyErrorCode
+  retryable: bool = False
+
+  @model_validator(mode="after")
+  def code_matches_domain(self) -> PasskeyErrorBody:
+    if self.code != self.domain_code:
+      raise ValueError("code must equal domain_code")
+    return self
+
+
 class StoreExceptionErrorBody(_ErrorBody):
   """Store exceptions other than the two coded subclasses.
 
@@ -379,6 +552,8 @@ class StoreExceptionErrorBody(_ErrorBody):
     "KeyError",
     "ValueError",
     "RuntimeError",
+    "ApprovalLedgerUnavailable",
+    "ApprovalLedgerMigrationRefused",
     "ApprovalConstraintError",
     "PersistentGrantCancellationFenced",
     "PreparedBusinessModelError",
@@ -492,6 +667,13 @@ class ApprovalRemoteProtocolError(RuntimeError):
     super().__init__(message)
 
 
+APPROVAL_REMOTE_UNAVAILABLE_ERRORS: tuple[type[RuntimeError], ...] = (
+  ApprovalRemoteMigrationIncomplete,
+  ApprovalRemoteProtocolError,
+  ApprovalRemoteStaleReservation,
+)
+
+
 class ProtocolErrorBody(_ErrorBody):
   exception: Literal["ApprovalRemoteProtocolError"]
   code: Literal[
@@ -510,6 +692,9 @@ class ProtocolErrorBody(_ErrorBody):
 ApprovalRemoteErrorBody: TypeAlias = Annotated[
   ApprovalExecutableBindingErrorBody
   | RootTurnRecordErrorBody
+  | TradeDecisionErrorBody
+  | PersonConnectionErrorBody
+  | PasskeyErrorBody
   | StoreExceptionErrorBody
   | IdentityMismatchErrorBody
   | MigrationIncompleteErrorBody
@@ -583,6 +768,20 @@ class CreateRawPatchAuthorizationBytesWire(BaseModel):
 
   model_config = ConfigDict(extra="forbid", frozen=True)
   prepared_payload: StandardBase64
+
+
+class AdmitAskRawPatchBytesWire(BaseModel):
+  """admit_ask.raw_patch_payload. Standard base64."""
+
+  model_config = ConfigDict(extra="forbid", frozen=True)
+  raw_patch_payload: StandardBase64 | None = None
+
+
+class AdmitOwnerSettledBytesWire(BaseModel):
+  """admit_owner_settled.prepared_payload. Standard base64."""
+
+  model_config = ConfigDict(extra="forbid", frozen=True)
+  prepared_payload: StandardBase64 | None = None
 
 
 class BindRawPatchPreparedAuthorizationBytesWire(BaseModel):
@@ -684,7 +883,8 @@ class ApprovalRemoteTransport(Protocol):
   HANK_APPROVALS_EGRESS_URL by AgentCoreRuntimeBackend._environment, whose
   value is APPROVALS_EGRESS_URL (http://127.0.0.1:8090/egress/approvals).
   The tunnel handler closure already selected the tenant. This transport
-  sends no storage_id, no placement_generation, and no claim headers.
+  sends no storage_id and no placement_generation, and attaches a fresh signed
+  approval claim (``agent_api_claim_http_headers``) to every post.
   """
 
   async def post(
@@ -701,11 +901,12 @@ class SyncApprovalRemoteTransport(Protocol):
 
   AgentCore posts to the HANK_APPROVALS_EGRESS_URL tunnel (APPROVALS_EGRESS_URL).
   LocalProcess has no tunnel and no 8090 listener. It posts to the edge
-  router URL whose path is /egress/approvals/<operation>, attaching a fresh
+  router URL whose path is /egress/approvals/<operation>. Both attach a fresh
   derived claim on every request via
   claim_signing_authority.UserClaimHttpAuth or
-  agent_api_claim_http_headers. A claim captured at process start is not
-  fresh. There is no unauthenticated listener that trusts body identity.
+  agent_api_claim_http_headers, and the edge verifies it before the approval
+  closure runs. A claim captured at process start is not fresh. There is no
+  unauthenticated listener that trusts body identity.
   """
 
   def post(
@@ -755,7 +956,7 @@ class ApprovalStoreAuditEmitter(Protocol):
 AMENDED_APPROVAL_REQUEST_STORE_METHODS: frozenset[str] = frozenset({
   "audit_emitter",
   "create",
-  "create_or_get_by_tool_call_id",
+  "create_or_get_by_approval_id",
   "locate_request",
   "_locate_request_for_decision",
   "record_executable_binding",
@@ -765,12 +966,15 @@ AMENDED_APPROVAL_REQUEST_STORE_METHODS: frozenset[str] = frozenset({
   "_claim_executable_binding_for_executor",
   "_complete_executable_binding_for_executor",
   "get",
-  "get_by_tool_call_id",
+  "get_for_run",
   "update_request",
   "transition_state",
   "terminalize_pending_for_cancellation",
+  "reconcile_cancelled_parked_approval_sync",
   "abort_unpublished_approval",
   "record_vote",
+  "record_continuation_refusal",
+  "clear_continuation_refusal",
   "create_persistent_grant",
   "find_persistent_grant",
   "revoke_persistent_grant",
@@ -781,10 +985,24 @@ AMENDED_APPROVAL_REQUEST_STORE_METHODS: frozenset[str] = frozenset({
   "claim_delegation_grant",
   "revoke_delegation_grant",
   "reconcile_prepared_business_model_change",
+  "admit_ask",
+  "admit_delegated_ask",
+  "admit_owner_settled",
+  "resume_parked_ask",
+  "record_vote_typed",
+  "cancel_undecided",
+  "quarantine_ask",
+  "mark_cancellation_effects_done",
+  "successor_of",
+  "ask_ended_by",
   "create_raw_patch_authorization",
   "create_or_get_with_prepared_business_model_change",
   "record_vote_with_autonomous_delivery",
   "list_parked_requests",
+  "list_pending_requests_for_run",
+  "list_unacknowledged_approved_requests_for_run",
+  "list_job_approvals",
+  "list_pending_session_approvals",
   "record_policy_generation",
   "record_root_turn",
   "_read_root_turn_for_executor",
@@ -804,6 +1022,7 @@ AMENDED_APPROVAL_REQUEST_STORE_METHODS: frozenset[str] = frozenset({
   "autonomous_approval_delivery_append_transaction",
   "autonomous_approval_delivery_duplicate_transaction",
   "retry_failed_approval_notifications",
+  "resend_unknown_approval_notification",
   "resolve_raw_patch_authorization_reference",
   "get_raw_patch_prepared_authorization",
   "consume_raw_patch_authorization",
@@ -811,6 +1030,23 @@ AMENDED_APPROVAL_REQUEST_STORE_METHODS: frozenset[str] = frozenset({
   "release_raw_patch_authorization_claim",
   "heartbeat_raw_patch_authorization_claim",
   "get_raw_patch_authorization_consumption",
+  "get_approval_policy",
+  "set_approval_policy",
+  "record_trade_decision",
+  "connection_code_mint",
+  "connection_list",
+  "connection_set_level",
+  "connection_revoke",
+  "connection_redeem",
+  "connection_redeem_for_person",
+  "connection_verify",
+  "passkey_list",
+  "passkey_register_begin",
+  "passkey_register_finish",
+  "passkey_ceremony_begin",
+  "passkey_vouch_finish",
+  "passkey_revoke",
+  "witness_instance",
 })
 
 
@@ -822,8 +1058,8 @@ class ApprovalRemoteClient(Protocol):
   AMENDED_APPROVAL_REQUEST_STORE_METHODS only: store methods product
   consumers call, plus an optional audit_emitter. It does not include
   reserve/commit/abort_autonomous_approval_publication; those stay
-  wire-internal on this protocol. get and get_by_tool_call_id widen to the
-  owner_user_id keyword already on SQLiteApprovalStore. maintain_pending
+  wire-internal on this protocol. get widens to the owner_user_id keyword
+  already on SQLiteApprovalStore. maintain_pending
   leaves ApprovalRequestStore. maintain_pending_loop is retyped to the
   edge-owned SQLite store. Do not add a second consumer protocol or cast shim.
 
@@ -841,10 +1077,54 @@ class ApprovalRemoteClient(Protocol):
   def audit_emitter(self) -> ApprovalStoreAuditEmitter | None: ...
 
   async def create(self, request: ApprovalRequest) -> ApprovalRequest: ...
+  async def admit_ask(
+    self, request: ApprovalRequest, *, target_state: Literal["pending_user", "auto_approved", "auto_denied"],
+    nonce: str | None = None, expires_at: datetime | None = None,
+    decider_id: str | None = None, decider_role: str | None = None,
+    decision_reason: str | None = None, binding: Mapping[str, Any] | None = None,
+    root_turn: Mapping[str, Any] | None = None, producer: str | None = None,
+    prepared_business_model_change: PreparedBusinessModelChange | None = None,
+    raw_patch_payload: bytes | None = None,
+  ) -> AdmitAskOutcome: ...
+  async def admit_delegated_ask(
+    self, request: ApprovalRequest, *, binding: Mapping[str, Any] | None = None,
+  ) -> AdmitAskOutcome: ...
+  async def admit_owner_settled(
+    self, request: ApprovalRequest, *, vote: ApprovalVote,
+    delivery: Mapping[str, Any], prepared_payload: bytes | None = None,
+  ) -> AdmitAskOutcome: ...
+  async def resume_parked_ask(
+    self, approval_id: str, *, expected_state_version: int,
+    binding: Mapping[str, Any] | None = None,
+  ) -> ResumeParkedAskOutcome: ...
+  async def record_vote_typed(
+    self, approval_id: str, vote: ApprovalVote, *,
+    autonomous_delivery: Mapping[str, Any] | None = None,
+    passkey_assertion: Mapping[str, Any] | None = None,
+  ) -> VoteOutcome: ...
+  async def cancel_undecided(
+    self, approval_id: str, *, cancellation_id: str, expected_tool_call_id: str,
+    expected_user_id: str, expected_request_id: str, expected_run_id: str | None,
+    expected_session_id: str, expected_channel: str | None,
+    decider_id: str | None = None, decider_role: str | None = None,
+    decision_reason: str, requested_by: str | None = None,
+    autonomous_delivery: Mapping[str, Any] | None = None,
+  ) -> CancellationOutcome: ...
+  async def quarantine_ask(
+    self, approval_id: str, *, cancellation_id: str, expected_tool_call_id: str,
+    expected_user_id: str, expected_request_id: str, expected_run_id: str | None,
+    expected_session_id: str, expected_channel: str | None,
+    decider_id: str | None = None, decider_role: str | None = None,
+    decision_reason: str, requested_by: str | None = None,
+    autonomous_delivery: Mapping[str, Any] | None = None,
+  ) -> CancellationOutcome: ...
+  async def mark_cancellation_effects_done(self, cancellation_id: str) -> bool: ...
+  async def successor_of(self, approval_id: str) -> ApprovalSupersession | None: ...
+  async def ask_ended_by(self, approval_id: str) -> AskEndedBy: ...
   async def create_raw_patch_authorization(
     self, request: ApprovalRequest, *, prepared_payload: bytes,
   ) -> ApprovalRequest: ...
-  async def create_or_get_by_tool_call_id(
+  async def create_or_get_by_approval_id(
     self, request: ApprovalRequest,
   ) -> tuple[ApprovalRequest, bool]: ...
   async def create_or_get_with_prepared_business_model_change(
@@ -854,9 +1134,8 @@ class ApprovalRemoteClient(Protocol):
     self, approval_id: str, *,
     owner_user_id: str | tuple[str, ...] | list[str] | set[str] | None = None,
   ) -> ApprovalRequest | None: ...
-  async def get_by_tool_call_id(
-    self, tool_call_id: str, *,
-    owner_user_id: str | tuple[str, ...] | list[str] | set[str] | None = None,
+  async def get_for_run(
+    self, approval_id: str, *, owner_user_id: str, request_id: str,
   ) -> ApprovalRequest | None: ...
   async def update_request(self, request: ApprovalRequest) -> ApprovalRequest: ...
   async def transition_state(
@@ -867,11 +1146,16 @@ class ApprovalRemoteClient(Protocol):
   ) -> ApprovalRequest: ...
   async def terminalize_pending_for_cancellation(
     self, approval_id: str, *, expected_tool_call_id: str, expected_user_id: str,
-    expected_request_id: str, expected_run_id: str, expected_session_id: str,
+    expected_request_id: str, expected_run_id: str | None, expected_session_id: str,
     expected_channel: str | None, decider_id: str | None = None,
     decider_role: str | None = None, decision_reason: str,
     autonomous_delivery: Mapping[str, Any] | None = None,
   ) -> tuple[ApprovalRequest, bool, bool]: ...
+  def reconcile_cancelled_parked_approval_sync(
+    self, approval_id: str, *, expected_tool_call_id: str | None = None,
+    expected_user_id: str, expected_request_id: str, expected_run_id: str,
+    expected_session_id: str, expected_channel: str | None, run_cancelled: bool,
+  ) -> ApprovalRequest | None: ...
   async def abort_unpublished_approval(
     self, approval_id: str, *, expected_tool_call_id: str, expected_user_id: str,
     expected_request_id: str, expected_run_id: str, expected_session_id: str,
@@ -881,11 +1165,107 @@ class ApprovalRemoteClient(Protocol):
   async def record_vote_with_autonomous_delivery(
     self, approval_id: str, vote: ApprovalVote, *, delivery: Mapping[str, Any],
   ) -> ApprovalRequest: ...
+  async def record_continuation_refusal(
+    self, *, approval_id: str, reason_code: str, message: str,
+    resolvable_by_retry: bool,
+  ) -> None: ...
+  async def clear_continuation_refusal(self, approval_id: str) -> None: ...
 
   async def locate_request(
     self, *, approval_id: str, tenant_storage_id: str,
   ) -> ApprovalRequestLocator | None: ...
   async def list_parked_requests(self, tenant_storage_id: str) -> list[ApprovalRequest]: ...
+  async def list_pending_requests_for_run(
+    self, *, user_id: str, request_id: str, run_id: str, session_id: str,
+  ) -> list[ApprovalRequest]: ...
+  async def list_unacknowledged_approved_requests_for_run(
+    self, *, user_id: str, request_id: str, run_id: str, session_id: str,
+  ) -> list[ApprovalRequest]: ...
+  async def list_job_approvals(
+    self, *, tenant_storage_id: str, job_ids: frozenset[str],
+  ) -> list[tuple[ApprovalRequest, ApprovalRequestLocator]]: ...
+  async def list_pending_session_approvals(
+    self, *, tenant_storage_id: str, session_ids: frozenset[str],
+  ) -> list[tuple[ApprovalRequest, str]]: ...
+  async def get_approval_policy(self, *, tenant_storage_id: str) -> ApprovalPolicySetting: ...
+  async def set_approval_policy(
+    self, *, tenant_storage_id: str, approval_policy: ApprovalPolicyMode,
+    decider_id: str, caller_kind: str, channel: str | None,
+    decider_connection_id: str | None = None,
+  ) -> ApprovalPolicySetting: ...
+  async def connection_code_mint(
+    self, *, tenant_storage_id: str, channel: ConnectionChannel, level: ConnectionLevel,
+    created_by_session: str, presence_grant: str | None = None,
+  ) -> MintedConnectionCode: ...
+  async def connection_list(self, *, tenant_storage_id: str) -> ConnectionList: ...
+  async def connection_set_level(
+    self, *, tenant_storage_id: str, connection_id: str, level: ConnectionLevel,
+    presence_grant: str | None = None,
+  ) -> PersonConnection: ...
+  async def connection_revoke(
+    self, *, tenant_storage_id: str, connection_id: str, presence_grant: str | None = None,
+  ) -> PersonConnection: ...
+  async def connection_redeem(
+    self, *, code: str, channel: ConnectionChannel, subject: str, subject_display: str,
+  ) -> PersonConnection: ...
+  async def connection_redeem_for_person(
+    self, *, tenant_storage_id: str, code: str, channel: ConnectionChannel, subject: str,
+    subject_display: str,
+  ) -> PersonConnection: ...
+  async def connection_verify(
+    self, *, tenant_storage_id: str, channel: ConnectionChannel, subject: str,
+  ) -> PersonConnection | None: ...
+  async def passkey_list(self, *, tenant_storage_id: str) -> dict[str, Any]: ...
+  async def passkey_register_begin(
+    self,
+    *,
+    tenant_storage_id: str,
+    vouch_ticket_id: str | None = None,
+    reauth_at: int | None = None,
+    presence_grant: str | None = None,
+  ) -> dict[str, Any]: ...
+  async def passkey_register_finish(
+    self,
+    *,
+    tenant_storage_id: str,
+    registration: dict[str, Any],
+    reauth_at: int | None = None,
+    presence_grant: str | None = None,
+  ) -> dict[str, Any]: ...
+  async def passkey_ceremony_begin(
+    self,
+    *,
+    tenant_storage_id: str,
+    purpose: Literal["add_vouch", "revoke"],
+    target_credential_id: str | None = None,
+    presence_grant: str | None = None,
+  ) -> dict[str, Any]: ...
+  async def passkey_vouch_finish(
+    self,
+    *,
+    tenant_storage_id: str,
+    ceremony_id: str,
+    assertion: dict[str, Any],
+    presence_grant: str | None = None,
+  ) -> dict[str, Any]: ...
+  async def passkey_revoke(
+    self,
+    *,
+    tenant_storage_id: str,
+    credential_id: str,
+    ceremony_id: str | None = None,
+    assertion: dict[str, Any] | None = None,
+    reauth_at: int | None = None,
+    presence_grant: str | None = None,
+  ) -> dict[str, Any]: ...
+  async def record_trade_decision(
+    self, *, tenant_storage_id: str, user_id: str, decider_id: str, channel: str | None,
+    confirmation_id: str, record: TradeRecord, decider_signed_in: bool,
+    decider_sign_in_method: str | None = None,
+    decider_signed_in_at: str | None = None,
+    decider_surface: str | None = None,
+  ) -> str: ...
+  async def witness_instance(self) -> WitnessInstance | None: ...
   async def _locate_request_for_decision(
     self, *, tenant_storage_id: str, approval_id: str | None = None,
     tool_call_id: str | None = None, nonce: str | None = None,
@@ -913,7 +1293,7 @@ class ApprovalRemoteClient(Protocol):
     self, *, job_id: str, turn_id: str, tenant_storage_id: str,
   ) -> RootTurnRecord | None: ...
   async def link_root_turn_executable_binding(
-    self, *, job_id: str, turn_id: str, tool_call_id: str, nonce: str,
+    self, *, approval_id: str, job_id: str, turn_id: str, tool_call_id: str, nonce: str,
     tenant_storage_id: str,
   ) -> None: ...
   async def reissue_parked_approval(
@@ -931,9 +1311,11 @@ class ApprovalRemoteClient(Protocol):
     tenant_storage_id: str, tool_name: str, prepared_call: PreparedToolCall,
     dispatch_context: Mapping[str, object], credential_generation_ref: str | None,
     policy_generation_ref: str | None = None,
+    supersedes_approval_id: str | None = None,
+    expected_state_version: int | None = None,
   ) -> str: ...
   async def _read_executable_binding_for_executor(
-    self, *, job_id: str, tool_call_id: str, nonce: str, tenant_storage_id: str,
+    self, *, approval_id: str, job_id: str, tool_call_id: str, nonce: str, tenant_storage_id: str,
   ) -> tuple[ExecutableApprovalBinding, ApprovalRequest]: ...
   async def _read_completed_executable_result_for_executor(
     self, *, binding: ExecutableApprovalBinding,
@@ -962,7 +1344,7 @@ class ApprovalRemoteClient(Protocol):
   ) -> int: ...
   async def fence_persistent_grants_for_cancellation(
     self, approval_id: str, *, expected_tool_call_id: str, expected_user_id: str,
-    expected_request_id: str, expected_run_id: str, expected_session_id: str,
+    expected_request_id: str, expected_run_id: str | None, expected_session_id: str,
     expected_channel: str | None,
   ) -> tuple[ApprovalRequest, bool]: ...
   async def create_delegation_grant(self, grant: DelegationGrant) -> DelegationGrant: ...
@@ -993,7 +1375,7 @@ class ApprovalRemoteClient(Protocol):
   ) -> TargetedPreparedReconciliationResult: ...
 
   async def resolve_raw_patch_authorization_reference(
-    self, reference: str,
+    self, reference: str, *, owner_user_id: str,
   ) -> ApprovalRequest | None: ...
   async def bind_raw_patch_prepared_authorization(
     self, *, approval_id: str, prepared_payload: bytes,
@@ -1147,6 +1529,9 @@ class ApprovalRemoteClient(Protocol):
     self, request: ApprovalRequest,
   ) -> dict[str, Any] | None: ...
   async def retry_failed_approval_notifications(self, approval_id: str) -> dict[str, Any]: ...
+  async def resend_unknown_approval_notification(
+    self, approval_id: str, channel: str, destination: str, *, attempt_id: str | None = None, accept_duplicate: bool,
+  ) -> dict[str, Any]: ...
   async def get_approval_notification_projection(
     self, approval_id: str,
   ) -> dict[str, Any] | None: ...
@@ -1157,9 +1542,11 @@ class ApprovalRemoteClient(Protocol):
 
 # --- Rules that are not expressible as signatures ---
 #
-# Closure. W1c's make_egress_handler and EgressFactory gain the placement
-# generation they do not take today (current signature is identity,
-# storage_id, config). The closure selects the per-storage DB and mints
+# Closure. `make_egress_handler` takes (identity, storage_id, generation,
+# config, approval_service=, approval_claim_key=) and `EgressFactory` is
+# (identity, storage_id, generation, approval_claim_key, environ): the
+# generation and the placement's sealed approval claim key arrive from the
+# placement that minted the bundle. The closure selects the per-storage DB and mints
 # AutonomousPublicationReservation.placement_generation. A body field naming
 # another tenant or generation is not a selector; those fields are absent.
 #
@@ -1263,6 +1650,8 @@ class ApprovalRemoteClient(Protocol):
 
 _BYTES_PARAMETER_DTO: dict[tuple[str, str], type[BaseModel]] = {
   ("create_raw_patch_authorization", "prepared_payload"): CreateRawPatchAuthorizationBytesWire,
+  ("admit_ask", "raw_patch_payload"): AdmitAskRawPatchBytesWire,
+  ("admit_owner_settled", "prepared_payload"): AdmitOwnerSettledBytesWire,
   ("bind_raw_patch_prepared_authorization", "prepared_payload"): BindRawPatchPreparedAuthorizationBytesWire,
   ("consume_raw_patch_authorization", "receipt"): ConsumeRawPatchAuthorizationBytesWire,
   ("transition_prepared_business_model_change", "execution_receipt"): TransitionPreparedBusinessModelBytesWire,
@@ -1289,6 +1678,8 @@ _STORE_STATUS: dict[str, int] = {
   "KeyError": 404,
   "ValueError": 409,
   "RuntimeError": 409,
+  "ApprovalLedgerUnavailable": 503,
+  "ApprovalLedgerMigrationRefused": 503,
   "ApprovalConstraintError": 409,
   "PersistentGrantCancellationFenced": 409,
   "PreparedBusinessModelError": 409,
@@ -1324,7 +1715,13 @@ def _annotation_namespace() -> dict[str, Any]:
     "ExecutableApprovalBinding": store.ExecutableApprovalBinding,
     "PolicyGeneration": store.PolicyGeneration,
     "RootTurnRecord": store.RootTurnRecord,
+    "AdmitAskOutcome": store.AdmitAskOutcome,
+    "ApprovalSupersession": store.ApprovalSupersession,
+    "AskEndedBy": store.AskEndedBy,
+    "CancellationOutcome": store.CancellationOutcome,
+    "ResumeParkedAskOutcome": store.ResumeParkedAskOutcome,
     "TargetedPreparedReconciliationResult": store.TargetedPreparedReconciliationResult,
+    "VoteOutcome": store.VoteOutcome,
   })
   return namespace
 
@@ -1728,6 +2125,43 @@ def _decode_union(value: Any, annotation: Any, members: tuple[Any, ...]) -> Any:
   return _validate_declared(annotation, value)
 
 
+def _encode_approval_request(value: Any) -> JsonValue:
+  # Optional keys are dropped when None, and the decoder reads a missing key as the dataclass
+  # default, None. This is not skew protection: every door sends `decider_signed_in` as a bool,
+  # so for a decided request the key is always present. The keeper and the runtimes deploy
+  # together, keeper first, and an older keeper refuses the key (extra="forbid").
+  encoded = _dump_declared(ApprovalRequest, value)
+  if isinstance(encoded, dict):
+    for optional_key in (
+      "decider_caller_kind", "decider_signed_in", "decider_connection_id",
+      "approval_grade", "decider_sign_in_method", "decider_signed_in_at", "decider_surface",
+      "trade_act", "trade_instructions",
+    ):
+      if encoded.get(optional_key) is None:
+        encoded.pop(optional_key, None)
+  return encoded
+
+
+def _encode_approval_vote(value: Any) -> JsonValue:
+  # As for the request: dropped when None. Every door's vote carries a bool, so the key is present; the keeper deploys first.
+  encoded = _dump_declared(ApprovalVote, value)
+  if isinstance(encoded, dict):
+    for optional_key in (
+      "decider_signed_in", "decider_connection_id",
+      "approval_grade", "decider_sign_in_method", "decider_signed_in_at", "decider_surface",
+    ):
+      if encoded.get(optional_key) is None:
+        encoded.pop(optional_key, None)
+  return encoded
+
+
+_BINDING_MAPPING_METHODS = frozenset({
+  "admit_ask",
+  "admit_delegated_ask",
+  "resume_parked_ask",
+})
+
+
 def _encode_value(
   value: Any, annotation: Any, *, method: str, field: str,
 ) -> JsonValue:
@@ -1738,7 +2172,20 @@ def _encode_value(
     raise TypeError(f"{method}.{field} is required")
   if (method, field) in _BYTES_PARAMETER_DTO:
     return _encode_parameter_bytes(value, method, field)
+  if method in _BINDING_MAPPING_METHODS and field == "binding" and isinstance(value, Mapping):
+    out = dict(value)
+    if "prepared_call" in out and isinstance(out["prepared_call"], PreparedToolCall):
+      out["prepared_call"] = _encode_prepared_tool_call(out["prepared_call"])
+    if "dispatch_context" in out and isinstance(out["dispatch_context"], Mapping):
+      out["dispatch_context"] = PreparedToolCall(
+        prepared_input=out["dispatch_context"],
+      ).materialize_input()
+    return out
   core = _non_optional(annotation)
+  if core is ApprovalRequest:
+    return _encode_approval_request(value)
+  if core is ApprovalVote:
+    return _encode_approval_vote(value)
   if core is PreparedToolCall:
     return _encode_prepared_tool_call(value)
   if core is ToolResult:
@@ -1784,6 +2231,11 @@ def _decode_value(
     return None
   if (method, field) in _BYTES_PARAMETER_DTO:
     return _decode_parameter_bytes(value, method, field)
+  if method in _BINDING_MAPPING_METHODS and field == "binding" and isinstance(value, Mapping):
+    out = dict(value)
+    if "prepared_call" in out and isinstance(out["prepared_call"], Mapping):
+      out["prepared_call"] = _decode_prepared_tool_call(out["prepared_call"])
+    return out
   core = _non_optional(annotation)
   if core is PreparedToolCall:
     return _decode_prepared_tool_call(value)
@@ -1935,6 +2387,10 @@ def parse_remote_request(
     raise ApprovalRemoteProtocolError(
       "operation mismatch", code="operation_mismatch",
     )
+  if url_operation not in OPERATION_METHODS:
+    raise ApprovalRemoteProtocolError(
+      f"unknown approval operation: {url_operation}", code="malformed_envelope",
+    )
   try:
     envelope = ApprovalRemoteRequest.model_validate(raw)
   except ValidationError as exc:
@@ -1951,6 +2407,8 @@ def _store_exception_body(
     "KeyError",
     "ValueError",
     "RuntimeError",
+    "ApprovalLedgerUnavailable",
+    "ApprovalLedgerMigrationRefused",
     "ApprovalConstraintError",
     "PersistentGrantCancellationFenced",
     "PreparedBusinessModelError",
@@ -1962,6 +2420,8 @@ def _store_exception_body(
     exception=exception,
     code="store_exception",
     message=_exception_message(exc),
+    retryable=exception == "ApprovalLedgerUnavailable"
+    and bool(getattr(exc, "retryable", False)),
   ))
 
 
@@ -2035,12 +2495,35 @@ def encode_remote_error(exc: BaseException) -> tuple[int, bytes]:
     return _encode_protocol_error(exc)
   from agent_gateway.approval_store import (
     ApprovalExecutableBindingError,
+    ApprovalLedgerUnavailable,
+    ApprovalLedgerMigrationRefused,
     PersistentGrantCancellationFenced,
     RootTurnRecordError,
   )
   if isinstance(exc, ApprovalExecutableBindingError):
     return 409, _model_bytes(ApprovalExecutableBindingErrorBody.model_validate({
       "exception": "ApprovalExecutableBindingError",
+      "code": exc.code,
+      "domain_code": exc.code,
+      "message": _exception_message(exc),
+    }))
+  if isinstance(exc, TradeDecisionError):
+    return 409, _model_bytes(TradeDecisionErrorBody.model_validate({
+      "exception": "TradeDecisionError",
+      "code": exc.code,
+      "domain_code": exc.code,
+      "message": _exception_message(exc),
+    }))
+  if isinstance(exc, PersonConnectionError):
+    return 409, _model_bytes(PersonConnectionErrorBody.model_validate({
+      "exception": "PersonConnectionError",
+      "code": exc.code,
+      "domain_code": exc.code,
+      "message": _exception_message(exc),
+    }))
+  if isinstance(exc, PasskeyError):
+    return 403, _model_bytes(PasskeyErrorBody.model_validate({
+      "exception": "PasskeyError",
       "code": exc.code,
       "domain_code": exc.code,
       "message": _exception_message(exc),
@@ -2054,6 +2537,8 @@ def encode_remote_error(exc: BaseException) -> tuple[int, bytes]:
     }))
   if isinstance(exc, ApprovalConstraintError):
     return _store_exception_body("ApprovalConstraintError", exc)
+  if isinstance(exc, ApprovalLedgerMigrationRefused):
+    return _store_exception_body("ApprovalLedgerMigrationRefused", exc)
   if isinstance(exc, ValueError):
     return _store_exception_body("ValueError", exc)
   if isinstance(exc, PreparedBusinessModelError):
@@ -2062,6 +2547,8 @@ def encode_remote_error(exc: BaseException) -> tuple[int, bytes]:
     return _store_exception_body("RawPatchAuthorizationError", exc)
   if isinstance(exc, PersistentGrantCancellationFenced):
     return _store_exception_body("PersistentGrantCancellationFenced", exc)
+  if isinstance(exc, ApprovalLedgerUnavailable):
+    return _store_exception_body("ApprovalLedgerUnavailable", exc)
   if isinstance(exc, RuntimeError):
     return _store_exception_body("RuntimeError", exc)
   if isinstance(exc, KeyError):
@@ -2078,9 +2565,18 @@ def _reconstruct_error(body: Any) -> BaseException:
     return _approval_store().ApprovalExecutableBindingError(body.domain_code)
   if isinstance(body, RootTurnRecordErrorBody):
     return _approval_store().RootTurnRecordError(body.domain_code)
+  if isinstance(body, TradeDecisionErrorBody):
+    return TradeDecisionError(body.domain_code)
+  if isinstance(body, PersonConnectionErrorBody):
+    return PersonConnectionError(body.domain_code)
+  if isinstance(body, PasskeyErrorBody):
+    return PasskeyError(body.domain_code)
   if isinstance(body, StoreExceptionErrorBody):
-    types = _store_exception_types()
-    return types[body.exception](body.message)
+    if body.exception == "ApprovalLedgerUnavailable":
+      return _approval_store().ApprovalLedgerUnavailable(
+        body.message, retryable=body.retryable,
+      )
+    return _store_exception_types()[body.exception](body.message)
   if isinstance(body, IdentityMismatchErrorBody):
     return ApprovalRemoteIdentityMismatch(body.message)
   if isinstance(body, MigrationIncompleteErrorBody):
@@ -2106,6 +2602,8 @@ def _store_exception_types() -> dict[str, type[Exception]]:
     "RuntimeError": RuntimeError,
     "ApprovalConstraintError": ApprovalConstraintError,
     "PersistentGrantCancellationFenced": store.PersistentGrantCancellationFenced,
+    "ApprovalLedgerUnavailable": store.ApprovalLedgerUnavailable,
+    "ApprovalLedgerMigrationRefused": store.ApprovalLedgerMigrationRefused,
     "PreparedBusinessModelError": PreparedBusinessModelError,
     "RawPatchAuthorizationError": RawPatchAuthorizationError,
   }
@@ -2130,7 +2628,28 @@ def interpret_remote_reply(operation: str, status: int, body: bytes) -> Any:
 
   if status == 200:
     return decode_operation_result(operation, body)
-  raise decode_remote_error(body)
+  error = decode_remote_error(body)
+  if isinstance(error, ApprovalRemoteProtocolError):
+    raise ApprovalRemoteProtocolError(
+      f"{operation}: {error}", code=error.code,
+    ) from error
+  raise error
+
+
+def is_unknown_operation_refusal(exc: BaseException, operation: str) -> bool:
+  """True when a keeper refused ``operation`` by name because it predates it.
+
+  ``parse_remote_request`` (the router) answers an operation outside its table as a
+  ``malformed_envelope`` protocol error, and the keeper's dispatch as
+  ``operation_mismatch``; both name the operation, and the client re-raises it
+  prefixed with the operation. Nothing else matches: not another operation's
+  refusal, not any other protocol error.
+  """
+  return (
+    isinstance(exc, ApprovalRemoteProtocolError)
+    and exc.code in ("malformed_envelope", "operation_mismatch")
+    and str(exc).endswith(f"unknown approval operation: {operation}")
+  )
 
 
 
@@ -2139,22 +2658,32 @@ def _join_operation_url(base_url: str, operation: str) -> str:
 
 
 class AsyncApprovalsEgressTransport:
-  """Async placement-bound POST. AgentCore tunnel only. No claim headers."""
+  """Async placement-bound POST. AgentCore tunnel only.
 
-  def __init__(self, base_url: str) -> None:
+  Each post attaches a fresh derived claim from ``mint_claim``; the edge
+  refuses an approval call that does not carry it.
+  """
+
+  def __init__(
+    self, base_url: str, *, mint_claim: Callable[[], Mapping[str, str]],
+  ) -> None:
     self._base_url = base_url
+    self._mint_claim = mint_claim
 
   async def post(
     self, operation: ApprovalRemoteOperation, body: bytes,
   ) -> tuple[int, bytes]:
     import httpx
+    from agent_gateway.claim_signing_authority import agent_api_claim_http_headers
 
+    headers = {"content-type": "application/json"}
+    headers.update(agent_api_claim_http_headers(self._mint_claim()))
     try:
       async with httpx.AsyncClient(trust_env=False, timeout=None) as client:
         response = await client.post(
           _join_operation_url(self._base_url, operation),
           content=body,
-          headers={"content-type": "application/json"},
+          headers=headers,
         )
     except httpx.HTTPError as exc:
       raise ApprovalRemoteProtocolError(str(exc), code="unavailable") from exc
@@ -2165,15 +2694,15 @@ class BlockingApprovalsEgressTransport:
   """Blocking placement-bound POST.
 
   Safe under a running event loop: this is a synchronous client, never a
-  tunnel coroutine submitted to that loop. LocalProcess passes mint_claim;
-  each post attaches a fresh derived claim. AgentCore omits mint_claim.
+  tunnel coroutine submitted to that loop. Every placement passes mint_claim;
+  each post attaches a fresh derived claim.
   """
 
   def __init__(
     self,
     base_url: str,
     *,
-    mint_claim: Callable[[], Mapping[str, str]] | None = None,
+    mint_claim: Callable[[], Mapping[str, str]],
   ) -> None:
     self._base_url = base_url
     self._mint_claim = mint_claim
@@ -2182,13 +2711,10 @@ class BlockingApprovalsEgressTransport:
     self, operation: ApprovalRemoteOperation, body: bytes,
   ) -> tuple[int, bytes]:
     import httpx
+    from agent_gateway.claim_signing_authority import agent_api_claim_http_headers
 
     headers = {"content-type": "application/json"}
-    if self._mint_claim is not None:
-      from agent_gateway.claim_signing_authority import (
-        agent_api_claim_http_headers,
-      )
-      headers.update(agent_api_claim_http_headers(self._mint_claim()))
+    headers.update(agent_api_claim_http_headers(self._mint_claim()))
     try:
       with httpx.Client(trust_env=False, timeout=None) as client:
         response = client.post(
@@ -2401,6 +2927,108 @@ class BoundApprovalRemoteClient:
   async def create(self, request: ApprovalRequest) -> ApprovalRequest:
     return await self._acall("create", request)
 
+  async def admit_ask(
+    self, request: ApprovalRequest, *, target_state: Literal["pending_user", "auto_approved", "auto_denied"],
+    nonce: str | None = None, expires_at: datetime | None = None,
+    decider_id: str | None = None, decider_role: str | None = None,
+    decision_reason: str | None = None, binding: Mapping[str, Any] | None = None,
+    root_turn: Mapping[str, Any] | None = None, producer: str | None = None,
+    prepared_business_model_change: PreparedBusinessModelChange | None = None,
+    raw_patch_payload: bytes | None = None,
+  ) -> AdmitAskOutcome:
+    return await self._acall(
+      "admit_ask", request, target_state=target_state, nonce=nonce, expires_at=expires_at,
+      decider_id=decider_id, decider_role=decider_role, decision_reason=decision_reason,
+      binding=binding, root_turn=root_turn, producer=producer,
+      prepared_business_model_change=prepared_business_model_change,
+      raw_patch_payload=raw_patch_payload,
+    )
+
+  async def admit_delegated_ask(
+    self, request: ApprovalRequest, *, binding: Mapping[str, Any] | None = None,
+  ) -> AdmitAskOutcome:
+    return await self._acall("admit_delegated_ask", request, binding=binding)
+
+  async def admit_owner_settled(
+    self, request: ApprovalRequest, *, vote: ApprovalVote,
+    delivery: Mapping[str, Any], prepared_payload: bytes | None = None,
+  ) -> AdmitAskOutcome:
+    return await self._acall(
+      "admit_owner_settled", request, vote=vote, delivery=delivery, prepared_payload=prepared_payload,
+    )
+
+  async def resume_parked_ask(
+    self, approval_id: str, *, expected_state_version: int,
+    binding: Mapping[str, Any] | None = None,
+  ) -> ResumeParkedAskOutcome:
+    return await self._acall(
+      "resume_parked_ask", approval_id, expected_state_version=expected_state_version,
+      binding=binding,
+    )
+
+  async def record_vote_typed(
+    self, approval_id: str, vote: ApprovalVote, *,
+    autonomous_delivery: Mapping[str, Any] | None = None,
+    passkey_assertion: Mapping[str, Any] | None = None,
+  ) -> VoteOutcome:
+    if passkey_assertion is not None:
+      return await self._acall(
+        "record_vote_typed",
+        approval_id,
+        vote,
+        autonomous_delivery=autonomous_delivery,
+        passkey_assertion=passkey_assertion,
+      )
+    return await self._acall(
+      "record_vote_typed", approval_id, vote, autonomous_delivery=autonomous_delivery,
+    )
+
+  async def cancel_undecided(
+    self, approval_id: str, *, cancellation_id: str, expected_tool_call_id: str,
+    expected_user_id: str, expected_request_id: str, expected_run_id: str | None,
+    expected_session_id: str, expected_channel: str | None,
+    decider_id: str | None = None, decider_role: str | None = None,
+    decision_reason: str, requested_by: str | None = None,
+    autonomous_delivery: Mapping[str, Any] | None = None,
+  ) -> CancellationOutcome:
+    return await self._acall(
+      "cancel_undecided", approval_id, cancellation_id=cancellation_id,
+      expected_tool_call_id=expected_tool_call_id, expected_user_id=expected_user_id,
+      expected_request_id=expected_request_id, expected_run_id=expected_run_id,
+      expected_session_id=expected_session_id, expected_channel=expected_channel,
+      decider_id=decider_id, decider_role=decider_role, decision_reason=decision_reason,
+      requested_by=requested_by, autonomous_delivery=autonomous_delivery,
+    )
+
+  async def quarantine_ask(
+    self, approval_id: str, *, cancellation_id: str, expected_tool_call_id: str,
+    expected_user_id: str, expected_request_id: str, expected_run_id: str | None,
+    expected_session_id: str, expected_channel: str | None,
+    decider_id: str | None = None, decider_role: str | None = None,
+    decision_reason: str, requested_by: str | None = None,
+    autonomous_delivery: Mapping[str, Any] | None = None,
+  ) -> CancellationOutcome:
+    return await self._acall(
+      "quarantine_ask", approval_id, cancellation_id=cancellation_id,
+      expected_tool_call_id=expected_tool_call_id, expected_user_id=expected_user_id,
+      expected_request_id=expected_request_id, expected_run_id=expected_run_id,
+      expected_session_id=expected_session_id, expected_channel=expected_channel,
+      decider_id=decider_id, decider_role=decider_role, decision_reason=decision_reason,
+      requested_by=requested_by, autonomous_delivery=autonomous_delivery,
+    )
+
+  async def mark_cancellation_effects_done(self, cancellation_id: str) -> bool:
+    return await self._acall("mark_cancellation_effects_done", cancellation_id)
+
+  async def successor_of(self, approval_id: str) -> ApprovalSupersession | None:
+    return await self._acall("successor_of", approval_id)
+
+  async def ask_ended_by(self, approval_id: str) -> AskEndedBy:
+    return await self._acall("ask_ended_by", approval_id)
+
+  def ask_ended_by_sync(self, approval_id: str) -> AskEndedBy:
+    return self._scall("ask_ended_by", approval_id)
+
   async def create_raw_patch_authorization(
     self, request: ApprovalRequest, *, prepared_payload: bytes,
   ) -> ApprovalRequest:
@@ -2410,10 +3038,10 @@ class BoundApprovalRemoteClient:
       prepared_payload=prepared_payload,
     )
 
-  async def create_or_get_by_tool_call_id(
+  async def create_or_get_by_approval_id(
     self, request: ApprovalRequest,
   ) -> tuple[ApprovalRequest, bool]:
-    return await self._acall("create_or_get_by_tool_call_id", request)
+    return await self._acall("create_or_get_by_approval_id", request)
 
   async def create_or_get_with_prepared_business_model_change(
     self, request: ApprovalRequest, record: PreparedBusinessModelChange,
@@ -2428,12 +3056,11 @@ class BoundApprovalRemoteClient:
   ) -> ApprovalRequest | None:
     return await self._acall("get", approval_id, owner_user_id=owner_user_id)
 
-  async def get_by_tool_call_id(
-    self, tool_call_id: str, *,
-    owner_user_id: str | tuple[str, ...] | list[str] | set[str] | None = None,
+  async def get_for_run(
+    self, approval_id: str, *, owner_user_id: str, request_id: str,
   ) -> ApprovalRequest | None:
     return await self._acall(
-      "get_by_tool_call_id", tool_call_id, owner_user_id=owner_user_id,
+      "get_for_run", approval_id, owner_user_id=owner_user_id, request_id=request_id,
     )
 
   async def update_request(self, request: ApprovalRequest) -> ApprovalRequest:
@@ -2454,7 +3081,7 @@ class BoundApprovalRemoteClient:
 
   async def terminalize_pending_for_cancellation(
     self, approval_id: str, *, expected_tool_call_id: str, expected_user_id: str,
-    expected_request_id: str, expected_run_id: str, expected_session_id: str,
+    expected_request_id: str, expected_run_id: str | None, expected_session_id: str,
     expected_channel: str | None, decider_id: str | None = None,
     decider_role: str | None = None, decision_reason: str,
     autonomous_delivery: Mapping[str, Any] | None = None,
@@ -2467,6 +3094,19 @@ class BoundApprovalRemoteClient:
       expected_session_id=expected_session_id, expected_channel=expected_channel,
       decider_id=decider_id, decider_role=decider_role,
       decision_reason=decision_reason, autonomous_delivery=autonomous_delivery,
+    )
+
+  def reconcile_cancelled_parked_approval_sync(
+    self, approval_id: str, *, expected_tool_call_id: str | None = None,
+    expected_user_id: str, expected_request_id: str, expected_run_id: str,
+    expected_session_id: str, expected_channel: str | None, run_cancelled: bool,
+  ) -> ApprovalRequest | None:
+    return self._scall(
+      "reconcile_cancelled_parked_approval_sync", approval_id,
+      expected_tool_call_id=expected_tool_call_id,
+      expected_user_id=expected_user_id, expected_request_id=expected_request_id,
+      expected_run_id=expected_run_id, expected_session_id=expected_session_id,
+      expected_channel=expected_channel, run_cancelled=run_cancelled,
     )
 
   async def abort_unpublished_approval(
@@ -2506,6 +3146,250 @@ class BoundApprovalRemoteClient:
     self, tenant_storage_id: str,
   ) -> list[ApprovalRequest]:
     return await self._acall("list_parked_requests", tenant_storage_id)
+
+  async def list_pending_requests_for_run(
+    self, *, user_id: str, request_id: str, run_id: str, session_id: str,
+  ) -> list[ApprovalRequest]:
+    return await self._acall(
+      "list_pending_requests_for_run", user_id=user_id, request_id=request_id,
+      run_id=run_id, session_id=session_id,
+    )
+
+  async def list_unacknowledged_approved_requests_for_run(
+    self, *, user_id: str, request_id: str, run_id: str, session_id: str,
+  ) -> list[ApprovalRequest]:
+    return await self._acall(
+      "list_unacknowledged_approved_requests_for_run",
+      user_id=user_id, request_id=request_id, run_id=run_id, session_id=session_id,
+    )
+
+  async def list_job_approvals(
+    self, *, tenant_storage_id: str, job_ids: frozenset[str],
+  ) -> list[tuple[ApprovalRequest, ApprovalRequestLocator]]:
+    return await self._acall(
+      "list_job_approvals", tenant_storage_id=tenant_storage_id, job_ids=job_ids,
+    )
+
+  async def list_pending_session_approvals(
+    self, *, tenant_storage_id: str, session_ids: frozenset[str],
+  ) -> list[tuple[ApprovalRequest, str]]:
+    return await self._acall(
+      "list_pending_session_approvals",
+      tenant_storage_id=tenant_storage_id, session_ids=session_ids,
+    )
+
+  async def get_approval_policy(self, *, tenant_storage_id: str) -> ApprovalPolicySetting:
+    return await self._acall("get_approval_policy", tenant_storage_id=tenant_storage_id)
+
+  async def set_approval_policy(
+    self, *, tenant_storage_id: str, approval_policy: ApprovalPolicyMode,
+    decider_id: str, caller_kind: str, channel: str | None,
+    decider_connection_id: str | None = None,
+  ) -> ApprovalPolicySetting:
+    return await self._acall(
+      "set_approval_policy", tenant_storage_id=tenant_storage_id,
+      approval_policy=approval_policy, decider_id=decider_id,
+      caller_kind=caller_kind, channel=channel,
+      decider_connection_id=decider_connection_id,
+    )
+
+  async def connection_code_mint(
+    self, *, tenant_storage_id: str, channel: ConnectionChannel, level: ConnectionLevel,
+    created_by_session: str, presence_grant: str | None = None,
+  ) -> MintedConnectionCode:
+    return await self._acall(
+      "connection_code_mint", tenant_storage_id=tenant_storage_id, channel=channel,
+      level=level, created_by_session=created_by_session, presence_grant=presence_grant,
+    )
+
+  async def connection_list(self, *, tenant_storage_id: str) -> ConnectionList:
+    return await self._acall("connection_list", tenant_storage_id=tenant_storage_id)
+
+  async def connection_set_level(
+    self, *, tenant_storage_id: str, connection_id: str, level: ConnectionLevel,
+    presence_grant: str | None = None,
+  ) -> PersonConnection:
+    return await self._acall(
+      "connection_set_level", tenant_storage_id=tenant_storage_id,
+      connection_id=connection_id, level=level, presence_grant=presence_grant,
+    )
+
+  async def connection_revoke(
+    self, *, tenant_storage_id: str, connection_id: str, presence_grant: str | None = None,
+  ) -> PersonConnection:
+    return await self._acall(
+      "connection_revoke", tenant_storage_id=tenant_storage_id,
+      connection_id=connection_id, presence_grant=presence_grant,
+    )
+
+  async def connection_redeem(
+    self, *, code: str, channel: ConnectionChannel, subject: str, subject_display: str,
+  ) -> PersonConnection:
+    return await self._acall(
+      "connection_redeem", code=code, channel=channel, subject=subject,
+      subject_display=subject_display,
+    )
+
+  async def connection_redeem_for_person(
+    self, *, tenant_storage_id: str, code: str, channel: ConnectionChannel, subject: str,
+    subject_display: str,
+  ) -> PersonConnection:
+    return await self._acall(
+      "connection_redeem_for_person", tenant_storage_id=tenant_storage_id, code=code,
+      channel=channel, subject=subject, subject_display=subject_display,
+    )
+
+  async def connection_verify(
+    self, *, tenant_storage_id: str, channel: ConnectionChannel, subject: str,
+  ) -> PersonConnection | None:
+    return await self._acall(
+      "connection_verify", tenant_storage_id=tenant_storage_id, channel=channel, subject=subject,
+    )
+
+  async def passkey_list(self, *, tenant_storage_id: str) -> dict[str, Any]:
+    return await self._acall("passkey_list", tenant_storage_id=tenant_storage_id)
+
+  async def passkey_register_begin(
+    self,
+    *,
+    tenant_storage_id: str,
+    vouch_ticket_id: str | None = None,
+    reauth_at: int | None = None,
+    presence_grant: str | None = None,
+  ) -> dict[str, Any]:
+    return await self._acall(
+      "passkey_register_begin",
+      tenant_storage_id=tenant_storage_id,
+      vouch_ticket_id=vouch_ticket_id,
+      reauth_at=reauth_at,
+      presence_grant=presence_grant,
+    )
+
+  async def passkey_register_finish(
+    self,
+    *,
+    tenant_storage_id: str,
+    registration: dict[str, Any],
+    reauth_at: int | None = None,
+    presence_grant: str | None = None,
+  ) -> dict[str, Any]:
+    return await self._acall(
+      "passkey_register_finish",
+      tenant_storage_id=tenant_storage_id,
+      registration=registration,
+      reauth_at=reauth_at,
+      presence_grant=presence_grant,
+    )
+
+  async def passkey_ceremony_begin(
+    self,
+    *,
+    tenant_storage_id: str,
+    purpose: Literal["add_vouch", "revoke"],
+    target_credential_id: str | None = None,
+    presence_grant: str | None = None,
+  ) -> dict[str, Any]:
+    return await self._acall(
+      "passkey_ceremony_begin",
+      tenant_storage_id=tenant_storage_id,
+      purpose=purpose,
+      target_credential_id=target_credential_id,
+      presence_grant=presence_grant,
+    )
+
+  async def passkey_vouch_finish(
+    self,
+    *,
+    tenant_storage_id: str,
+    ceremony_id: str,
+    assertion: dict[str, Any],
+    presence_grant: str | None = None,
+  ) -> dict[str, Any]:
+    return await self._acall(
+      "passkey_vouch_finish",
+      tenant_storage_id=tenant_storage_id,
+      ceremony_id=ceremony_id,
+      assertion=assertion,
+      presence_grant=presence_grant,
+    )
+
+  async def passkey_revoke(
+    self,
+    *,
+    tenant_storage_id: str,
+    credential_id: str,
+    ceremony_id: str | None = None,
+    assertion: dict[str, Any] | None = None,
+    reauth_at: int | None = None,
+    presence_grant: str | None = None,
+  ) -> dict[str, Any]:
+    return await self._acall(
+      "passkey_revoke",
+      tenant_storage_id=tenant_storage_id,
+      credential_id=credential_id,
+      ceremony_id=ceremony_id,
+      assertion=assertion,
+      reauth_at=reauth_at,
+      presence_grant=presence_grant,
+    )
+
+  async def record_trade_decision(
+    self, *, tenant_storage_id: str, user_id: str, decider_id: str, channel: str | None,
+    confirmation_id: str, record: TradeRecord, decider_signed_in: bool,
+    decider_sign_in_method: str | None = None,
+    decider_signed_in_at: str | None = None,
+    decider_surface: str | None = None,
+  ) -> str:
+    kwargs: dict[str, Any] = {
+      "tenant_storage_id": tenant_storage_id,
+      "user_id": user_id,
+      "decider_id": decider_id,
+      "channel": channel,
+      "confirmation_id": confirmation_id,
+      "record": record,
+      "decider_signed_in": decider_signed_in,
+    }
+    if decider_sign_in_method is not None:
+      kwargs["decider_sign_in_method"] = decider_sign_in_method
+    if decider_signed_in_at is not None:
+      kwargs["decider_signed_in_at"] = decider_signed_in_at
+    if decider_surface is not None:
+      kwargs["decider_surface"] = decider_surface
+    return await self._acall("record_trade_decision", **kwargs)
+
+  async def witness_instance(self) -> WitnessInstance | None:
+    """The keeper's start fact for a development witness, or None when it holds none.
+
+    A 200 answer whose result is JSON null is none; one whose result is exactly a
+    ``WitnessInstance`` (``{"kind": "practice", "paper_account": null}`` or
+    ``{"kind": "paper", "paper_account": "****1234"}``) is that instance. A keeper that
+    predates the operation refuses it by name: it was not started as either, so that is none
+    too. Nothing else is an answer: a transport failure or timeout, any other refusal, a body
+    that is not this protocol's or any other result raises ``ApprovalRemoteProtocolError``,
+    so a decision that turns on the fact is not taken on a keeper that could not be read.
+    """
+
+    operation, body = self._encode_method("witness_instance", (), {})
+    # `_post_async` turns every transport failure or timeout into
+    # ApprovalRemoteProtocolError(code="unavailable").
+    status, response = await self._post_async(operation, body)
+    if status != 200:
+      try:
+        interpret_remote_reply(operation, status, response)
+      except ApprovalRemoteProtocolError as exc:
+        if is_unknown_operation_refusal(exc, operation):
+          return None
+        raise
+      raise ApprovalRemoteProtocolError(f"{operation}: refused without a reason", code="unhandled")
+    raw = _loads_object(response)
+    _require_version(raw)
+    try:
+      result = ApprovalRemoteResponse.model_validate(raw).result
+      return None if result is None else WitnessInstance.model_validate(result)
+    except ValidationError as exc:
+      raise ApprovalRemoteProtocolError(
+        f"{operation}: the keeper's start fact could not be read", code="malformed_envelope",
+      ) from exc
 
   async def _locate_request_for_decision(
     self, *, tenant_storage_id: str, approval_id: str | None = None,
@@ -2571,11 +3455,11 @@ class BoundApprovalRemoteClient:
     )
 
   async def link_root_turn_executable_binding(
-    self, *, job_id: str, turn_id: str, tool_call_id: str, nonce: str,
+    self, *, approval_id: str, job_id: str, turn_id: str, tool_call_id: str, nonce: str,
     tenant_storage_id: str,
   ) -> None:
     return await self._acall(
-      "link_root_turn_executable_binding", job_id=job_id, turn_id=turn_id,
+      "link_root_turn_executable_binding", approval_id=approval_id, job_id=job_id, turn_id=turn_id,
       tool_call_id=tool_call_id, nonce=nonce, tenant_storage_id=tenant_storage_id,
     )
 
@@ -2607,6 +3491,8 @@ class BoundApprovalRemoteClient:
     tenant_storage_id: str, tool_name: str, prepared_call: PreparedToolCall,
     dispatch_context: Mapping[str, object], credential_generation_ref: str | None,
     policy_generation_ref: str | None = None,
+    supersedes_approval_id: str | None = None,
+    expected_state_version: int | None = None,
   ) -> str:
     return await self._acall(
       "park_executable_binding", approval_id=approval_id, job_id=job_id,
@@ -2615,13 +3501,15 @@ class BoundApprovalRemoteClient:
       dispatch_context=dispatch_context,
       credential_generation_ref=credential_generation_ref,
       policy_generation_ref=policy_generation_ref,
+      supersedes_approval_id=supersedes_approval_id,
+      expected_state_version=expected_state_version,
     )
 
   async def _read_executable_binding_for_executor(
-    self, *, job_id: str, tool_call_id: str, nonce: str, tenant_storage_id: str,
+    self, *, approval_id: str, job_id: str, tool_call_id: str, nonce: str, tenant_storage_id: str,
   ) -> tuple[ExecutableApprovalBinding, ApprovalRequest]:
     return await self._acall(
-      "_read_executable_binding_for_executor", job_id=job_id,
+      "_read_executable_binding_for_executor", approval_id=approval_id, job_id=job_id,
       tool_call_id=tool_call_id, nonce=nonce, tenant_storage_id=tenant_storage_id,
     )
 
@@ -2650,6 +3538,18 @@ class BoundApprovalRemoteClient:
       decision_state_version=decision_state_version, claim_token=claim_token,
       tool_result=tool_result,
     )
+
+  async def record_continuation_refusal(
+    self, *, approval_id: str, reason_code: str, message: str,
+    resolvable_by_retry: bool,
+  ) -> None:
+    await self._acall(
+      "record_continuation_refusal", approval_id=approval_id, reason_code=reason_code,
+      message=message, resolvable_by_retry=resolvable_by_retry,
+    )
+
+  async def clear_continuation_refusal(self, approval_id: str) -> None:
+    await self._acall("clear_continuation_refusal", approval_id)
 
   async def create_persistent_grant(
     self, grant: PersistentGrant,
@@ -2685,7 +3585,7 @@ class BoundApprovalRemoteClient:
 
   async def fence_persistent_grants_for_cancellation(
     self, approval_id: str, *, expected_tool_call_id: str, expected_user_id: str,
-    expected_request_id: str, expected_run_id: str, expected_session_id: str,
+    expected_request_id: str, expected_run_id: str | None, expected_session_id: str,
     expected_channel: str | None,
   ) -> tuple[ApprovalRequest, bool]:
     return await self._acall(
@@ -2763,10 +3663,11 @@ class BoundApprovalRemoteClient:
     )
 
   async def resolve_raw_patch_authorization_reference(
-    self, reference: str,
+    self, reference: str, *, owner_user_id: str,
   ) -> ApprovalRequest | None:
     return await self._acall(
       "resolve_raw_patch_authorization_reference", reference,
+      owner_user_id=owner_user_id,
     )
 
   async def bind_raw_patch_prepared_authorization(
@@ -2966,6 +3867,14 @@ class BoundApprovalRemoteClient:
     self, approval_id: str,
   ) -> dict[str, Any]:
     return await self._acall("retry_failed_approval_notifications", approval_id)
+
+  async def resend_unknown_approval_notification(
+    self, approval_id: str, channel: str, destination: str, *, attempt_id: str | None = None, accept_duplicate: bool,
+  ) -> dict[str, Any]:
+    return await self._acall(
+      "resend_unknown_approval_notification", approval_id, channel, destination,
+      attempt_id=attempt_id, accept_duplicate=accept_duplicate,
+    )
 
   async def get_approval_notification_projection(
     self, approval_id: str,

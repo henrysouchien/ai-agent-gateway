@@ -10,6 +10,7 @@ from gateway_test_support.autonomous_launch_test_support import (
 )
 
 from collections.abc import Callable
+from dataclasses import replace
 import hashlib
 import hmac
 import json
@@ -18,6 +19,7 @@ from typing import Literal, TypedDict
 
 import pytest
 from agent_workflow_contracts import ResolvedAuthority
+from agent_workflow_contracts.ids import JobId
 from agent_workflow_contracts.models import (
   AdmittedContextWire, AdmittedLineage, AdmittedResearchBinding, AdmittedTenant,
   SelectionProvenance, ToolGrant,
@@ -94,6 +96,45 @@ def test_ordinary_authority_accepts_invite_role_exactly() -> None:
   assert session.role == "invite"
 
 
+def test_ordinary_authority_seals_the_launching_sessions_enrolled_capabilities() -> None:
+  """Parent admission decides from the launching session's capabilities; the child's own
+  dispatch decides from its sealed session, so the signed authority carries them."""
+  capabilities = ("enrolled_idea_workbench_write", "team_workspace_write")
+  authority = _ordinary_session_authority(role="invite", capabilities=capabilities)
+  envelope = _verify(_signed(session_authority=authority))
+
+  sealed = envelope.session_authority.ordinary_authority
+  assert sealed.capabilities == capabilities
+  assert envelope.session_authority.receipt()["ordinary_authority"]["capabilities"] == list(capabilities)
+  assert envelope.session_authority.to_gateway_session().capabilities == frozenset(capabilities)
+  assert _ordinary_session_authority(role="invite").to_gateway_session().capabilities == frozenset()
+
+
+@pytest.mark.parametrize("capabilities", [
+  ["unsupported_capability"],
+  ["team_workspace_write", "enrolled_idea_workbench_write"],
+  ["team_workspace_write", "team_workspace_write"],
+  [" team_workspace_write"],
+  [7],
+  "team_workspace_write",
+  None,
+])
+def test_ordinary_authority_rejects_non_canonical_capabilities(capabilities: object) -> None:
+  receipt = _ordinary_session_authority(role="invite").receipt()
+  receipt["ordinary_authority"]["capabilities"] = capabilities
+  with pytest.raises(ValueError, match="capabilit"):
+    AutonomousSessionAuthority.from_receipt(receipt)
+
+
+def test_ordinary_authority_capabilities_are_covered_by_the_envelope_signature() -> None:
+  payload = json.loads(_signed(
+    session_authority=_ordinary_session_authority(role="invite"),
+  ))
+  payload["session_authority"]["ordinary_authority"]["capabilities"] = ["enrolled_idea_workbench_write"]
+  with pytest.raises(ValueError, match="signature"):
+    _verify(json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False))
+
+
 @pytest.mark.parametrize("role", ["Owner", " owner ", "OWNER", "", None, True])
 def test_ordinary_authority_rejects_malformed_role(role: object) -> None:
   receipt = _ordinary_session_authority().receipt()
@@ -119,6 +160,7 @@ def _signed(
   admitted_context: AdmittedContextWire | None = None,
   tool_authority: ResolvedAuthority | None = None,
   selection_provenance: SelectionProvenance | None = None,
+  job_id: JobId | None = None,
   ttl_seconds: int = 60,
   now_ns: int | None = _NOW_NS,
   nonce: str | None = _NONCE,
@@ -150,6 +192,7 @@ def _signed(
     admitted_context=admitted_context,
     tool_authority=tool_authority,
     selection_provenance=selection_provenance,
+    job_id=job_id,
     ttl_seconds=ttl_seconds,
     now_ns=now_ns,
     nonce=nonce,
@@ -225,6 +268,10 @@ def test_v7_round_trip_constructs_exact_gateway_session() -> None:
   assert envelope.session_authority == authority
   assert envelope.admitted is None
   assert parsed["admitted_context"] is parsed["tool_authority"] is None
+  # A launch no job made carries no job field and executes as its own task.
+  assert "job_id" not in parsed
+  assert envelope.job_id is None
+  assert envelope.run_job_id == "bg_7"
 
   session = envelope.session_authority.to_gateway_session()
   assert type(session) is GatewaySession
@@ -233,6 +280,131 @@ def test_v7_round_trip_constructs_exact_gateway_session() -> None:
   assert session.owner_user_id == "42"
   assert session.purpose == AUTONOMOUS_RUNTIME_SESSION_PURPOSE
   assert session.dispatch_scope == dispatch_scope.receipt()
+
+
+_JOB_ID = JobId("job_" + "0123456789abcdef" * 2)
+
+
+def test_a_launch_without_a_job_signs_the_bytes_it_signed_before_the_field() -> None:
+  unchanged = _signed()
+  assert _signed(job_id=None) == unchanged
+  assert set(json.loads(unchanged)) == (
+    envelope_module._ENVELOPE_FIELDS - {"job_id", "activation_load_records", "activation_run_chain"}
+  )
+
+
+def test_a_job_launch_signs_its_job_identity_and_executes_as_that_job() -> None:
+  raw = _signed(job_id=_JOB_ID)
+  assert json.loads(raw)["job_id"] == _JOB_ID
+
+  envelope = _verify(raw)
+  assert envelope.job_id == _JOB_ID
+  assert envelope.task_id == "bg_7"
+  assert envelope.run_job_id == _JOB_ID
+  assert envelope.payload()["job_id"] == _JOB_ID
+
+  payload = json.loads(raw)
+  payload["job_id"] = "job_" + "f" * 32
+  with pytest.raises(ValueError, match="signature is invalid"):
+    _verify(json.dumps(payload, sort_keys=True, separators=(",", ":")))
+
+
+@pytest.mark.parametrize(
+  "job_id",
+  ["bg_7", "job_" + "A" * 32, "job_" + "0" * 31, None, 7],
+)
+def test_a_signed_job_identity_off_the_job_grammar_is_refused(job_id: object) -> None:
+  payload = json.loads(_signed(job_id=_JOB_ID))
+  payload["job_id"] = job_id
+  with pytest.raises(ValueError, match="job id"):
+    _verify(_resign(payload))
+
+
+def test_an_approval_continuation_executes_as_the_job_that_parked_the_call() -> None:
+  continued = replace(
+    _workload(),
+    approval_continuation={
+      "job_id": "bg_3", "tool_call_id": "call-1",
+      "decision": "denied", "claim_token_sha256": None,
+    },
+  )
+  for job_id in (None, _JOB_ID):
+    envelope = _verify(_signed(workload=continued, job_id=job_id))
+    assert envelope.run_job_id == "bg_3"
+
+
+def test_a_workload_parses_its_continuation_claim_once_when_read() -> None:
+  digest = "ab" * 32
+  assert _workload().approval_claim is None
+  continued = replace(
+    _workload(),
+    approval_continuation={"decision": "approved", "claim_token_sha256": digest},
+  )
+  assert continued.approval_claim is not None
+  assert continued.approval_claim.claim_token_sha256 == digest
+  with pytest.raises(ValueError, match="names no claim token digest"):
+    replace(_workload(), approval_continuation={"decision": "approved"})
+
+
+_OBJECTIVE = "Job job_1, brief revision 1, for the analyst.\nScope: build the model."
+
+
+def _skill_workload(objective: str | None = None) -> AutonomousLaunchWorkload:
+  return replace(
+    _workload(mode="skill", skill="build-model", ticker="ACME", context="Ticker: ACME"),
+    objective=objective,
+  )
+
+
+def test_a_skill_launch_without_an_objective_signs_the_bytes_it_signed_before_the_field() -> None:
+  unchanged = _signed(workload=_workload(
+    mode="skill", skill="build-model", ticker="ACME", context="Ticker: ACME",
+  ))
+  assert _signed(workload=_skill_workload(None)) == unchanged
+  assert set(json.loads(unchanged)["workload"]) == (
+    envelope_module._WORKLOAD_FIELDS - {"objective", "tool_answer"}
+  )
+  assert _verify(unchanged).workload.objective is None
+
+
+def test_a_skill_launch_signs_its_objective_and_the_signature_covers_it() -> None:
+  raw = _signed(workload=_skill_workload(_OBJECTIVE))
+  assert json.loads(raw)["workload"]["objective"] == _OBJECTIVE
+
+  envelope = _verify(raw)
+  assert envelope.workload.objective == _OBJECTIVE
+  assert envelope.workload == _skill_workload(_OBJECTIVE)
+  assert envelope.workload != _skill_workload(None)
+  assert envelope.payload()["workload"]["objective"] == _OBJECTIVE
+
+  payload = json.loads(raw)
+  payload["workload"]["objective"] = "Deliver to someone else."
+  with pytest.raises(ValueError, match="signature is invalid"):
+    _verify(json.dumps(payload, sort_keys=True, separators=(",", ":")))
+
+
+@pytest.mark.parametrize("objective", [None, "", " padded ", "a\x00b", 7])
+def test_a_signed_objective_off_its_text_rule_is_refused(objective: object) -> None:
+  payload = json.loads(_signed(workload=_skill_workload(_OBJECTIVE)))
+  payload["workload"]["objective"] = objective
+  with pytest.raises(ValueError, match="workload"):
+    _verify(_resign(payload))
+
+
+@pytest.mark.parametrize(
+  "workload",
+  [
+    _workload(),
+    _workload(mode="task", task="review"),
+    _workload(mode="pack", pack="risk-pack"),
+  ],
+)
+def test_an_objective_outside_skill_mode_is_refused(
+  workload: AutonomousLaunchWorkload,
+) -> None:
+  with pytest.raises(ValueError, match="incompatible with its mode"):
+    replace(workload, objective=_OBJECTIVE)
+
 
 
 def test_skill_limit_observations_are_signed_but_not_cli_arguments() -> None:
@@ -864,6 +1036,25 @@ def test_envelope_rejects_mismatched_admitted_bind() -> None:
     _verify(_resign(payload))
 
 
+def test_envelope_without_on_demand_tools_keeps_its_signed_bytes() -> None:
+  context, authority = _admitted_authority(_bind())
+  payload = json.loads(_signed(admitted_context=context, tool_authority=authority))
+  assert "on_demand_tool_ids" not in payload["admitted_context"]
+  verified = _verify(_resign(payload))
+  assert verified.admitted == (context, authority)
+  assert verified.payload()["admitted_context"] == payload["admitted_context"]
+
+
+def test_envelope_carries_on_demand_tools_and_round_trips_them() -> None:
+  context, authority = _admitted_authority(_bind())
+  sealed = context.model_copy(update={"tool_grant": ("file_read",), "on_demand_tool_ids": ("file_read",)})
+  payload = json.loads(_signed(admitted_context=sealed, tool_authority=authority))
+  assert payload["admitted_context"]["on_demand_tool_ids"] == ["file_read"]
+  verified = _verify(_resign(payload))
+  assert verified.admitted == (sealed, authority)
+  assert verified.payload()["admitted_context"] == payload["admitted_context"]
+
+
 @pytest.mark.parametrize("field", ["admitted_context", "tool_authority"])
 @pytest.mark.parametrize("mutation", ["null", "unknown", "nul", "noncanonical"])
 def test_envelope_admitted_authority_keeps_closed_canonical_contract(field: str, mutation: str) -> None:
@@ -931,3 +1122,15 @@ def test_historical_envelope_authenticates_original_payload_without_root_provena
   verified = _verify(original)
   assert verified.selection_provenance is None
   assert verified.signature == json.loads(original)["signature"]
+
+
+def test_control_authority_carries_the_parent_only_store_paths_through_its_receipt() -> None:
+  stores = ("/data/gateway/jobs.sqlite3", "/logs/autonomous/autonomous-runs.sqlite3")
+  authority = replace(_control_authority(), parent_only_store_paths=stores)
+  assert authority.receipt()["parent_only_store_paths"] == list(stores)
+  assert AutonomousControlAuthority.from_receipt(authority.receipt()) == authority
+  # A manifest from before the paths were handed has none.
+  legacy = {k: v for k, v in authority.receipt().items() if k != "parent_only_store_paths"}
+  assert AutonomousControlAuthority.from_receipt(legacy).parent_only_store_paths == ()
+  with pytest.raises(ValueError, match="canonical absolute path"):
+    replace(authority, parent_only_store_paths=("relative.sqlite3",))

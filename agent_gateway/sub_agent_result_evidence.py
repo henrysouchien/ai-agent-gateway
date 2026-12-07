@@ -4,10 +4,27 @@ from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any, TypeVar
 
+from .code_execution._tool_defs import (
+  code_cell_nested_calls,
+  code_cell_nested_completions,
+  is_code_cell_ledger_event,
+)
 from .sub_agent_result_contract import (
   child_evidence_fits_externalization_bound,
 )
 from .tool_dispatch_classification import OUTCOME_OK
+
+
+def _expanded_tool_completions(
+  events: Iterable[Mapping[str, Any]],
+) -> list[Mapping[str, Any]]:
+  expanded: list[Mapping[str, Any]] = []
+  for event in events:
+    if is_code_cell_ledger_event(event):
+      expanded.extend(code_cell_nested_completions(event))
+    if event.get("type") == "tool_call_complete":
+      expanded.append(event)
+  return expanded
 
 
 # The canonical evidence bound (``child_evidence_fits_externalization_bound``)
@@ -247,6 +264,48 @@ def _records_from_result_blocks(event: Mapping[str, Any]) -> list[dict[str, Any]
   return records
 
 
+def _enrich_dispatch_records_with_envelope_handles(
+  dispatch_records: list[dict[str, Any]],
+  event: Mapping[str, Any],
+) -> list[dict[str, Any]]:
+  """Attach minted ``excerpt_handle_id``s to already-settled dispatch source rows.
+
+  ``dispatch.sources`` remains sole authority on which documents the call
+  observed; ``source_envelope.excerpt_handles_for_call`` only supplies the
+  run-ledger handle id minted for a document already in ``dispatch_records``.
+  """
+  blocks = event.get("final_tool_result_blocks")
+  if not isinstance(blocks, list):
+    return dispatch_records
+  handle_by_document: dict[str, str] = {}
+  for block in blocks:
+    if not isinstance(block, Mapping) or block.get("type") != "source_envelope":
+      continue
+    raw_handles = block.get("excerpt_handles_for_call")
+    for handle in raw_handles if isinstance(raw_handles, list) else ():
+      if not isinstance(handle, Mapping):
+        continue
+      raw_doc_id = handle.get("document_id")
+      raw_handle_id = handle.get("handle_id")
+      if not isinstance(raw_doc_id, str) or not isinstance(raw_handle_id, str):
+        continue
+      doc_id = raw_doc_id.strip()
+      handle_id = raw_handle_id.strip()
+      if doc_id and handle_id and doc_id not in handle_by_document:
+        handle_by_document[doc_id] = handle_id
+  if not handle_by_document:
+    return dispatch_records
+  enriched: list[dict[str, Any]] = []
+  for record in dispatch_records:
+    raw_doc_id = record.get("document_id")
+    doc_id = raw_doc_id.strip() if isinstance(raw_doc_id, str) else ""
+    if "excerpt_handle_id" not in record and doc_id in handle_by_document:
+      enriched.append({**record, "excerpt_handle_id": handle_by_document[doc_id]})
+    else:
+      enriched.append(record)
+  return enriched
+
+
 def fold_observed_sources(
   events: Iterable[Mapping[str, Any]],
 ) -> tuple[Mapping[str, Any], ...]:
@@ -271,16 +330,14 @@ def fold_observed_sources(
   """
 
   records: list[dict[str, Any]] = []
-  for event in events:
-    if event.get("type") != "tool_call_complete":
-      continue
+  for event in _expanded_tool_completions(events):
     dispatch = event.get("dispatch")
     if isinstance(dispatch, Mapping) and dispatch.get("outcome") is not None:
       if str(dispatch.get("outcome")) != OUTCOME_OK:
         continue
       dispatch_records = _records_from_dispatch(event)
       if dispatch_records:
-        records.extend(dispatch_records)
+        records.extend(_enrich_dispatch_records_with_envelope_handles(dispatch_records, event))
         continue
     records.extend(_records_from_result_blocks(event))
   return _dedup_observed_source_records(records)
@@ -296,9 +353,7 @@ def fold_dispatch_failures(
   """
 
   counts: dict[str, list[int]] = {}
-  for event in events:
-    if event.get("type") != "tool_call_complete":
-      continue
+  for event in _expanded_tool_completions(events):
     tool_id = str(event.get("tool_name") or "").strip()
     if not tool_id:
       continue
@@ -343,12 +398,12 @@ def collect_sub_agent_result_evidence(
     for event in (_entry_event(entry) for entry in entry_list)
     if event is not None
   ]
+  expanded_completions = _expanded_tool_completions(event_list)
   raw_fms_results = [
     result
-    for event in event_list
+    for event in expanded_completions
     if (
-      event.get("type") == "tool_call_complete"
-      and isinstance(event.get("tool_name"), str)
+      isinstance(event.get("tool_name"), str)
       and str(event.get("tool_name")).startswith("fms_")
       and isinstance((result := event.get("result")), Mapping)
     )
@@ -356,7 +411,7 @@ def collect_sub_agent_result_evidence(
   raw_artifact_events = [
     event
     for event in event_list
-    if event.get("type") == "artifact_ready"
+    if event.get("type") == "artifact_ready" and event.get("origin") != "readback"
   ]
   raw_usage_payloads = [
     usage
@@ -391,12 +446,16 @@ def collect_sub_agent_result_evidence(
     artifact_events=[],
   ):
     return _evidence_gap()
-  tools_used = tuple(
-    str(event.get("tool_name") or "")
-    for event in event_list
-    if event.get("type") == "tool_call_start"
-    and str(event.get("tool_name") or "")
-  )
+  tools_used_list: list[str] = []
+  for event in event_list:
+    if event.get("type") == "tool_call_start" and str(event.get("tool_name") or ""):
+      tools_used_list.append(str(event.get("tool_name") or ""))
+    if is_code_cell_ledger_event(event):
+      for nested_call in code_cell_nested_calls(event):
+        op_name = str(nested_call.get("operation") or "").strip()
+        if op_name:
+          tools_used_list.append(op_name)
+  tools_used = tuple(tools_used_list)
 
   stream_usage: dict[str, Any] | None = None
   turn_usages: list[Mapping[str, Any]] = []
@@ -444,10 +503,9 @@ def collect_sub_agent_result_evidence(
       {"tool_name": event.get("tool_name")},
       result,
     )
-    for event in event_list
+    for event in expanded_completions
     if (
-      event.get("type") == "tool_call_complete"
-      and isinstance(event.get("tool_name"), str)
+      isinstance(event.get("tool_name"), str)
       and str(event.get("tool_name")).startswith("fms_")
       and isinstance((result := event.get("result")), Mapping)
     )

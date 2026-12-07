@@ -8,13 +8,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, Literal, Mapping, Optional, Protocol, Sequence, Tuple, TYPE_CHECKING, cast
 
-from agent_workflow_contracts.next_call import next_call as build_next_call
 if TYPE_CHECKING:
   from .ui_blocks_run import UiBlocksRunContext
   from model_authority.bind import CapabilityBind
 
-from .approval_policy import new_approval_id
-from hank_model_transport.policy_imports import deferred_local_tool_pack as _deferred_local_tool_pack
 _log = logging.getLogger("agent_gateway.dispatcher")
 
 class EventLogWriter(Protocol):
@@ -154,9 +151,6 @@ class TrustedToolPlan:
 def active_local_tool_schema(
   get_tool_definitions: Callable[[], Sequence[Mapping[str, Any]]] | None,
   tool_name: str,
-  *,
-  channel: str | None = None,
-  profile_name: str | None = None,
 ) -> tuple[Mapping[str, Any] | None, Dict[str, Any] | None]:
   if get_tool_definitions is None:
     return None, None
@@ -173,7 +167,6 @@ def active_local_tool_schema(
         "tool_name": tool_name,
         "reason": "catalog_read_failed",
       },
-      "fix": "Retry after the active tool catalog is available.",
     }
 
   for definition in tool_definitions or []:
@@ -196,26 +189,6 @@ def active_local_tool_schema(
         "tool_name": tool_name,
         "reason": "input_schema_missing",
       },
-      "fix": "Retry after the active tool definition includes its input schema.",
-    }
-
-  pack = _deferred_local_tool_pack(tool_name, channel, profile_name=profile_name)
-  if pack is not None:
-    next_call = build_next_call("load_tools", {"pack": pack})
-    fix = f'Load tool pack "{pack}" with load_tools(pack="{pack}") and retry.'
-    return None, {
-      "code": "tool_schema_unavailable",
-      "message": (
-        f"Cannot validate local tool '{tool_name}': "
-        f"its definition is absent from the active tool catalog (deferred in pack '{pack}')."
-      ),
-      "details": {
-        "tool_name": tool_name,
-        "reason": "tool_definition_missing",
-        "pack": pack,
-      },
-      "fix": fix,
-      "next_call": next_call,
     }
   return None, {
     "code": "tool_schema_unavailable",
@@ -227,7 +200,6 @@ def active_local_tool_schema(
       "tool_name": tool_name,
       "reason": "tool_definition_missing",
     },
-    "fix": "Retry after the active tool definition is available.",
   }
 
 
@@ -423,36 +395,7 @@ def validate_local_tool_input(
   return error
 
 
-@dataclass
-class TransportApprovalRequest:
-  """Approval payload sent from the dispatcher to a client or UI layer."""
-
-  tool_call_id: str
-  nonce: str
-  tool_name: str
-  tool_input: Dict[str, Any]
-  resolved_qualifier: str = ""
-  timeout: float = 120.0
-  reason: str = ""
-  allow_persistent_approval: bool = True
-  approval_id: str = field(default_factory=new_approval_id)
-
-
-@dataclass
-class TransportApprovalResult:
-  """Result returned after a user approves or denies a tool call."""
-
-  approved: bool
-  allow_tool_type: bool = False
-  reason: str | None = None
-
-
-ApprovalCallback = Callable[[TransportApprovalRequest], Awaitable[TransportApprovalResult]]
 LocalToolHandler = Callable[..., Awaitable[ToolResult]]
-
-# Transport-layer aliases for callback-based integrations.
-ApprovalRequest = TransportApprovalRequest
-ApprovalDecision = TransportApprovalResult
 
 
 @dataclass
@@ -473,8 +416,8 @@ class InterceptDecision:
 
   - allow: proceed normally
   - warn: proceed, but attach the message as a policy warning in the result
-  - ask: route through the dispatcher's approval route (or its
-    request_approval callback) before executing
+  - ask: route through the dispatcher's approval route before executing;
+    with no route the call is refused `approval_required`
   - deny: block and return an error to the model
 
   `measurement` names counts the interceptor keeps (``{name: value}``); it
@@ -621,6 +564,7 @@ class ToolExecutionContext:
   resolved_qualifier: str = ""
   abort_event: asyncio.Event | None = None
   skill_run_id: str | None = None
+  job_id: str | None = None
   step_id: str | None = None
   workspace_dir: str | None = None
   batch_id: int | str | None = None
@@ -637,6 +581,10 @@ class ToolExecutionContext:
   ui_blocks_run: "UiBlocksRunContext | None" = field(default=None, repr=False)
   approval_id: str | None = None
   approval_chain_id: str | None = None
+  # RFC 3 Part B: durable FMS resume identity persisted in approval_executable_bindings.dispatch_context_json
+  # (replaces process-local _PLANNED_RUN_CLOCKS cache in fms_local_handlers.py).
+  planned_run_clock_iso: str | None = None
+  planned_run_id: str | None = None
   durable_business_model_payload: bytes | None = field(default=None, repr=False)
   trusted_plan: TrustedToolPlan | None = field(default=None, repr=False)
   # Local tools that return unfiltered process or filesystem text redact it

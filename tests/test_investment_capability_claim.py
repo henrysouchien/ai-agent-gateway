@@ -35,6 +35,8 @@ from agent_gateway.investment_capability_claim import (
   INVESTMENT_CAPABILITY_FACADE_TOOLS,
   INVESTMENT_CAPABILITY_CLAIM_PRIVATE_KEY_ENV,
   INVESTMENT_CAPABILITY_CLAIM_PUBLIC_KEY_ENV,
+  INVESTMENT_DESK_STATE_SERVER,
+  INVESTMENT_DESK_STATE_TOOLS,
   INVESTMENT_JOB_PRINCIPAL_TOOLS,
   INVESTMENT_READBACK_FACADE_TOOLS,
   InvestmentCapabilityGrant,
@@ -55,6 +57,7 @@ from agent_gateway.skill_context import reset_current_skill, set_current_skill
 from agent_gateway.tool_dispatcher import ToolDispatcher
 from agent_gateway.session import GatewaySession
 from gateway_test_support.host_policy import owner_session_host_policy
+from gateway_test_support.mcp_meta_transport import AnsweredMcpReporting
 from investment_tools.research.capability_facade import CapabilityFacade, VerifiedSkillClaim
 from investment_tools.research.capability_identity import RequestMetadataClaimVerifier
 
@@ -152,7 +155,7 @@ def _decode_claim(token: str) -> tuple[dict[str, Any], dict[str, Any]]:
   return _decode_segment(header), _decode_segment(payload)
 
 
-class _FakeMcpClient(McpClientManager):
+class _FakeMcpClient(AnsweredMcpReporting, McpClientManager):
   def __init__(
     self,
     *,
@@ -197,6 +200,7 @@ def _dispatcher(
   skill: str | None = "quant-research",
   policy_bundle_hash: str = _POLICY_BUNDLE_HASH,
   research_file_id: int | None = 2,
+  meta_inject_servers: frozenset[str] = frozenset({"idea-workbench-mcp"}),
 ) -> ToolDispatcher:
   session = GatewaySession(
     session_id="session-123",
@@ -230,7 +234,7 @@ def _dispatcher(
     risk_user_id=42,
     channel="excel",
     role="owner",
-    mcp_meta_inject_servers=frozenset({"idea-workbench-mcp"}),
+    mcp_meta_inject_servers=meta_inject_servers,
     session=session,
     run_context=RunContext(
       user_id="sia-alice",
@@ -893,6 +897,26 @@ def test_quant_dispatch_rejects_model_origin_mismatch_before_mcp(
   assert mcp.calls == []
 
 
+def test_quant_dispatch_rejects_stringified_request_as_invalid_input(
+  monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  monkeypatch.setenv(INVESTMENT_CAPABILITY_CLAIM_PRIVATE_KEY_ENV, _PRIVATE_KEY_MATERIAL)
+  mcp = _FakeMcpClient(tool_name="start_quant_research")
+
+  result, error = _dispatch(
+    _dispatcher(mcp, research_file_id=2),
+    tool_call_id="call-string-request",
+    tool_name="start_quant_research",
+    tool_input={"request": '{"research_file_id": 2}'},
+  )
+
+  assert result is None
+  assert error is not None
+  assert error["code"] == "invalid_input"
+  assert "JSON object" in error["message"]
+  assert mcp.calls == []
+
+
 @pytest.mark.parametrize(
   "trusted_research_file_id",
   [None, True, "2", 0, 1 << 63],
@@ -1535,6 +1559,40 @@ def test_owner_dispatch_uses_job_principal_with_or_without_active_skill(
   )
 
 
+class _FakeMacroMcpClient(_FakeMcpClient):
+  def get_server_for_tool(self, name: str) -> str | None:
+    return INVESTMENT_DESK_STATE_SERVER if name == self.tool_name else None
+
+
+@pytest.mark.parametrize(
+  "tool_name", [*sorted(INVESTMENT_DESK_STATE_TOOLS), "get_macro_dashboard"],
+)
+def test_macro_desk_state_dispatch_carries_the_callers_job_principal(
+  monkeypatch: pytest.MonkeyPatch,
+  tool_name: str,
+) -> None:
+  """macro-mcp's desk-state tools get the caller's tenant claim; its provider reads do not."""
+  _set_signing_key(monkeypatch)
+  configure_investment_capability_grants({})
+  mcp = _FakeMacroMcpClient(tool_name=tool_name)
+  result, error = _dispatch(
+    _dispatcher(mcp, skill=None, meta_inject_servers=frozenset({INVESTMENT_DESK_STATE_SERVER})),
+    tool_call_id="call-desk-state",
+    tool_name=tool_name,
+  )
+  assert error is None
+  assert result == {"ok": True}
+  meta = mcp.calls[0]["meta"]
+  if tool_name not in INVESTMENT_DESK_STATE_TOOLS:
+    assert "investment_capability_claim" not in meta
+    return
+  _header, payload = _decode_claim(meta["investment_capability_claim"])
+  assert payload["kind"] == "job_principal"
+  assert payload["tool_name"] == tool_name
+  assert payload["tenant"] == _TENANT.model_dump(mode="json")
+  assert payload["jti"] == "call-desk-state"
+
+
 @pytest.mark.parametrize("tool_name", sorted(INVESTMENT_JOB_PRINCIPAL_TOOLS))
 def test_sessionless_job_dispatch_returns_typed_issuer_unavailable(
   monkeypatch: pytest.MonkeyPatch,
@@ -1778,7 +1836,6 @@ def test_in_process_child_context_precedes_parent_credential_session(
       capability_execution_resolver=stub_capability_execution_resolver(
         default_provider="openai", default_model="gpt-5.6-sol", default_effort="high",
       ),
-      session=parent_session,
       route_registered=lambda route_id: route_id == tool_name,
       resolve_tool_authority=lambda tool_ids: resolve_operation_authority(
         replace(declaration, tool_ceiling=tool_ids), catalog=catalog,

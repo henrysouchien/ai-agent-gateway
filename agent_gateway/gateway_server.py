@@ -14,15 +14,20 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import ctypes
 import logging
+import os
 import resource
 import sys
 from typing import Any, Sequence
 
 import uvicorn
 
+from hank_model_transport.user_runtime_credentials import load_user_runtime_credentials
+
 from .claim_signing_authority import (
+  DelegatedClaimSubject,
   GatewayClaimSigningAuthority,
   install_gateway_claim_signing_authority,
 )
@@ -32,6 +37,9 @@ from .startup_failures import (
 )
 
 
+# The gateway's loop is this add-in's decision, never whatever another repo's
+# extras (uvicorn[standard] -> uvloop) happened to install.
+GATEWAY_EVENT_LOOP = "asyncio"
 _GATEWAY_APP = "main:app"
 _TCP_HOST = "127.0.0.1"
 _TCP_PORT = 8001
@@ -52,6 +60,15 @@ class _LifespanFailureRecorder:
     if scope["type"] != "lifespan":
       await self.app(scope, receive, send)
       return
+    # The lifespan runs inside the serving loop, so this names the loop as
+    # observed, not as declared.
+    running = type(asyncio.get_running_loop())
+    logging.getLogger(__name__).info(
+      "gateway event loop: %s (%s.%s)",
+      GATEWAY_EVENT_LOOP,
+      running.__module__,
+      running.__qualname__,
+    )
     try:
       await self.app(scope, receive, send)
     except BaseException as exc:
@@ -80,6 +97,23 @@ def harden_claim_signing_process_boundary() -> None:
     raise RuntimeError(
       "gateway remained dumpable before key adoption"
     )
+
+
+def placed_claim_subject() -> DelegatedClaimSubject | None:
+  """The one person a placed runtime's fd key signs for; None on a shared gateway.
+
+  A placed runtime is handed its bundle's delegated claim key
+  (deploy/user-runtime/user_runtime_boot.py), derived for the bundle user's
+  Risk id and email. The bundle states that person's roster slug beside them.
+  """
+  bundle = load_user_runtime_credentials(os.environ)
+  if bundle is None:
+    return None
+  return DelegatedClaimSubject(
+    user_id=bundle.claim_signing.user_id,
+    user_email=bundle.claim_signing.user_email,
+    login_id=bundle.user.slug,
+  )
 
 
 def run_gateway_server(
@@ -129,7 +163,8 @@ def run_gateway_server(
   if claim_signing_key_fd is not None:
     harden_claim_signing_process_boundary()
     authority = GatewayClaimSigningAuthority.from_one_shot_fd(
-      claim_signing_key_fd
+      claim_signing_key_fd,
+      delegated_subject=placed_claim_subject(),
     )
     install_gateway_claim_signing_authority(authority)
   if ssl_keyfile is None:
@@ -138,6 +173,7 @@ def run_gateway_server(
       host=host,
       port=port,
       workers=1,
+      loop=GATEWAY_EVENT_LOOP,
       timeout_keep_alive=timeout_keep_alive,
       timeout_graceful_shutdown=timeout_graceful_shutdown,
     )
@@ -147,6 +183,7 @@ def run_gateway_server(
       host=host,
       port=port,
       workers=1,
+      loop=GATEWAY_EVENT_LOOP,
       timeout_keep_alive=timeout_keep_alive,
       timeout_graceful_shutdown=timeout_graceful_shutdown,
       ssl_keyfile=ssl_keyfile,

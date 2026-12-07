@@ -140,7 +140,10 @@ def test_resolver_result_dataclass_and_credentials_resolver_async_contract() -> 
   assert inspect.isawaitable(awaitable)
   result = asyncio.run(awaitable)
   assert is_dataclass(result)
-  assert [field.name for field in fields(result)] == [
+  assert {field.name for field in fields(result)} == {
+    "signed_in_person",
+    "sign_in_method",
+    "signed_in_at",
     "user_id",
     "channel",
     "auth_config",
@@ -155,7 +158,8 @@ def test_resolver_result_dataclass_and_credentials_resolver_async_contract() -> 
     "enrolled_user_key_providers",
     "unavailable_user_key_providers",
     "unknown_model_entitled_capabilities",
-  ]
+  }
+  assert result.signed_in_person is False
   assert result.user_id == "alice"
   assert result.channel == "excel"
   assert result.credential_principal == "service"

@@ -24,6 +24,7 @@ from agent_gateway.server_chat_helpers import (  # noqa: E402
   quiesce_research_file_sessions,
 )
 from agent_gateway.session import GatewaySession, SessionStream  # noqa: E402
+from agent_gateway.session import SlotReservedOutcome
 from agent_gateway.task_registry import TaskRegistry, TaskState  # noqa: E402
 
 
@@ -57,12 +58,16 @@ def _session(
     user_id=user_id,
     risk_user_id=risk_user_id,
   )
-  session.stream_active = True
-  session.active_turn = SessionStream(
-    event_log=EventLog(),
-    runner_task=parent_task,
-    research_file_id=research_file_id,
-    runtime_owner=runtime_owner,
+  res = session.reserve_turn("chat")
+  assert isinstance(res, SlotReservedOutcome)
+  session.attach_turn(
+    res.claim,
+    SessionStream(
+      event_log=EventLog(),
+      runner_task=parent_task,
+      research_file_id=research_file_id,
+      runtime_owner=runtime_owner,
+    ),
   )
   return session
 

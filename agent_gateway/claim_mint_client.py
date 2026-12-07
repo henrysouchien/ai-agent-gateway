@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import ssl
+
 import httpx2
 from hank_contracts.agent_api import AGENT_API_CLAIM_AUDIENCE, AGENT_API_CLAIM_ENV_VARS
+
+from .gateway_address import gateway_tls_verify
 
 
 class GatewayClaimMintError(RuntimeError):
@@ -81,6 +85,14 @@ def _request_claim_sync(
   return _claim_environment(payload, status_code=response.status_code)
 
 
+def _tls_verify(base_url: str) -> bool | ssl.SSLContext:
+  try:
+    return gateway_tls_verify(base_url)
+  except OSError:
+    # The configured CA file is missing or is not a certificate.
+    raise GatewayClaimMintError("gateway claim mint TLS trust could not be loaded") from None
+
+
 def mint_gateway_user_claim_sync(
   *,
   base_url: str,
@@ -93,7 +105,9 @@ def mint_gateway_user_claim_sync(
   url = f"{base_url.rstrip('/')}/api/claims/mint"
   if client is not None:
     return _request_claim_sync(client, url=url, api_key=api_key)
-  with httpx2.Client(timeout=None, follow_redirects=False) as owned_client:
+  with httpx2.Client(
+    timeout=None, follow_redirects=False, verify=_tls_verify(base_url),
+  ) as owned_client:
     return _request_claim_sync(owned_client, url=url, api_key=api_key)
 
 
@@ -109,5 +123,7 @@ async def mint_gateway_user_claim(
   url = f"{base_url.rstrip('/')}/api/claims/mint"
   if client is not None:
     return await _request_claim(client, url=url, api_key=api_key)
-  async with httpx2.AsyncClient(timeout=None, follow_redirects=False) as owned_client:
+  async with httpx2.AsyncClient(
+    timeout=None, follow_redirects=False, verify=_tls_verify(base_url),
+  ) as owned_client:
     return await _request_claim(owned_client, url=url, api_key=api_key)

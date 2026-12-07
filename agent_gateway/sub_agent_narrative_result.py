@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Awaitable, Literal, Protocol, runtime_checkable
 
 from agent_workflow_contracts import (
@@ -30,6 +31,7 @@ from .sub_agent_result_contract import (
   canonical_projection,
   report_contract_ref,
 )
+from .tool_result_spill import SpillSink
 from .sub_agent_result_evidence import (
   SubAgentResultEvidence,
   collect_sub_agent_result_evidence,
@@ -38,8 +40,8 @@ from .sub_agent_result_evidence import (
 )
 from .sub_agent_skill_state import (
   accepted_declared_terminal_tool_result_value,
-  declared_context_doors_from_grant,
-  declared_terminal_doors_from_grant,
+  declared_context_doors,
+  declared_terminal_doors,
   latest_declared_door_refusal,
   latest_successful_declared_terminal_tool_result,
   terminal_result_doors,
@@ -400,6 +402,8 @@ def task_result_from_execution(
   prior_evidence: SubAgentResultEvidence | None = None,
   admitted_task: AdmittedTask | None = None,
   prior_terminal_tool_result: Mapping[str, Any] | None = None,
+  spill_sink: SpillSink | None = None,
+  spill_dir: str | Path | None = None,
 ) -> TaskResult:
   """Materialize a typed runtime result from the exact terminal message.
 
@@ -444,7 +448,7 @@ def task_result_from_execution(
     "runtime_error",
   }
   grant = admitted_task.tool_grant if admitted_task is not None else None
-  declared_doors = declared_terminal_doors_from_grant(grant)
+  declared_doors = declared_terminal_doors(admitted_task)
   result_doors = terminal_result_doors(admitted_task)
   validated_prior_terminal_tool_result = (
     accepted_declared_terminal_tool_result_value(
@@ -461,12 +465,20 @@ def task_result_from_execution(
     raise ValueError(
       "prior terminal tool result does not match admitted authority"
     )
+  door_refusal = latest_declared_door_refusal(
+    declared_doors | declared_context_doors(admitted_task),
+    event_list,
+  )
   terminal_tool_result = (
-    latest_successful_declared_terminal_tool_result(
-      event_list,
-      declared_terminal_doors=result_doors,
+    None
+    if door_refusal is not None
+    else (
+      latest_successful_declared_terminal_tool_result(
+        event_list,
+        declared_terminal_doors=result_doors,
+      )
+      or validated_prior_terminal_tool_result
     )
-    or validated_prior_terminal_tool_result
   )
   signals = (
     []
@@ -524,15 +536,11 @@ def task_result_from_execution(
   # outcome (``blocked``, below): the row records what the door answered, so
   # a consumer reading the settlement — the workflow scheduler's dependency
   # acceptance — does not read a refused door as a completed stage.
-  door_refusal = (
-    latest_declared_door_refusal(
-      declared_doors | declared_context_doors_from_grant(grant),
-      event_list,
-    )
-    if terminal_tool_result is None
-    else None
-  )
-  door_answer = terminal_tool_result if terminal_tool_result is not None else door_refusal
+  del spill_sink, spill_dir
+  door_answer = door_refusal if door_refusal is not None else terminal_tool_result
+  # Preserve the terminal door answer losslessly in the settled projection so
+  # workflow selectors and refusal readers always see the full door payload;
+  # bounding for the parent model's context window is owned by tool_result_compaction.
   runtime_projection = (
     canonical_projection(
       contract=report_contract_ref(

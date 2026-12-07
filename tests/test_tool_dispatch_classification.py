@@ -239,6 +239,25 @@ def test_explicit_semantic_error_argument_is_honored() -> None:
   )
 
 
+@pytest.mark.parametrize("offset", ["517", "429", "503"])
+def test_a_typed_invalid_input_refusal_is_settled_whatever_numbers_its_message_holds(offset) -> None:
+  # A corpus read past the end of a transcript: the owner types the refusal and
+  # names the valid window. Scope offsets start at 517, which read as a 5xx.
+  message = (
+    "char_start/char_end (57800-59700) are outside selected transcript scope: "
+    f"document offsets run {offset}-59298 (document is 59298 characters)."
+  )
+  result = {"status": "error", "error_type": "invalid_input", "error": message, "reason": "offset_out_of_range"}
+  semantic_error = {
+    "code": "tool_status_error", "sub_code": "invalid_input", "message": message, "status": "error",
+  }
+
+  outcome = classify_tool_outcome(_entry(), result, None, semantic_error)
+
+  assert outcome == "error_semantic"
+  assert outcome not in RETRYABLE_OUTCOMES
+
+
 # --- the exit gate: a fabricated 429 vendor payload ------------------------
 
 
@@ -691,6 +710,7 @@ def test_declaration_lookup_requires_explicit_exact_route() -> None:
   ("not_found", "integrity_refusal", "type", "error"),
   ("integrity_refusal", "integrity_refusal", "type", "error"),
   ("confirmation_required", "confirmation_required", "type", "error"),
+  ("not_permitted", "not_permitted", "type", "error"),
   ("needs_decision", "needs_decision", "type", "error"),
   ("upstream_failure", "upstream_failure", "type", "error"),
   ("timeout", "timeout", "type", "error"),
@@ -721,19 +741,20 @@ _ERROR_CODE_FAMILIES = [
   ("tool_timeout", "timeout"), ("provider_timeout_error", "timeout"),
   ("cancelled", "interrupted"), ("interrupted", "interrupted"),
   ("invalid_period", "bad_input"), ("validation_error", "bad_input"),
+  ("arguments_do_not_fit", "bad_input"),
   ("bad_input", "bad_input"), ("workflow_invalid_input", "bad_input"),
   ("not_found", "integrity_refusal"), ("permission_denied", "integrity_refusal"),
   ("unknown_tool", "integrity_refusal"), ("artifact_not_found", "integrity_refusal"),
   ("spill_unavailable", "bad_input"), ("spill_access_denied", "integrity_refusal"),
-  ("role_policy_denied", "confirmation_required"), ("approval_denied", "confirmation_required"),
-  ("user_denied", "confirmation_required"), ("needs_decision", "needs_decision"),
+  ("role_policy_denied", "not_permitted"), ("approval_denied", "not_permitted"),
+  ("user_denied", "not_permitted"), ("needs_decision", "needs_decision"),
   ("transport_error", "upstream_failure"), ("rate_limited", "upstream_failure"),
   ("unclassified", "operational_failure"),
 ]
 # `code` and `sub_code` are read through the same list in the owner: every code is
 # pinned on `code`, and `sub_code` carries one code of each family.
 _SUB_CODE_REPRESENTATIVES = frozenset({
-  "tool_timeout", "cancelled", "invalid_period", "not_found", "role_policy_denied",
+  "tool_timeout", "cancelled", "invalid_period", "arguments_do_not_fit", "not_found", "role_policy_denied",
   "needs_decision", "transport_error", "rate_limited", "unclassified",
 })
 
@@ -747,12 +768,127 @@ def test_error_code_family(code, expected, key):
   assert classify_tool_error_type({key: code.upper()}) == expected
 
 
+# An `error_type` that is not a declared family is a code (a REST code relayed by an
+# MCP) and is sorted by the same code rules as `code`/`sub_code`: every family's code,
+# and the `invalid_*` prefix at each payload location the owner reads.
+@pytest.mark.parametrize("code, expected, location", [
+  *((code, expected, "error") for code, expected in _ERROR_CODE_FAMILIES),
+  *(("invalid_period", "bad_input", location)
+    for location in ("data", "nested", "result", "semantic")),
+])
+def test_error_type_is_read_as_a_failure_code(code, expected, location):
+  typed = {"error_type": code.upper()}
+  error, result, semantic = None, None, None
+  if location == "error":
+    error = typed
+  elif location == "data":
+    error = {"code": "mcp_tool_error", "data": typed}
+  elif location == "nested":
+    result = {"status": "error", "error": typed}
+  elif location == "result":
+    result = {"status": "error", **typed}
+  else:
+    semantic = typed
+  assert classify_tool_error_type(error, result, semantic) == expected
+  if location == "error":
+    assert classify_tool_error_type(error) == classify_tool_error_type({"code": code.upper()})
+    # A malformed (non-string) `error_type` is still refused, not read as a code.
+    assert classify_tool_error_type({"error_type": 400, "code": code.upper()}) == "operational_failure"
+
+
+# The transport, rate-limit, timeout and cancellation families are settled by the
+# outcome fall-through, not the family table; an MCP relaying a REST failure sends
+# its own `code` beside the REST `error_type`, so `error_type` is read there wherever
+# `code` is, including when `code` is present.
+@pytest.mark.parametrize("error_type, outcome, family", [
+  ("rate_limited", "error_rate_limited", "upstream_failure"),
+  ("transport_error", "error_transport", "upstream_failure"),
+  ("connection_error", "error_transport", "upstream_failure"),
+  ("tool_timeout", "error_timeout", "timeout"),
+  ("cancelled", "cancelled", "interrupted"),
+  ("role_policy_denied", "error_semantic", "not_permitted"),
+])
+def test_error_type_beside_an_mcp_code_settles_the_outcome(error_type, outcome, family):
+  relayed = {"code": "mcp_tool_error", "error_type": error_type.upper(), "message": "boom"}
+  assert classify_tool_outcome(_entry(), None, relayed) == outcome
+  assert classify_tool_outcome(_entry(), None, relayed) == classify_tool_outcome(
+    _entry(), None, {"code": error_type, "message": "boom"},
+  )
+  assert classify_tool_error_type(relayed) == family
+  # The same `error_type` alone (no `code`) settles the same outcome.
+  assert classify_tool_outcome(_entry(), None, {"error_type": error_type}) == outcome
+
+
+def test_error_type_rate_limit_beside_code_is_retried_only_for_reads():
+  read_entry = _entry(effect="read", idempotent=True)
+  relayed = {"code": "mcp_tool_error", "error_type": "rate_limited", "message": "slow down"}
+  outcome = classify_tool_outcome(read_entry, None, relayed)
+  assert outcome in RETRYABLE_OUTCOMES
+  assert retry_decision(read_entry, outcome, 1) == "retry"
+  assert retry_decision(_entry(effect="write"), outcome, 1) == "settle"
+
+
+def test_family_rows_rank_by_row_not_by_key():
+  # Rows are read in order across every key: a `bad_input` code under `error_type`
+  # outranks a not-found code under `code`, exactly as it would under `sub_code`.
+  assert classify_tool_error_type({"code": "portfolio_not_found", "error_type": "invalid_period"}) == "bad_input"
+  assert classify_tool_error_type({"code": "portfolio_not_found", "sub_code": "invalid_period"}) == "bad_input"
+  assert classify_tool_error_type({"code": "invalid_period", "error_type": "portfolio_not_found"}) == "bad_input"
+
+
+def test_domain_data_type_never_overrides_error_family_and_padded_or_empty_types_behave_cleanly():
+  # Domain `data.type` (e.g. Risk holding `{"type": "equity"}`) is not an error family.
+  risk_not_found = {
+    "status": "error",
+    "error": {"code": "not_found", "message": "Holding missing", "data": {"type": "equity"}},
+  }
+  assert classify_tool_error_type(None, risk_not_found, classify_semantic_tool_error(risk_not_found)) == "integrity_refusal"
+  assert classify_tool_error_type({"code": "not_found", "data": {"type": "equity"}}) == "integrity_refusal"
+  # Padded vocabulary word maps cleanly; empty/whitespace fails closed; timeout-only settles as error_timeout.
+  assert classify_tool_error_type({"type": " bad_input "}) == "bad_input"
+  assert classify_tool_error_type({"type": "", "code": "invalid_period"}) == "operational_failure"
+  assert classify_tool_error_type({"type": "  ", "code": "tool_timeout"}) == "operational_failure"
+  nested = {"status": "error", "error": {"type": "upstream_failure", "message": "Provider failed", "data": {"type": ""}}}
+  assert classify_tool_error_type(None, nested, classify_semantic_tool_error(nested)) == "upstream_failure"
+  timeout_only = {"status": "error", "error": {"type": "timeout", "message": "Timed out"}}
+  assert classify_tool_outcome(None, timeout_only, None, classify_semantic_tool_error(timeout_only)) == "error_timeout"
 def test_fastmcp_validation_message_and_type_precedence():
   assert classify_tool_error_type({"code": "mcp_tool_error", "message": "1 validation error"}) == "bad_input"
   assert classify_tool_error_type({"type": "upstream_failure", "error_type": "bad_input"}) == "upstream_failure"
   assert classify_tool_error_type(None) == "operational_failure"
   assert classify_tool_error_type(None, {"status": "error", "error": {"data": {"code": "invalid_period"}}}) == "bad_input"
 
+
+def test_unavailable_transaction_provider_is_an_upstream_failure_never_retried():
+  # The owner's message names the 503 its REST route returned. Text matching
+  # reads that as transport; the typed refusal is settled and is not retried.
+  result = {
+    "status": "unavailable",
+    "error_type": "transaction_provider_unavailable",
+    "message": "503 Service Unavailable — provider cooldown",
+  }
+  semantic = classify_semantic_tool_error(result)
+  assert semantic is not None
+  assert "503 Service Unavailable — provider cooldown" in semantic["message"]
+  assert classify_tool_error_type(None, result, semantic) == "upstream_failure"
+  outcome = classify_tool_outcome(_entry(effect="read", idempotent=True), result, None, semantic)
+  assert outcome == "error_semantic"
+  assert outcome not in RETRYABLE_OUTCOMES
+
+  # Relayed dispatcher error shape (`code` / `error_type` instead of `sub_code`)
+  # settles the same way and is never retried.
+  relayed_error = {
+    "code": "mcp_tool_error",
+    "error_type": "transaction_provider_unavailable",
+    "message": "503 Service Unavailable — provider cooldown",
+  }
+  assert classify_tool_error_type(relayed_error) == "upstream_failure"
+  assert classify_tool_outcome(_entry(effect="read", idempotent=True), None, relayed_error) == "error_semantic"
+  direct_code_error = {
+    "code": "transaction_provider_unavailable",
+    "message": "429 Too Many Requests — overloaded",
+  }
+  assert classify_tool_outcome(_entry(effect="read", idempotent=True), None, direct_code_error) == "error_semantic"
 
 def test_producer_validation_error_flag_is_a_caller_refusal():
   refusal = {
@@ -767,6 +903,104 @@ def test_producer_validation_error_flag_is_a_caller_refusal():
   assert classify_tool_error_type(
     None, {key: value for key, value in refusal.items() if key != "validation_error"}, semantic,
   ) == "operational_failure"
-  # Declared families and transport/timeout settlements still win over the flag.
+  # Declared families and named timeout codes still win over the flag.
   assert classify_tool_error_type(None, {**refusal, "error_type": "upstream_failure"}, semantic) == "upstream_failure"
   assert classify_tool_error_type(None, {**refusal, "code": "tool_timeout"}, semantic) == "timeout"
+
+
+@pytest.mark.parametrize(
+  ("code", "family"),
+  [
+    ("research_file_not_found", "integrity_refusal"),
+    ("permission_denied", "integrity_refusal"),
+    ("role_policy_denied", "not_permitted"),
+    ("operation_unavailable", "not_permitted"),
+    ("needs_decision", "needs_decision"),
+  ],
+)
+def test_producer_validation_error_flag_never_outranks_a_named_family(code, family):
+  # The Risk research adapter flags every typed 4xx, a typed 404 included; the code
+  # still names the family and the flag classifies only an otherwise unknown failure.
+  refusal = {
+    "status": "error",
+    "error": "refused",
+    "validation_error": True,
+    "error_type": code,
+  }
+  semantic = {"code": "tool_status_error", "sub_code": code}
+  assert classify_tool_error_type(None, refusal, semantic) == family
+
+
+@pytest.mark.parametrize(
+  "alias",
+  ["10-K p. 512", "note 429", "segment timed out"],
+)
+def test_producer_validation_error_flag_outranks_a_guess_from_its_message_text(alias):
+  # The refusal's text interpolates caller-supplied aliases; a number or word in it
+  # that reads like a status or timeout never turns a flagged refusal into an outage.
+  message = f"unverified_citation: register_sources did not register {alias}"
+  refusal = {
+    "status": "error",
+    "error": message,
+    "validation_error": True,
+    "error_type": "fms_invalid_judgment",
+  }
+  semantic = {"code": "tool_status_error", "sub_code": "fms_invalid_judgment", "message": message}
+  assert classify_tool_error_type(None, refusal, semantic) == "bad_input"
+
+
+def test_spill_unavailable_splits_caller_bad_ref_from_owner_operational_failure():
+  # Caller-bad-ref (missing/expired/changed/no-job) classifies as bad_input,
+  # whether typed by tool_result_spill or untyped; owner I/O/integrity/size
+  # faults declare type=operational_failure and classify as operational_failure.
+  assert classify_tool_error_type({"code": "spill_unavailable", "message": "spill is missing or expired"}) == "bad_input"
+  assert classify_tool_error_type({"code": "spill_unavailable", "type": "bad_input", "message": "spill is missing or expired"}) == "bad_input"
+  assert classify_tool_error_type({"code": "spill_unavailable", "type": "operational_failure", "message": "spill is unavailable"}) == "operational_failure"
+  assert classify_tool_error_type({"code": "spill_access_denied", "type": "integrity_refusal", "message": "spill member is not admitted"}) == "integrity_refusal"
+
+
+@pytest.mark.parametrize("container", ["rows", "lines"])
+def test_financial_read_identity_uses_each_cells_document_not_range_filing(container):
+  result = {
+    "filing": {"accession": "0001591698-26-000099"},
+    "columns": [{"accession": "0001591698-26-000037", "fiscal_period": "9M FY2026"}, {"accession": None}],
+    container: [{"handle": "a:Revenue|a:Axis=a:Member", "cells": [{"fact_id": "f-1"}, {"fact_id": "f-2"}]}],
+  }
+  identities = read_source_identities({"kind": "financial_read_cells"}, result)
+  assert [identity["document_id"] for identity in identities] == ["edgar:0001591698-26-000037"]
+  assert read_source_identities({"kind": "financial_read_cells"}, {"matches": [{"handle": "unknown", "value": 1}]}) == ()
+
+
+def test_financial_read_derived_identity_uses_operand_documents():
+  result = {"lines": [{"cells": [{"derived": {"operands": [{"accession": "0001591698-26-000099", "fact_id": "fy"}, {"accession": "0001591698-26-000037", "fact_id": "9m"}]}}]}]}
+  identities = read_source_identities({"kind": "financial_read_cells"}, result)
+  assert [identity["document_id"] for identity in identities] == ["edgar:0001591698-26-000099", "edgar:0001591698-26-000037"]
+
+
+def _risk_listing_question() -> dict[str, Any]:
+  """Risk's reply for letters naming several listings (`providers.bare_symbol.ListingAsked`)."""
+  return {
+    "status": "error",
+    "error": "SHOP is listed on 2 markets. Which listing do you mean?",
+    "error_type": "asked",
+    "error_code": "listing_asked",
+    "listing_questions": [{
+      "given": "SHOP", "question": "SHOP is listed on 2 markets. Which listing do you mean?",
+      "candidates": [
+        {"symbol": "SHOP", "market": "XNYS", "answer_as": "SHOP@XNYS"},
+        {"symbol": "SHOP.TO", "market": "XTSE", "answer_as": "SHOP@XTSE"},
+      ],
+    }],
+  }
+
+
+def test_risk_listing_question_is_bad_input_not_an_operational_failure():
+  reply = _risk_listing_question()
+  semantic = {"code": "tool_status_error", "sub_code": "asked"}
+  assert classify_tool_error_type(None, reply, semantic) == "bad_input"
+  assert classify_tool_error_type(None, reply) == "bad_input"
+  # An ordinary untyped owner failure is unchanged.
+  failure = {"status": "error", "error": "Risk could not compute this.", "error_code": "tool_failed_unexpectedly"}
+  assert classify_tool_error_type(
+    None, failure, {"code": "tool_status_error", "sub_code": "tool_failed_unexpectedly"},
+  ) == "operational_failure"

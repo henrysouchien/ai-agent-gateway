@@ -43,9 +43,19 @@ async def test_reference_resolution_and_receipt_consumption_are_exact_and_idempo
   )
 
   resolved = await store.resolve_raw_patch_authorization_reference(
-    encode_reference(request.tool_call_id)
+    encode_reference(request.approval_id), owner_user_id="alice",
   )
   assert resolved == request
+  # Another user's reference to it resolves to nothing.
+  assert await store.resolve_raw_patch_authorization_reference(
+    encode_reference(request.approval_id), owner_user_id="bob",
+  ) is None
+  # A raw approval id, or a reference naming the provider's tool call id, is no reference.
+  for not_a_reference in (request.approval_id, f"approval-ref:v1:{request.tool_call_id}"):
+    with pytest.raises(RawPatchAuthorizationError, match="malformed"):
+      await store.resolve_raw_patch_authorization_reference(
+        not_a_reference, owner_user_id="alice",
+      )
 
   bound, bound_created = await store.bind_raw_patch_prepared_authorization(
     approval_id=request.approval_id,
@@ -88,7 +98,7 @@ async def test_raw_patch_approval_and_prepared_bytes_are_created_atomically(
   assert await store.get(request.approval_id) is None
   assert (
     await store.resolve_raw_patch_authorization_reference(
-      encode_reference(request.tool_call_id)
+      encode_reference(request.approval_id), owner_user_id="alice",
     )
     is None
   )

@@ -1,5 +1,8 @@
 from agent_gateway.registry_scope import RegistryScope
 from gateway_test_support.run_context_test_support import run_context_for_test
+from functools import partial
+from agent.autonomous.launch_admission import answer_tool_question
+from api.product_tool_registration import product_tool_registration_composition
 # ruff: noqa: E402
 
 from gateway_test_support.autonomous_launch_test_support import TEST_CAPABILITY_BIND
@@ -135,6 +138,7 @@ class _StubRunner:
   def __init__(self) -> None:
     self._full_session_id = "session-cross-provider"
     self._agent_session_log = object()
+    self._dispatcher = _make_dispatcher()
     self.calls: list[dict[str, Any]] = []
     self.durable_events: list[dict[str, Any]] = []
 
@@ -175,7 +179,7 @@ def _make_dispatcher(
     event_log=event_log or EventLog(),
     session_id="sess-parent",
     get_tool_definitions=get_tool_definitions,
-    run_context=run_context_for_test(registry_scope=RegistryScope('run', 'test-run', '/tmp/test-store')),
+    run_context=run_context_for_test(profile_name="analyst", registry_scope=RegistryScope('run', 'test-run', '/tmp/test-store')),
   )
 
 
@@ -218,6 +222,7 @@ def test_run_agent_rejects_raw_provider_and_model_selection_before_spawn() -> No
   resolver = stub_capability_execution_resolver()
   handler = make_run_agent_handler(
     [runner],
+    tool_answerer=partial(answer_tool_question, catalog=product_tool_registration_composition().catalog, claim_signing_authority=None, storage_root=None, commercial_work_start=None),
     parent_session=OWNER_GATEWAY_SESSION,
     skill_loader=None,
     mcp_client=_NullMcpClient(),
@@ -250,6 +255,7 @@ def test_run_agent_rejects_provider_only_before_resolver_or_spawn() -> None:
   resolver = stub_capability_execution_resolver()
   handler = make_run_agent_handler(
     [runner],
+    tool_answerer=partial(answer_tool_question, catalog=product_tool_registration_composition().catalog, claim_signing_authority=None, storage_root=None, commercial_work_start=None),
     skill_loader=None,
     mcp_client=_NullMcpClient(),
     local_tool_handlers={},
@@ -276,6 +282,7 @@ def test_run_agent_rejects_bare_upstream_model() -> None:
   resolver = stub_capability_execution_resolver()
   handler = make_run_agent_handler(
     [runner],
+    tool_answerer=partial(answer_tool_question, catalog=product_tool_registration_composition().catalog, claim_signing_authority=None, storage_root=None, commercial_work_start=None),
     skill_loader=None,
     mcp_client=_NullMcpClient(),
     local_tool_handlers={},
@@ -328,6 +335,7 @@ def test_run_agent_rejects_legacy_skill_and_task_selectors(tmp_path: Path) -> No
   resolver = stub_capability_execution_resolver()
   handler = make_run_agent_handler(
     [runner],
+    tool_answerer=partial(answer_tool_question, catalog=product_tool_registration_composition().catalog, claim_signing_authority=None, storage_root=None, commercial_work_start=None),
     skill_loader=SkillLoader(skills_dir),
     mcp_client=_NullMcpClient(),
     local_tool_handlers={},

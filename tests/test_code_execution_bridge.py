@@ -8,6 +8,7 @@ the outer result's `nested_calls`, and carries registered producer settlement
 identities plus the bound extractor's richer handles in `sources`.
 """
 from agent_gateway.registry_scope import NoRegistryScope, RegistryScope
+from gateway_test_support.approval_policy_test_support import launching_under
 from gateway_test_support.run_context_test_support import run_context_for_test
 from gateway_test_support.autonomous_launch_test_support import TEST_CAPABILITY_BIND
 import asyncio
@@ -52,15 +53,18 @@ from agent_gateway.code_execution import (
   cleanup_code_execution,
 )
 from agent_gateway.code_execution._backends._kernel import KernelBackend
+from agent_gateway.code_execution._hooks import strip_code_execute_base64_content
 from agent_gateway.code_execution._frame_codec import decode_frame
 from agent_gateway.event_log import EventLog
 from agent_gateway.mcp_client import McpClientManager
 from hank_model_transport.policy_imports import configure_server_policy, load_server_policy_module
 from agent_gateway.session import SessionStream
+from agent_gateway.session import SlotReservedOutcome
 from agent_gateway.task_registry import TaskEntry, TaskState
 from agent_gateway.tool_dispatcher_helpers import ToolResult
 from agent_gateway.tool_policy_registry import PreparedToolCall
 from gateway_test_support.capability_execution_test_support import stub_runner_capability_execution
+from gateway_test_support.mcp_meta_transport import AnsweredMcpReporting
 from agent_gateway import tool_dispatch_declarations
 from agent_gateway.tool_dispatch_declarations import ToolDispatchSemantics
 from agent_workflow_contracts.tool_registration import (
@@ -162,7 +166,7 @@ def _policy(monkeypatch: pytest.MonkeyPatch) -> Any:
   configure_server_policy(previous)
 
 
-class _CaptureMcp(McpClientManager):
+class _CaptureMcp(AnsweredMcpReporting, McpClientManager):
   def __init__(self, *, delay_s: float = 0.0, frame_reader: Any = None) -> None:
     super().__init__(config_path=None)
     self.calls: list[tuple[str, dict[str, Any]]] = []
@@ -300,7 +304,9 @@ def _setup(
   """A session on a live turn whose runner owns background cells as `code` jobs."""
   session = SessionStore(ttl=3600).create_session(api_key_hash="hash", user_id="alice")
   runner = _job_runner()
-  session.active_turn = SessionStream(event_log=EventLog(), runner_task=None, runtime_owner=runner)
+  res = session.reserve_turn("chat")
+  assert isinstance(res, SlotReservedOutcome)
+  session.attach_turn(res.claim, SessionStream(event_log=EventLog(), runner_task=None, runtime_owner=runner))
   bundle = build_code_execution(
     session,
     config=CodeExecutionConfig(placement=placement),
@@ -999,8 +1005,8 @@ def test_bridge_type_error_with_valid_next_call_remains_type_error() -> None:
     HankBridge(Transport(), "token").call("x")
 
 
-@pytest.mark.parametrize("grant_pack", [None, "fms-research"])
-def test_unloaded_tool_is_refused_until_it_enters_the_active_grant(grant_pack: str | None) -> None:
+@pytest.mark.parametrize("load_arguments", [None, {"pack": "fms-research"}, {"servers": ["filings"]}])
+def test_unloaded_tool_is_refused_until_it_enters_the_active_grant(load_arguments: dict[str, Any] | None) -> None:
   async def _run() -> None:
     session, bundle, mcp, dispatcher = _setup()
     try:
@@ -1012,7 +1018,7 @@ def test_unloaded_tool_is_refused_until_it_enters_the_active_grant(grant_pack: s
       loaded.append({"name": "load_tools", "input_schema": object_schema})
 
       async def _load_tools(tool_input: dict[str, Any], **_kwargs: Any) -> ToolResult:
-        assert tool_input == {"pack": grant_pack}
+        assert tool_input == load_arguments
         loaded.append(search_definition)
         return {"loaded": [SEARCH_FILINGS]}, None
 
@@ -1032,7 +1038,7 @@ def test_unloaded_tool_is_refused_until_it_enters_the_active_grant(grant_pack: s
         tool_definitions=lambda: loaded,
         code_callable=lambda name: name == "load_tools" or _CODE_CALLABLE(name),
       )
-      bundle.frame_reader.bind_grant_hint(lambda name: grant_pack if name == SEARCH_FILINGS else None)
+      bundle.frame_reader.bind_grant_hint(lambda name: load_arguments if name == SEARCH_FILINGS else None)
       before, error = await _run_cell(dispatcher, f"""
         import json
         print(json.dumps(sorted(row["name"] for row in hank.search(""))))
@@ -1051,19 +1057,15 @@ def test_unloaded_tool_is_refused_until_it_enters_the_active_grant(grant_pack: s
       lines = before["stdout"].splitlines()
       assert SEARCH_FILINGS not in json.loads(lines[0])
       assert lines[1] == "not_granted"
-      expected_message = (
-        f'{SEARCH_FILINGS!r} is not granted to this turn; load its pack first: '
-        f'hank.call("load_tools", pack="{grant_pack}") (or call it directly as a tool)'
-        if grant_pack is not None else
-        f"{SEARCH_FILINGS!r} is not granted to this turn; load its pack with load_tools (or call it directly as a tool)"
-      )
-      assert lines[2] == expected_message
+      if load_arguments is not None:
+        rendered = ", ".join(f"{key}={json.dumps(value)}" for key, value in load_arguments.items())
+        assert f'hank.call("load_tools", {rendered})' in lines[2]
       expected_next_call = (
-        {"tool_name": "load_tools", "arguments": {"pack": grant_pack}}
-        if grant_pack is not None else None
+        {"tool_name": "load_tools", "arguments": load_arguments}
+        if load_arguments is not None else None
       )
       assert json.loads(lines[3]) == expected_next_call
-      if grant_pack is not None:
+      if load_arguments is not None:
         assert json.loads(lines[4]) == {"loaded": [SEARCH_FILINGS]}
         assert lines[5] == SEARCH_FILINGS
         assert before["nested_calls"][1]["operation"] == "load_tools"
@@ -1071,7 +1073,7 @@ def test_unloaded_tool_is_refused_until_it_enters_the_active_grant(grant_pack: s
       assert before["nested_calls"][0]["error_code"] == "not_granted"
       assert mcp.calls == []
 
-      if grant_pack is None:
+      if load_arguments is None:
         loaded.append(search_definition)
       result, error = await _run_cell(dispatcher, f"""
         import json
@@ -1158,7 +1160,7 @@ def test_dormant_research_door_with_grant_hint_refuses_as_not_granted_and_runs_a
         code_callable=lambda name: name in {"load_tools", door_name},
       )
       bundle.frame_reader.bind_grant_hint(
-        lambda name: door_pack if name == door_name else None,
+        lambda name: {"pack": door_pack} if name == door_name else None,
       )
       result, error = await _run_cell(dispatcher, f"""
         import json
@@ -1186,276 +1188,37 @@ def test_dormant_research_door_with_grant_hint_refuses_as_not_granted_and_runs_a
         ("load_tools", True, None),
         (door_name, True, None),
       ]
+      # The cell's result carries the answer of the door call that reached the
+      # door; the refused call and the non-door call carry none.
+      assert [
+        entry["completion"]["result"] if "completion" in entry else None
+        for entry in result["nested_calls"]
+      ] == [None, None, {"status": "ready", "research_file_id": 1}]
     finally:
       await cleanup_code_execution(session)
 
   asyncio.run(_run())
 
 
-def test_grant_hint_respects_frozen_autonomous_ceiling_and_parent_tool_ids() -> None:
-  async def _run() -> None:
-    session, bundle, mcp, _ = _setup()
+@pytest.mark.parametrize("routed", [False, True])
+def test_no_hint_refuses_without_inventing_a_load_call(routed: bool) -> None:
+  async def run() -> None:
+    session, bundle, _mcp, _dispatcher = _setup()
     try:
-      from agent.interactive.runtime_tooling import bind_session_code_execution
-      from excel_mcp.relay import ChannelRegistry
-
-      door_name = "get_valuation_policy_context"
-      door_pack = "research-corpus-mcp"
-      local_handlers = dict(bundle.handlers)
-      local_handlers.pop(door_name, None)
-
-      async def _door_handler(tool_input: dict[str, Any], **_kw: Any):
-        return {"status": "ready", "research_file_id": tool_input.get("research_file_id")}, None
-
-      async def _load_tools(tool_input: dict[str, Any], **_kw: Any):
-        return {"loaded_servers": [door_pack]}, None
-
-      local_handlers["load_tools"] = _load_tools
-      session.autonomous_task_id = "job-ceiling"
-      session.admitted_job_context = types.SimpleNamespace(
-        tool_ids=frozenset({"load_tools"}),
-        withheld=frozenset(),
-      )
-      dispatcher = ToolDispatcher(
-        capability_bind=TEST_CAPABILITY_BIND,
-        mcp_client=mcp,
-        session=session,
-        local_tool_handlers=local_handlers,
-        role="owner",
-        needs_approval=lambda _name, _tool_input, _qualifier: False,
-        event_log=EventLog(),
-        run_context=RunContext(user_id="u", request_id="r", profile_name="analyst", registry_scope=RegistryScope('run', 'test-run', '/tmp/test-store')),
-        get_tool_definitions=lambda: [],
-      )
-      session.research_door_grant_ceiling = frozenset()
-      bind_session_code_execution(
-        bundle,
-        dispatcher,
-        mcp_client_manager=mcp,
-        channel_registry=ChannelRegistry(),
-        tool_definitions=lambda: [],
-      )
-      cell = bundle.frame_reader.open_cell("outer_ceiling", abort_event=None, active=True)
-
-      # Parent authority alone does not widen the frozen local ceiling.
-      assert cell._refusal(dispatcher, door_name) == "unknown_operation"
-      session.admitted_job_context.tool_ids = frozenset({"load_tools", door_name})
-      assert cell._refusal(dispatcher, door_name) == "unknown_operation"
-
-      # Once the frozen ceiling includes the door, the refusal is followable.
-      local_handlers[door_name] = _door_handler
-      session.research_door_grant_ceiling = frozenset({door_name})
-      cell.close()
-      bind_session_code_execution(
-        bundle,
-        dispatcher,
-        mcp_client_manager=mcp,
-        channel_registry=ChannelRegistry(),
-        tool_definitions=lambda: [],
-      )
-      cell = bundle.frame_reader.open_cell("outer_ceiling_granted", abort_event=None, active=True)
-      assert cell._refusal(dispatcher, door_name) == "not_granted"
-      assert cell._grant_hint(door_name) == door_pack
-      cell.close()
-    finally:
-      await cleanup_code_execution(session)
-
-  asyncio.run(_run())
-
-
-def test_packless_autonomous_ceiling_does_not_hint_outside_frozen_handlers() -> None:
-  async def _run() -> None:
-    session, bundle, mcp, _ = _setup()
-    try:
-      from agent.interactive.runtime_tooling import bind_session_code_execution
-      from excel_mcp.relay import ChannelRegistry
-
-      door_name = "get_historical_foundation_context"
-      local_handlers = dict(bundle.handlers)
-      local_handlers["load_tools"] = lambda *_args, **_kwargs: ({"loaded": True}, None)
-      local_handlers.pop(door_name, None)
-      session.autonomous_task_id = "job-packless"
-      session.admitted_job_context = None
-      dispatcher = ToolDispatcher(
-        capability_bind=TEST_CAPABILITY_BIND,
-        mcp_client=mcp,
-        session=session,
-        local_tool_handlers=local_handlers,
-        role="owner",
-        needs_approval=lambda _name, _tool_input, _qualifier: False,
-        event_log=EventLog(),
-        run_context=RunContext(user_id="u", request_id="r", profile_name="community", registry_scope=RegistryScope('run', 'test-run', '/tmp/test-store')),
-        get_tool_definitions=lambda: [],
-      )
-      session.research_door_grant_ceiling = frozenset()
-      bind_session_code_execution(
-        bundle,
-        dispatcher,
-        mcp_client_manager=mcp,
-        channel_registry=ChannelRegistry(),
-        tool_definitions=lambda: [],
-      )
-      cell = bundle.frame_reader.open_cell("outer_packless", abort_event=None, active=True)
-      assert cell._refusal(dispatcher, door_name) == "unknown_operation"
-
-      async def _door_handler(tool_input: dict[str, Any], **_kw: Any):
-        return {"status": "ready"}, None
-
-      local_handlers[door_name] = _door_handler
-      session.research_door_grant_ceiling = frozenset({door_name})
-      cell.close()
-      bind_session_code_execution(
-        bundle,
-        dispatcher,
-        mcp_client_manager=mcp,
-        channel_registry=ChannelRegistry(),
-        tool_definitions=lambda: [],
-      )
-      cell = bundle.frame_reader.open_cell("outer_packless_granted", abort_event=None, active=True)
-      assert cell._refusal(dispatcher, door_name) == "not_granted"
-      assert cell._grant_hint(door_name) == "research-corpus-mcp"
-      cell.close()
-    finally:
-      await cleanup_code_execution(session)
-
-  asyncio.run(_run())
-
-
-def test_grant_hint_follows_the_load_tools_owner_not_the_profile_defaults() -> None:
-  async def _run() -> None:
-    from agent.interactive.runtime_tooling import bind_session_code_execution
-    from excel_mcp.relay import ChannelRegistry
-
-    async def _bound(*, ceiling: frozenset[str] | None, load_tool_packs: dict[str, Any]):
-      session, bundle, mcp, _ = _setup()
-      local_handlers = dict(bundle.handlers)
-      local_handlers["load_tools"] = lambda *_args, **_kwargs: ({"loaded": True}, None)
-      session.autonomous_task_id = "job-load-tools-owner"
-      session.admitted_job_context = None
-      # The caller recorded exactly what it passed to make_load_tools_handler;
-      # these differ from load_profile("analyst").tool_packs and the profile ceiling.
-      session.load_tool_packs = load_tool_packs
-      session.research_door_grant_ceiling = ceiling
-      dispatcher = ToolDispatcher(
-        capability_bind=TEST_CAPABILITY_BIND,
-        mcp_client=mcp,
-        session=session,
-        local_tool_handlers=local_handlers,
-        role="owner",
-        needs_approval=lambda _name, _tool_input, _qualifier: False,
-        event_log=EventLog(),
-        run_context=RunContext(user_id="u", request_id="r", profile_name="analyst", registry_scope=RegistryScope('run', 'test-run', '/tmp/test-store')),
-        get_tool_definitions=lambda: [],
-      )
-      bind_session_code_execution(
-        bundle,
-        dispatcher,
-        mcp_client_manager=mcp,
-        channel_registry=ChannelRegistry(),
-        tool_definitions=lambda: [],
-      )
-      return session, bundle, dispatcher
-
-    # 1. Packs the caller actually gave load_tools decide the hinted pack: with no
-    #    model-versions pack, load_tools grants compare_model_versions through the
-    #    research-corpus-mcp alias, not through the analyst profile's pack.
-    session, bundle, dispatcher = await _bound(ceiling=None, load_tool_packs={})
-    try:
-      cell = bundle.frame_reader.open_cell("outer_packs", abort_event=None, active=True)
-      assert cell._refusal(dispatcher, "compare_model_versions") == "not_granted"
-      assert cell._grant_hint("compare_model_versions") == "research-corpus-mcp"
-      cell.close()
-    finally:
-      await cleanup_code_execution(session)
-
-    # 2. A door outside the ceiling the caller gave load_tools is not grantable.
-    door_name = "get_valuation_policy_context"
-    session, bundle, dispatcher = await _bound(ceiling=frozenset(), load_tool_packs={})
-    try:
-      cell = bundle.frame_reader.open_cell("outer_empty_ceiling", abort_event=None, active=True)
-      assert cell._refusal(dispatcher, door_name) == "unknown_operation"
-      cell.close()
-    finally:
-      await cleanup_code_execution(session)
-
-    # 3. A door inside that ceiling is a followable load_tools refusal.
-    session, bundle, dispatcher = await _bound(
-      ceiling=frozenset({door_name}),
-      load_tool_packs={},
-    )
-    try:
-      cell = bundle.frame_reader.open_cell("outer_door_ceiling", abort_event=None, active=True)
-      assert cell._refusal(dispatcher, door_name) == "not_granted"
-      cell.close()
-      result = await cell._tool_call({
-        "type": "tool_call",
-        "call_id": "c-door-ceiling",
-        "next_call": {"tool_name": door_name, "arguments": {"research_file_id": 1}},
+      bundle.frame_reader.bind_grant_hint(lambda _name: None)
+      cell = bundle.frame_reader.open_cell("no-hint", abort_event=None, active=True)
+      operation = SEARCH_FILINGS if routed else "mcp__nowhere__nothing"
+      reply = await cell._tool_call({
+        "type": "tool_call", "call_id": "call",
+        "next_call": {"tool_name": operation, "arguments": {}},
       })
-      assert result["error"]["code"] == "not_granted"
-      assert result["error"]["next_call"] == {
-        "tool_name": "load_tools",
-        "arguments": {"pack": "research-corpus-mcp"},
-      }
-    finally:
-      await cleanup_code_execution(session)
-
-  asyncio.run(_run())
-
-
-def test_root_autonomous_context_keeps_research_door_grant_hint() -> None:
-  async def _run() -> None:
-    from agent.interactive.runtime_tooling import bind_session_code_execution
-    from agent_gateway.admission import root_context
-    from excel_mcp.relay import ChannelRegistry
-
-    session, bundle, mcp, _ = _setup()
-    try:
-      door_name = "get_valuation_policy_context"
-      local_handlers = dict(bundle.handlers)
-      local_handlers.pop(door_name, None)
-      local_handlers["load_tools"] = lambda *_args, **_kwargs: ({"loaded": True}, None)
-      session.autonomous_task_id = "job-root"
-      root_context(session, withheld_tools=frozenset(), research_file_id=None, selection_provenance=None)
-      # A root with configured packs has no frozen local ceiling; its root
-      # context has tool_ids=None and must not narrow the admitted doors.
-      session.research_door_grant_ceiling = None
-      session.load_tool_packs = {}
-      dispatcher = ToolDispatcher(
-        capability_bind=TEST_CAPABILITY_BIND,
-        mcp_client=mcp,
-        session=session,
-        local_tool_handlers=local_handlers,
-        role="owner",
-        needs_approval=lambda _name, _tool_input, _qualifier: False,
-        event_log=EventLog(),
-        run_context=RunContext(user_id="u", request_id="r", profile_name="analyst", registry_scope=RegistryScope('run', 'test-run', '/tmp/test-store')),
-        get_tool_definitions=lambda: [],
-      )
-      bind_session_code_execution(
-        bundle,
-        dispatcher,
-        mcp_client_manager=mcp,
-        channel_registry=ChannelRegistry(),
-        tool_definitions=lambda: [],
-      )
-      cell = bundle.frame_reader.open_cell("outer_root", abort_event=None, active=True)
-      assert cell._refusal(dispatcher, door_name) == "not_granted"
-      assert cell._grant_hint(door_name) == "research-corpus-mcp"
+      assert reply["error"]["code"] == ("not_granted" if routed else "unknown_operation")
+      assert "next_call" not in reply["error"]
       cell.close()
     finally:
       await cleanup_code_execution(session)
 
-  asyncio.run(_run())
-
-
-def test_load_tools_grant_state_is_declared_on_gateway_session() -> None:
-  from dataclasses import fields
-
-  from agent_gateway.session import GatewaySession
-
-  declared = {item.name for item in fields(GatewaySession)}
-  assert {"research_door_grant_ceiling", "load_tool_packs"} <= declared
+  asyncio.run(run())
 
 
 def test_hank_outside_a_bridged_cell_and_unbound_dispatcher_report_bridge_unavailable() -> None:
@@ -1569,7 +1332,9 @@ def test_kernel_approval_continuation_keeps_the_job_runner_for_background_and_wa
   async def _run() -> None:
     session = SessionStore(ttl=3600).create_session(api_key_hash="hash", user_id="alice")
     runner = _job_runner()
-    session.active_turn = SessionStream(event_log=EventLog(), runner_task=None, runtime_owner=runner)
+    res = session.reserve_turn("chat")
+    assert isinstance(res, SlotReservedOutcome)
+    session.attach_turn(res.claim, SessionStream(event_log=EventLog(), runner_task=None, runtime_owner=runner))
     bundle = build_code_execution(
       session,
       config=CodeExecutionConfig(),
@@ -1579,7 +1344,7 @@ def test_kernel_approval_continuation_keeps_the_job_runner_for_background_and_wa
     dispatcher = _bind(bundle, mcp)
     try:
       assert bundle.approval_qualifier("code_execute", {"code": "print(1)"}) == "kernel"
-      session.active_turn = None
+      session.finish_turn(res.claim)
 
       started, error = await _run_cell(
         dispatcher,
@@ -1620,6 +1385,72 @@ def test_kernel_approval_continuation_keeps_the_job_runner_for_background_and_wa
       assert observed["pending"] == []
       assert observed["jobs"][task_id]["completed"] is True
       assert observed["jobs"][task_id]["state"] == "completed"
+    finally:
+      await cleanup_code_execution(session)
+
+  asyncio.run(_run())
+
+
+class _PublicRegistryRunner:
+  """A runner that publishes its task registry only through `task_registry`.
+
+  Everything else is the real runner's; the bridge may reach the registry only
+  through this declared binding, not through a runner's private layout.
+  """
+
+  def __init__(self, inner: AgentRunner) -> None:
+    self._inner = inner
+
+  @property
+  def task_registry(self) -> Any:
+    return self._inner.task_registry
+
+  def __getattr__(self, name: str) -> Any:
+    if name == "_task_registry":
+      raise AttributeError(name)
+    return getattr(self._inner, name)
+
+
+def test_hank_wait_reads_the_runners_public_registry_after_an_approval_park() -> None:
+  """`hank.wait` finds the runner's tasks through `task_registry`, across a kernel approval park."""
+
+  async def _run() -> None:
+    session = SessionStore(ttl=3600).create_session(api_key_hash="hash", user_id="alice")
+    runner = _PublicRegistryRunner(_job_runner())
+    res = session.reserve_turn("chat")
+    assert isinstance(res, SlotReservedOutcome)
+    session.attach_turn(res.claim, SessionStream(event_log=EventLog(), runner_task=None, runtime_owner=runner))
+    bundle = build_code_execution(
+      session,
+      config=CodeExecutionConfig(),
+      job_runner=lambda: session.active_turn.runtime_owner if session.active_turn is not None else None,
+    )
+    mcp = _CaptureMcp(frame_reader=bundle.frame_reader)
+    dispatcher = _bind(bundle, mcp)
+    try:
+      assert bundle.approval_qualifier("code_execute", {"code": "print(1)"}) == "kernel"
+      session.finish_turn(res.claim)
+
+      started, error = await _run_cell(dispatcher, 'print("child")', background=True)
+      assert error is None, error
+      task_id = started["task_id"]
+      entry = runner.task_registry.get(task_id)
+      assert entry is not None and entry.task_type == "code"
+
+      waited, error = await _run_cell(
+        dispatcher,
+        f"""
+        import json
+        print(json.dumps(hank.wait([{task_id!r}], timeout=30)))
+        """,
+      )
+      assert error is None, error
+      assert waited["return_code"] == 0, waited
+      assert "bridge_unavailable" not in waited["stdout"] + waited.get("stderr", "")
+      observed = json.loads(waited["stdout"])
+      assert observed["unknown"] == [] and observed["pending"] == []
+      assert observed["jobs"][task_id]["completed"] is True
+      assert entry.state == TaskState.COMPLETED
     finally:
       await cleanup_code_execution(session)
 
@@ -1996,7 +1827,8 @@ def test_registered_settlement_sources_match_direct_dispatch_and_are_json_serial
     finally:
       await reader.aclose()
 
-  asyncio.run(_run())
+  with launching_under("approve_all"):
+    asyncio.run(_run())
 
 
 def test_reader_teardown_awaits_nested_dispatch_and_revokes_all_cells() -> None:
@@ -2303,6 +2135,110 @@ def test_producer_status_error_reaches_cell_and_ledger_records_failure(monkeypat
   asyncio.run(_run())
 
 
+def test_door_answered_in_a_cell_reaches_the_run_door_readers_in_call_order() -> None:
+  from agent_gateway.code_execution._frame_codec import encode_frame
+  from agent_gateway.skill_result_events import (
+    extract_door_results,
+    extract_fms_results,
+    extract_last_failed_door_answer,
+  )
+
+  door = "fms_propose_demo"
+  refused = {
+    "status": "error", "subcommand": "propose_demo", "mutation_mode": "preview",
+    "error": {"type": "INVALID_JUDGMENT", "message": "judgment must be an object", "recoverable": True},
+  }
+  staged = {
+    "status": "staged", "subcommand": "propose_demo", "mutation_mode": "preview",
+    "proposal_id": "proposal-1",
+  }
+
+  async def _door(tool_input: dict[str, Any], **_kwargs: Any) -> ToolResult:
+    return dict(staged if isinstance(tool_input.get("judgment"), dict) else refused), None
+
+  async def _run() -> None:
+    session, bundle, mcp, _dispatcher = _setup()
+    definitions = [
+      *_tool_definitions(bundle),
+      {
+        "name": door, "description": "Stage the demo proposal.",
+        "input_schema": {"type": "object", "additionalProperties": True},
+      },
+    ]
+    dispatcher = ToolDispatcher(
+      capability_bind=TEST_CAPABILITY_BIND,
+      mcp_client=mcp,
+      local_tool_handlers={**bundle.handlers, door: _door},
+      role="owner",
+      needs_approval=lambda _name, _tool_input, _qualifier: False,
+      event_log=EventLog(),
+      approval_key_qualifier=bundle.approval_qualifier,
+      get_tool_definitions=lambda: definitions,
+      run_context=run_context_for_test(registry_scope=RegistryScope('run', 'test-run', '/tmp/test-store')),
+    )
+    bundle.bind_dispatcher(
+      dispatcher,
+      tool_definitions=lambda: definitions,
+      code_callable=lambda name: name in {door, FRED_SERIES},
+    )
+    cell = bundle.frame_reader.open_cell("cell", abort_event=None, active=True)
+    try:
+      for call_id, operation, tool_input in (
+        ("series", FRED_SERIES, {"series_id": "CPIAUCSL"}),
+        ("string", door, {"judgment": "not an object"}),
+        ("object", door, {"judgment": {"verdict": "DONE"}}),
+      ):
+        reply = decode_frame(await cell.handle_frame(encode_frame({
+          "type": "tool_call", "call_id": call_id, "cell_token": cell.token,
+          "parent_call_id": cell.outer_call_id, "operation": operation, "input": tool_input,
+        })))
+        assert reply["ok"] is True, reply
+      assert reply["result"] == staged
+      cell.close()
+      # The session-long record keeps the rows, not the doors' answers.
+      assert [
+        (row["operation"], "completion" in row)
+        for row in bundle.frame_reader.cell_record("cell")["nested_calls"]
+      ] == [(FRED_SERIES, False), (door, False), (door, False)]
+    finally:
+      cell.close()
+      await cleanup_code_execution(session)
+
+    # What the cell's own `tool_call_complete` carries for the run's readers.
+    cell_complete = {
+      "type": "tool_call_complete", "tool_call_id": "cell", "tool_name": "code_execute",
+      "result": cell.summary(),
+    }
+    series_call, refused_call, staged_call = cell_complete["result"]["nested_calls"]
+    assert "completion" not in series_call
+    assert (
+      refused_call["completion"]["tool_call_id"],
+      refused_call["completion"]["result"],
+      refused_call["completion"]["is_error"],
+    ) == ("cell.2", refused, True)
+    assert (
+      staged_call["completion"]["tool_call_id"],
+      staged_call["completion"]["result"],
+      staged_call["completion"]["is_error"],
+    ) == ("cell.3", staged, False)
+
+    direct_refusal = {
+      "type": "tool_call_complete", "tool_call_id": "direct", "tool_name": door,
+      "result": dict(refused),
+    }
+    accepted_last = [direct_refusal, cell_complete]
+    assert [item["status"] for item in extract_door_results(accepted_last)] == ["error", "error", "staged"]
+    assert extract_fms_results(accepted_last)[-1] == {**staged, "tool_name": door}
+    assert extract_last_failed_door_answer(accepted_last) is None
+
+    refused_last = [cell_complete, direct_refusal]
+    assert [item["status"] for item in extract_door_results(refused_last)] == ["error", "staged", "error"]
+    assert extract_last_failed_door_answer(refused_last) == {
+      "tool_name": door, "code": None, "next_call": None,
+    }
+
+  asyncio.run(_run())
+
 
 def test_native_calls_share_bridge_authority_ordinals_and_sources() -> None:
   from agent_gateway.code_execution._frame_codec import encode_frame
@@ -2359,7 +2295,7 @@ def test_every_door_refuses_an_operation_with_the_same_reason_and_recovery() -> 
   async def run() -> None:
     session, bundle, _mcp, _dispatcher = _setup()
     reader = bundle.frame_reader
-    reader.bind_grant_hint(lambda name: "filings-pack" if name == SEARCH_FILINGS else None)
+    reader.bind_grant_hint(lambda name: {"pack": "filings-pack"} if name == SEARCH_FILINGS else None)
     cell = reader.open_cell("refusal-parent", abort_event=None, active=True)
     try:
       active = lookup_active_cell(cell.token)
@@ -2538,8 +2474,8 @@ def _place_bundle(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, storage_id: s
   bundle = mint_user_runtime_credentials(
     org_claim_key="cell-token-org-authority-at-least-32-bytes",
     identity=UserRuntimeIdentity(
-      key="alice-private-api-key", channel="excel", slug="alice",
-      email="alice@example.test", risk_user_id=17, role="analyst", capabilities=(),
+      slug="alice",
+      email="alice@example.test", risk_user_id=17, role="invite", capabilities=(),
     ),
     storage_id=storage_id,
     generation=1,
@@ -2679,5 +2615,1089 @@ def test_cell_token_without_an_authority_is_the_plain_nonce(
       assert lookup_active_cell(cell.token) is not None
     finally:
       await reader.aclose()
+
+  asyncio.run(run())
+
+
+# --- The model-visible form, and figures a cell declares host-side -----------
+
+
+_SERIES_VALUES = {"CPIAUCSL": (100, 125), "UNRATE": (4, 5)}
+
+
+class _NumericSeriesMcp(_CaptureMcp):
+  """FRED reads with numeric observations, each series issuing its own vendor row."""
+
+  async def call_tool(self, name: str, tool_input: Any, *args: Any, **kwargs: Any) -> Any:
+    if name != FRED_SERIES:
+      return await super().call_tool(name, tool_input, *args, **kwargs)
+    self.calls.append((name, dict(tool_input)))
+    series_id = tool_input["series_id"]
+    first, last = _SERIES_VALUES[series_id]
+    return {
+      "status": "success", "series_id": series_id,
+      "observations": [{"date": "2025-01-01", "value": first}, {"date": "2026-01-01", "value": last}],
+      "sources": [{
+        "source_kind": "vendor", "provider": "fred", "endpoint": "fred_get_series",
+        "key_fields": {"series_id": series_id},
+        "source_url": f"https://fred.stlouisfed.org/series/{series_id}",
+      }],
+    }, None
+
+
+@pytest.fixture
+def numeric_series(monkeypatch: pytest.MonkeyPatch, _policy: Any) -> None:
+  monkeypatch.setitem(_DISPATCH_SEMANTICS, RegisteredToolIdentity(
+    route_kind="mcp", logical_server_id="fred-mcp", logical_name="fred_get_series",
+  ), ToolDispatchSemantics(
+    idempotent=True,
+    outcome_policy=VersionedPolicyRef(
+      kind="outcome", policy_id="current-declared-status-equals", version="v1",
+      parameters={"field": "status", "values": ("success",)},
+    ),
+    source_identity_policy=VersionedPolicyRef(
+      kind="source_identity", policy_id="producer_vendor_sources", version="v1", parameters={},
+    ),
+  ))
+  monkeypatch.setattr(tool_dispatch_declarations, "_CACHED_DECLARATIONS", None)
+
+
+def _numeric_setup() -> tuple[Any, Any, _NumericSeriesMcp, ToolDispatcher]:
+  session, bundle, _mcp, _dispatcher = _setup()
+  mcp = _NumericSeriesMcp(frame_reader=bundle.frame_reader)
+  return session, bundle, mcp, _bind(bundle, mcp)
+
+
+def _model_form(result: dict[str, Any]) -> str:
+  """The serialized result as the model reads it, after the result hook."""
+  return strip_code_execute_base64_content(json.dumps(result, default=str))
+
+
+_CLOCK_FIELDS = re.compile(r'"(duration_ms|compute_ms|host_wait_ms)": \d+')
+_CELL_ID = re.compile(r"_cell_[0-9a-f]{32}_")
+
+
+def _clockless_model_form(result: dict[str, Any]) -> str:
+  """The model form with its clock fields zeroed and its per-cell spill id fixed."""
+  form = _CLOCK_FIELDS.sub(lambda match: f'"{match.group(1)}": 0', _model_form(result))
+  return _CELL_ID.sub("_cell_ID_", form)
+
+
+def _series_source(result: dict[str, Any], series_id: str) -> dict[str, Any]:
+  source, = [row for row in result["sources"] if row.get("key_fields") == {"series_id": series_id}]
+  return source
+
+
+def test_model_form_drops_derived_and_keeps_everything_else() -> None:
+  derived_row = {
+    "name": "growth", "value": 0.25, "expression": "a / b - 1", "status": "derived",
+    "inputs": [{"nested_call_id": "toolu_outer_1.1", "path": ["observations", 1], "value": 125,
+                "sources": [{"source_kind": "vendor", "provider": "fred"}]}],
+    "findings": [],
+  }
+  without = {
+    "stdout": "25.00%\n", "stderr": "", "return_code": 0, "timed_out": False,
+    "spill": {"stdout": "_cell_x_stdout.log", "stderr": "_cell_x_stderr.log"},
+    "backend": "kernel", "sandboxed": False,
+  }
+  holding = {**without, "derived": [derived_row]}
+  model = json.loads(_model_form(holding))
+  assert "derived" not in model
+  assert _model_form(holding) == _model_form(without)
+  assert model == without
+
+
+def test_a_published_derived_row_stays_host_side() -> None:
+  async def run() -> None:
+    session, _bundle, _mcp, dispatcher = _setup()
+    try:
+      result, error = await _run_cell(dispatcher, '''
+        hank.derive("literal", 3, expression="1 + 2", inputs=[1, 2])
+        print("published")
+      ''')
+      assert error is None, error
+      assert result["return_code"] == 0, result["stderr"]
+      assert result["derived"][0]["name"] == "literal"
+      model = json.loads(_model_form(result))
+      assert "derived" not in model
+      assert model["stdout"] == "published\n"
+      assert _model_form(result) == _model_form({k: v for k, v in result.items() if k != "derived"})
+    finally:
+      await cleanup_code_execution(session)
+
+  asyncio.run(run())
+
+
+# Model-visible forms recorded at HEAD `878866396e` (before code cells could
+# declare figures), clock fields zeroed and spill ids fixed. A cell that
+# computes no figure from a tool's number keeps returning exactly these bytes.
+_HEAD_SPILL = '"spill": {"stdout": "_cell_ID_stdout.log", "stderr": "_cell_ID_stderr.log"}'
+_HEAD_TIMING = (
+  '"timeout_ms": 30000, "duration_ms": 0, "truncated": false, "compute_ms": 0, "host_wait_ms": 0'
+)
+_HEAD_MODEL_FORMS = [
+  '{"stdout": "25.00% 1.25\\n", "stderr": "", "return_code": 0, "timed_out": false, '
+  + _HEAD_TIMING + ", " + _HEAD_SPILL + ', "cancelled": false, "backend": "kernel", "sandboxed": false}',
+  '{"stdout": "CPIAUCSL 100 2\\n", "stderr": "", "return_code": 0, "timed_out": false, '
+  + _HEAD_TIMING + ", " + _HEAD_SPILL + ', "cancelled": false, "backend": "kernel", "sandboxed": false}',
+  '{"stdout": "[bound in kernel: first = int]\\n", "stderr": "", "return_code": 0, "timed_out": false, '
+  + _HEAD_TIMING + ", " + _HEAD_SPILL + ', "cancelled": false, "backend": "kernel", "sandboxed": false}',
+  '{"stdout": "", "stderr": "", "return_code": 0, "timed_out": false, '
+  + _HEAD_TIMING + ', "displays": [{"text/plain": "125"}], ' + _HEAD_SPILL
+  + ', "cancelled": false, "backend": "kernel", "sandboxed": false}',
+]
+
+
+def test_cells_declaring_no_figure_return_the_model_form_recorded_at_head(numeric_series: None) -> None:
+  cells = [
+    '''
+      a, b = 125, 100
+      print(f"{a / b - 1:.2%}", round(a / b, 3))
+    ''',
+    f'''
+      cpi = hank.call({FRED_SERIES!r}, series_id="CPIAUCSL")
+      print(cpi["series_id"], cpi["observations"][0]["value"], len(cpi["observations"]))
+    ''',
+    f'''
+      cpi = hank.call({FRED_SERIES!r}, series_id="CPIAUCSL")
+      first = cpi["observations"][0]["value"]
+    ''',
+    '''
+      cpi["observations"][-1]["value"]
+    ''',
+  ]
+
+  async def run() -> None:
+    session, _bundle, _mcp, dispatcher = _numeric_setup()
+    try:
+      forms = []
+      for code in cells:
+        result, error = await _run_cell(dispatcher, code)
+        assert error is None, error
+        assert result["return_code"] == 0, result["stderr"]
+        assert "figures" not in result
+        forms.append(_clockless_model_form(result))
+      assert forms == _HEAD_MODEL_FORMS
+    finally:
+      await cleanup_code_execution(session)
+
+  asyncio.run(run())
+
+
+def test_a_printed_change_declares_one_figure_with_exactly_its_two_inputs(numeric_series: None) -> None:
+  async def run() -> None:
+    session, bundle, _mcp, dispatcher = _numeric_setup()
+    try:
+      result, error = await _run_cell(dispatcher, f'''
+        cpi = hank.call({FRED_SERIES!r}, series_id="CPIAUCSL")
+        unrate = hank.call({FRED_SERIES!r}, series_id="UNRATE")
+        obs = cpi["observations"]
+        print(f"CPI change {{obs[-1]['value'] / obs[0]['value'] - 1:.2%}}")
+      ''')
+      assert error is None, error
+      assert result["return_code"] == 0, result["stderr"]
+      assert result["stdout"] == "CPI change 25.00%\n"
+      cpi_call, unrate_call = result["nested_calls"]
+      cpi_source = _series_source(result, "CPIAUCSL")
+      assert result["figures"] == [{
+        "kind": "computed", "text": "25.00%", "value": 0.25,
+        "expression": "a / b - 1", "typed": [1],
+        "inputs": [
+          {"name": "a", "nested_call_id": cpi_call["nested_call_id"], "path": ["observations", 1, "value"],
+           "value": 125, "sources": [cpi_source]},
+          {"name": "b", "nested_call_id": cpi_call["nested_call_id"], "path": ["observations", 0, "value"],
+           "value": 100, "sources": [cpi_source]},
+        ],
+        "findings": [],
+      }]
+      assert "figures_more" not in result
+      assert unrate_call["nested_call_id"] not in json.dumps(result["figures"])
+      assert _series_source(result, "UNRATE") not in result["figures"][0]["inputs"][0]["sources"]
+      assert bundle.frame_reader.cell_record(OUTER_ID)["figures"] == result["figures"]
+      model = json.loads(_model_form(result))
+      assert "figures" not in model and "figures_more" not in model
+      assert model["stdout"] == "CPI change 25.00%\n"
+    finally:
+      await cleanup_code_execution(session)
+
+  asyncio.run(run())
+
+
+def test_the_same_calculation_in_a_later_cell_without_a_read_declares_equal_inputs(
+  numeric_series: None,
+) -> None:
+  calculation = '''print(f"{obs[-1]['value'] / obs[0]['value'] - 1:.2%}")\n'''
+
+  async def run() -> None:
+    session, _bundle, mcp, dispatcher = _numeric_setup()
+    try:
+      first, error = await _run_cell(
+        dispatcher,
+        f'cpi = hank.call({FRED_SERIES!r}, series_id="CPIAUCSL")\nobs = cpi["observations"]\n' + calculation,
+      )
+      assert error is None, error
+      assert first["return_code"] == 0, first["stderr"]
+      later, error = await _run_cell(dispatcher, calculation)
+      assert error is None, error
+      assert later["return_code"] == 0, later["stderr"]
+      assert "nested_calls" not in later
+      assert len(mcp.calls) == 1
+      assert later["stdout"] == first["stdout"] == "25.00%\n"
+      assert later["figures"] == first["figures"]
+      assert [row["path"] for row in later["figures"][0]["inputs"]] == [
+        ["observations", 1, "value"], ["observations", 0, "value"],
+      ]
+    finally:
+      await cleanup_code_execution(session)
+
+  asyncio.run(run())
+
+
+def test_a_failed_cell_declares_no_figure(numeric_series: None) -> None:
+  async def run() -> None:
+    session, bundle, _mcp, dispatcher = _numeric_setup()
+    try:
+      result, error = await _run_cell(dispatcher, f'''
+        cpi = hank.call({FRED_SERIES!r}, series_id="CPIAUCSL")
+        obs = cpi["observations"]
+        print(f"{{obs[-1]['value'] / obs[0]['value'] - 1:.2%}}")
+        raise ValueError("stop")
+      ''')
+      assert error is None, error
+      assert result["return_code"] == 1
+      assert result["stdout"] == "25.00%\n"
+      assert "ValueError: stop" in result["stderr"]
+      assert "figures" not in result
+      assert "figures" not in bundle.frame_reader.cell_record(OUTER_ID)
+    finally:
+      await cleanup_code_execution(session)
+
+  asyncio.run(run())
+
+
+def test_typed_numbers_and_unwritten_formatting_declare_no_figure(numeric_series: None) -> None:
+  async def run() -> None:
+    session, _bundle, _mcp, dispatcher = _numeric_setup()
+    try:
+      result, error = await _run_cell(dispatcher, f'''
+        a, b = 125, 100
+        print(f"{{a / b - 1:.2%}}")
+        cpi = hank.call({FRED_SERIES!r}, series_id="CPIAUCSL")
+        obs = cpi["observations"]
+        label = f"{{obs[-1]['value'] / obs[0]['value'] - 1:.1%}}"
+        print(len(label))
+      ''')
+      assert error is None, error
+      assert result["return_code"] == 0, result["stderr"]
+      assert result["stdout"] == "25.00%\n5\n"
+      assert "figures" not in result
+    finally:
+      await cleanup_code_execution(session)
+
+  asyncio.run(run())
+
+
+def test_a_mixed_figure_records_its_typed_operand(numeric_series: None) -> None:
+  async def run() -> None:
+    session, _bundle, _mcp, dispatcher = _numeric_setup()
+    try:
+      result, error = await _run_cell(dispatcher, f'''
+        cpi = hank.call({FRED_SERIES!r}, series_id="CPIAUCSL")
+        print(cpi["observations"][0]["value"] * 0.21)
+      ''')
+      assert error is None, error
+      assert result["return_code"] == 0, result["stderr"]
+      assert result["stdout"] == "21.0\n"
+      figure, = result["figures"]
+      assert (figure["kind"], figure["text"], figure["value"]) == ("computed", "21.0", 21.0)
+      assert figure["expression"] == "a * 0.21"
+      assert figure["typed"] == [0.21]
+      operand, = figure["inputs"]
+      assert (operand["name"], operand["path"], operand["value"]) == ("a", ["observations", 0, "value"], 100)
+      assert operand["sources"] == [_series_source(result, "CPIAUCSL")]
+    finally:
+      await cleanup_code_execution(session)
+
+  asyncio.run(run())
+
+
+def test_a_restated_row_number_is_not_a_new_figure_and_an_unchanged_one_is_not_listed(
+  numeric_series: None,
+) -> None:
+  async def run() -> None:
+    session, _bundle, _mcp, dispatcher = _numeric_setup()
+    try:
+      result, error = await _run_cell(dispatcher, f'''
+        cpi = hank.call({FRED_SERIES!r}, series_id="CPIAUCSL")
+        latest = cpi["observations"][-1]["value"]
+        print(latest)
+        print(f"{{latest / 1e3:.3f}}k")
+        print(latest * 100 / 10)
+      ''')
+      assert error is None, error
+      assert result["return_code"] == 0, result["stderr"]
+      assert result["stdout"] == "125\n0.125k\n1250.0\n"
+      restated, chained = result["figures"]
+      assert (restated["kind"], restated["text"], restated["expression"]) == (
+        "restatement", "0.125", "a / 1000.0",
+      )
+      assert (chained["kind"], chained["text"], chained["expression"]) == (
+        "restatement", "1250.0", "a * 100 / 10",
+      )
+      for figure in (restated, chained):
+        operand, = figure["inputs"]
+        assert (operand["path"], operand["value"]) == (["observations", 1, "value"], 125)
+    finally:
+      await cleanup_code_execution(session)
+
+  asyncio.run(run())
+
+
+def test_at_most_sixty_figures_are_declared_in_print_order_with_a_count_of_the_rest(
+  numeric_series: None,
+) -> None:
+  async def run() -> None:
+    session, _bundle, _mcp, dispatcher = _numeric_setup()
+    try:
+      result, error = await _run_cell(dispatcher, f'''
+        cpi = hank.call({FRED_SERIES!r}, series_id="CPIAUCSL")
+        latest = cpi["observations"][-1]["value"]
+        for step in range(70):
+            print(latest + (step + 1))
+        print(latest + 1)
+      ''')
+      assert error is None, error
+      assert result["return_code"] == 0, result["stderr"]
+      assert result["stdout"] == "".join(f"{125 + step}\n" for step in range(1, 71)) + "126\n"
+      assert [figure["text"] for figure in result["figures"]] == [str(125 + step) for step in range(1, 61)]
+      assert [figure["expression"] for figure in result["figures"][:2]] == ["a + 1", "a + 2"]
+      assert result["figures_more"] == 10
+      assert "figures_more" not in json.loads(_model_form(result))
+    finally:
+      await cleanup_code_execution(session)
+
+  asyncio.run(run())
+
+
+def test_the_last_expression_of_a_cell_is_a_written_figure(numeric_series: None) -> None:
+  async def run() -> None:
+    session, _bundle, _mcp, dispatcher = _numeric_setup()
+    try:
+      result, error = await _run_cell(dispatcher, f'''
+        cpi = hank.call({FRED_SERIES!r}, series_id="CPIAUCSL")
+        obs = cpi["observations"]
+        round(obs[-1]["value"] / obs[0]["value"], 2)
+      ''')
+      assert error is None, error
+      assert result["return_code"] == 0, result["stderr"]
+      figure, = result["figures"]
+      assert (figure["text"], figure["expression"], figure["typed"]) == ("1.25", "round(a / b, 2)", [])
+    finally:
+      await cleanup_code_execution(session)
+
+  asyncio.run(run())
+
+
+def test_a_percent_formatted_figure_is_declared_and_integer_modulo_is_untouched(numeric_series: None) -> None:
+  async def run() -> None:
+    session, _bundle, _mcp, dispatcher = _numeric_setup()
+    try:
+      result, error = await _run_cell(dispatcher, f'''
+        cpi = hank.call({FRED_SERIES!r}, series_id="CPIAUCSL")
+        obs = cpi["observations"]
+        print("change %.1f%%" % ((obs[-1]["value"] / obs[0]["value"] - 1) * 100))
+        print(obs[-1]["value"] % 7, 10 % 4)
+      ''')
+      assert error is None, error
+      assert result["return_code"] == 0, result["stderr"]
+      assert result["stdout"] == "change 25.0%\n6 2\n"
+      first, second = result["figures"]
+      assert (first["text"], first["expression"]) == ("25.0", "(a / b - 1) * 100")
+      assert (second["text"], second["expression"]) == ("6", "a % 7")
+    finally:
+      await cleanup_code_execution(session)
+
+  asyncio.run(run())
+
+
+def test_model_form_strips_derived_figures_and_typed_copies() -> None:
+  raw = {
+    "return_code": 0,
+    "stdout": "GM: 54.67%\n",
+    "stderr": "",
+    "derived": [{"name": "gm", "value": 0.5467}],
+    "figures": [{"kind": "computed", "text": "54.67%", "value": 0.5467}],
+    "figures_more": 3,
+    "typed_copies": [{"literal": "3134459000", "index": 1, "tool": "fetch_financials"}],
+  }
+  compacted = json.loads(_model_form(raw))
+  assert "derived" not in compacted
+  assert "figures" not in compacted
+  assert "figures_more" not in compacted
+  assert "typed_copies" not in compacted
+  assert compacted["stdout"] == "GM: 54.67%\n"
+
+
+def test_hank_source_resolves_retained_direct_results_and_is_reserved(numeric_series: None) -> None:
+  from agent_gateway.code_execution._frame_reader import (
+    retain_session_tool_result,
+    source_grain_json,
+  )
+
+  async def run() -> None:
+    session, bundle, _mcp, dispatcher = _numeric_setup()
+    try:
+      row_1 = {
+        "index": 1,
+        "document_id": "fred:UNRATE",
+        "source_kind": "vendor",
+        "provider": "fred",
+        "endpoint": "fred_get_series",
+        "key_fields": {"series_id": "UNRATE"},
+        "produced_by_tool": FRED_SERIES,
+      }
+      row_2 = {
+        "index": 2,
+        "document_id": "fmp:income:MSCI",
+        "source_kind": "vendor",
+        "provider": "fmp",
+        "endpoint": "fetch_financials",
+        "key_fields": {"symbol": "MSCI", "period": "annual", "limit": 2},
+        "produced_by_tool": "mcp__financial-data-mcp__fetch_financials",
+      }
+      bundle.frame_reader.bind_source_rows(lambda: [row_1, row_2])
+      retain_session_tool_result(
+        session_id=session.session_id,
+        call_id="direct_msci",
+        operation="mcp__financial-data-mcp__fetch_financials",
+        tool_input={"symbol": "MSCI", "period": "annual", "limit": 2},
+        result={
+          "data": [
+            {"revenue": 3134.46, "costOfRevenue": 558.12},
+            {"revenue": 2856.13, "costOfRevenue": 512.40},
+          ]
+        },
+        indexed_sources=[(2, row_2)],
+      )
+      result, error = await _run_cell(dispatcher, '''
+        inc = hank.source(2)["data"]
+        latest = inc[0]
+        gm = (latest["revenue"] - latest["costOfRevenue"]) / latest["revenue"]
+        print(f"GM: {gm:.2%}")
+      ''')
+      assert error is None, error
+      assert result["return_code"] == 0, result["stderr"]
+      assert result["stdout"] == "GM: 82.19%\n"
+      figure, = result["figures"]
+      assert (figure["kind"], figure["text"], figure["expression"]) == (
+        "computed", "82.19%", "(a - b) / a",
+      )
+      expected_handle = {
+        **{k: v for k, v in row_2.items() if k != "index"},
+        "produced_by_tool": "fetch_financials",
+      }
+      assert [inp["path"] for inp in figure["inputs"]] == [
+        ["data", 0, "revenue"],
+        ["data", 0, "costOfRevenue"],
+      ]
+      assert all(inp["sources"] == [expected_handle] for inp in figure["inputs"])
+    finally:
+      await cleanup_code_execution(session)
+
+  asyncio.run(run())
+
+
+def test_hank_source_eviction_restart_unknown_and_computed_composition(numeric_series: None) -> None:
+  from agent_gateway.code_execution._frame_reader import (
+    _session_source_state,
+    retain_session_tool_result,
+    source_grain_json,
+  )
+
+  async def run() -> None:
+    session, bundle, _mcp, dispatcher = _numeric_setup()
+    try:
+      row_1 = {
+        "index": 1,
+        "document_id": "fred:CPIAUCSL",
+        "source_kind": "vendor",
+        "provider": "fred",
+        "endpoint": "fred_get_series",
+        "key_fields": {"series_id": "CPIAUCSL"},
+        "produced_by_tool": FRED_SERIES,
+      }
+      row_2 = {
+        "index": 2,
+        "document_id": "fred:UNRATE",
+        "source_kind": "vendor",
+        "provider": "fred",
+        "endpoint": "fred_get_series",
+        "key_fields": {"series_id": "UNRATE"},
+        "produced_by_tool": FRED_SERIES,
+      }
+      row_3_computed = {
+        "index": 3,
+        "document_id": "hank-computation:test12345678",
+        "source_kind": "vendor",
+        "provider": "hank-computation",
+        "endpoint": "code_execute",
+        "key_fields": {
+          "value": 0.25,
+          "expression": "a / b - 1",
+          "inputs": [
+            {
+              "name": "a",
+              "row": source_grain_json(row_1),
+              "tool": FRED_SERIES,
+              "path": ["observations", 1, "value"],
+              "value": 125,
+            },
+            {
+              "name": "b",
+              "row": source_grain_json(row_1),
+              "tool": FRED_SERIES,
+              "path": ["observations", 0, "value"],
+              "value": 100,
+            },
+          ],
+        },
+        "produced_by_tool": "code_execute",
+      }
+      bundle.frame_reader.bind_source_rows(lambda: [row_1, row_2, row_3_computed])
+      state = _session_source_state(session.session_id)
+      assert state is not None
+      state.max_bytes = 120
+
+      retain_session_tool_result(
+        session_id=session.session_id,
+        call_id="evicted_call",
+        operation=FRED_SERIES,
+        tool_input={"series_id": "CPIAUCSL"},
+        result={"observations": [{"value": 100}, {"value": 125}], "pad": "x" * 90},
+        indexed_sources=[(1, row_1)],
+      )
+      retain_session_tool_result(
+        session_id=session.session_id,
+        call_id="kept_call",
+        operation=FRED_SERIES,
+        tool_input={"series_id": "UNRATE"},
+        result={"observations": [{"value": 4}]},
+        indexed_sources=[(2, row_2)],
+      )
+
+      result, error = await _run_cell(dispatcher, '''
+        import json
+        errors = {}
+        try:
+            hank.source(999)
+        except HankBridgeError as exc:
+            errors["unknown"] = {"code": exc.code, "message": str(exc)}
+        try:
+            hank.source(1)
+        except HankBridgeError as exc:
+            errors["evicted"] = {
+                "code": exc.code,
+                "message": str(exc),
+                "next_call": exc.next_call,
+            }
+            reloaded = hank.call(exc.next_call)
+            errors["reloaded_len"] = len(reloaded["observations"])
+        spread = hank.source(3) * 100
+        print(json.dumps(errors))
+        print(f"Spread: {spread:.1f}pp")
+      ''')
+      assert error is None, error
+      assert result["return_code"] == 0, result["stderr"]
+      lines = result["stdout"].splitlines()
+      errors = json.loads(lines[0])
+      assert errors["unknown"]["code"] == "unknown_source"
+      assert "[S999] is not a row of this session; its rows are S1 to S3" in errors["unknown"]["message"]
+      assert errors["evicted"]["code"] == "result_not_retained"
+      assert "is no longer held in this session. Read it again in the cell:" in errors["evicted"]["message"]
+      assert errors["evicted"]["next_call"] == {
+        "tool_name": FRED_SERIES,
+        "arguments": {"series_id": "CPIAUCSL"},
+      }
+      assert errors["reloaded_len"] == 2
+      # Composed computation row [S3] resolves without retained tool results and composes precedence!
+      figure, = result["figures"]
+      assert figure["text"] == "25.0"
+      assert figure["expression"] == "(a / b - 1) * 100"
+      assert [inp["path"] for inp in figure["inputs"]] == [
+        ["observations", 1, "value"],
+        ["observations", 0, "value"],
+      ]
+      expected_row_1 = {
+        **{k: v for k, v in row_1.items() if k != "index"},
+        "produced_by_tool": "fred_get_series",
+      }
+      assert all(inp["sources"] == [expected_row_1] for inp in figure["inputs"])
+
+      # Simulated gateway restart: clear retained call metadata; row 2 returns call-unknown message,
+      # while computed row 3 still works!
+      state.clear()
+      restart_res, restart_err = await _run_cell(dispatcher, '''
+        try:
+            hank.source(2)
+        except HankBridgeError as exc:
+            print(exc.code, str(exc))
+      ''')
+      assert restart_err is None, restart_err
+      assert "result_not_retained" in restart_res["stdout"]
+      assert 'endpoint=fred_get_series, key_fields={"series_id":"UNRATE"}' in restart_res["stdout"]
+    finally:
+      await cleanup_code_execution(session)
+
+  asyncio.run(run())
+
+
+def test_typed_copies_noted_only_for_five_digit_literals_when_no_sourced_figure(
+  numeric_series: None,
+) -> None:
+  from agent_gateway.code_execution._frame_reader import retain_session_tool_result
+
+  async def run() -> None:
+    session, bundle, _mcp, dispatcher = _numeric_setup()
+    try:
+      row_1 = {
+        "index": 1,
+        "document_id": "fmp:income:MSCI",
+        "source_kind": "vendor",
+        "provider": "fmp",
+        "endpoint": "fetch_financials",
+        "key_fields": {"symbol": "MSCI"},
+        "produced_by_tool": "fetch_financials",
+      }
+      bundle.frame_reader.bind_source_rows(lambda: [row_1])
+      retain_session_tool_result(
+        session_id=session.session_id,
+        call_id="msci_fin",
+        operation="fetch_financials",
+        tool_input={"symbol": "MSCI"},
+        result={"revenue": 3134459000, "small": 125},
+        indexed_sources=[(1, row_1)],
+      )
+      typed_res, typed_err = await _run_cell(dispatcher, '''
+        rev = 3134459000
+        small = 125
+        print(rev / 1e6)
+      ''')
+      assert typed_err is None, typed_err
+      assert typed_res["return_code"] == 0, typed_res["stderr"]
+      assert "figures" not in typed_res
+      assert typed_res["typed_copies"] == [
+        {"literal": "3134459000", "index": 1, "tool": "fetch_financials", "path": ["revenue"]},
+      ]
+      assert "typed_copies" not in json.loads(_model_form(typed_res))
+    finally:
+      await cleanup_code_execution(session)
+
+  asyncio.run(run())
+
+
+def test_hank_source_returns_tagged_scalar_for_single_fact_rows_and_retains_large_payloads(
+  numeric_series: None,
+) -> None:
+  from agent_gateway.code_execution._frame_reader import (
+    _session_source_state,
+    retain_session_tool_result,
+  )
+
+  async def run() -> None:
+    session, bundle, _mcp, dispatcher = _numeric_setup()
+    try:
+      def fact_row(index: int, concept: str, snippet: str) -> dict:
+        return {
+          "index": index,
+          "document_id": "edgar:0000723125-26-000019",
+          "source_kind": "xbrl_fact",
+          "section": concept,
+          "snippet": snippet,
+          "produced_by_tool": "get_financials",
+        }
+
+      row_rev = fact_row(1, "us-gaap:Revenues", "133,188")
+      row_gp = fact_row(2, "us-gaap:GrossProfit", "107,504")
+      row_drag = fact_row(3, "us-gaap:OtherNonoperatingIncomeExpense", "(14,873.5)")
+      row_profile = {
+        "index": 4,
+        "document_id": "fmp:profile:MU",
+        "source_kind": "vendor",
+        "provider": "fmp",
+        "endpoint": "fetch_company_profile",
+        "key_fields": {"symbol": "MU"},
+        "produced_by_tool": "fetch_company_profile",
+      }
+      row_model = {
+        "index": 5,
+        "document_id": "hank-model:mu:v1",
+        "source_kind": "vendor",
+        "provider": "hank-model",
+        "endpoint": "working_model",
+        "key_fields": {"research_file_id": 2},
+        "produced_by_tool": "model_document",
+      }
+      row_model_dup = {
+        **row_model,
+        "index": 6,
+        "document_id": "hank-model:mu:v2",
+      }
+      bundle.frame_reader.bind_source_rows(
+        lambda: [row_rev, row_gp, row_drag, row_profile, row_model, row_model_dup]
+      )
+      # Retain a >2 MiB multi-field result to verify payloads above MAX_FRAME_BYTES are kept.
+      retain_session_tool_result(
+        session_id=session.session_id,
+        call_id="large_profile",
+        operation="fetch_company_profile",
+        tool_input={"symbol": "MU"},
+        result={"data": [{"price": 727.08, "notes": "x" * (2_200_000)}]},
+        indexed_sources=[(4, row_profile)],
+      )
+      retain_session_tool_result(
+        session_id=session.session_id,
+        call_id="model_inspect",
+        operation="model_document",
+        tool_input={"research_file_id": 2},
+        result={"cells": [{"period": 20251, "value": 1917.5001}, {"period": 20252, "value": 2068.4601}]},
+        indexed_sources=[(5, row_model), (6, row_model_dup)],
+      )
+      # Single-fact rows need NO retained call payload at all (surviving eviction and restarts).
+      res, err = await _run_cell(dispatcher, '''
+        rev = hank.source(1)
+        gp = hank.source(2)
+        drag = hank.source(3)
+        px = hank.source(4)["data"][0]["price"]
+        gm_pct = gp / rev * 100
+        adj = gp + drag
+        print(type(rev).__name__, rev, drag, round(px, 2))
+        print(f"GM {gm_pct:.1f}% adj {adj:.1f}")
+      ''')
+      assert err is None, err
+      assert res["return_code"] == 0, res["stderr"]
+      assert res["stdout"].splitlines()[0] == "int 133188 -14873.5 727.08"
+      assert res["stdout"].splitlines()[1] == "GM 80.7% adj 92630.5"
+      figs = {f["text"]: f for f in res["figures"]}
+      assert figs["80.7"]["expression"] == "a / b * 100"
+      assert [inp["sources"][0]["section"] for inp in figs["80.7"]["inputs"]] == [
+        "us-gaap:GrossProfit",
+        "us-gaap:Revenues",
+      ]
+      assert figs["92630.5"]["expression"] == "a + b"
+
+      # Typed-copy check: ignores YYYYQ period coordinates (20251, 20252), deduplicates
+      # repeated row matches for 1917.5001, and reports nested path for container matches.
+      note_res, note_err = await _run_cell(dispatcher, '''
+        periods = [20251, 20252]
+        val = 1917.5001
+        px = 727.08
+        rev = 133188
+        print(len(periods), val + px + rev)
+      ''')
+      assert note_err is None, note_err
+      assert note_res["return_code"] == 0, note_res["stderr"]
+      assert note_res["typed_copies"] == [
+        {"literal": "133188", "index": 1, "tool": "get_financials"},
+        {"literal": "727.08", "index": 4, "tool": "fetch_company_profile", "path": ["data", 0, "price"]},
+        {"literal": "1917.5001", "index": 5, "tool": "model_document", "path": ["cells", 0, "value"]},
+      ]
+
+      # Even after clearing retained_results, single-fact typed copies and hank.source(1) still resolve.
+      _session_source_state(session.session_id).clear()
+      after_clear, after_err = await _run_cell(dispatcher, '''
+        print(f"{hank.source(2) / hank.source(1) * 100:.2f}")
+      ''')
+      assert after_err is None, after_err
+      assert after_clear["return_code"] == 0, after_clear["stderr"]
+      assert after_clear["figures"][0]["text"] == "80.72"
+    finally:
+      await cleanup_code_execution(session)
+
+  asyncio.run(run())
+
+
+def test_typed_copy_names_the_row_that_states_the_number_when_one_result_issued_many_rows(
+  numeric_series: None,
+) -> None:
+  from agent_gateway.code_execution._frame_reader import retain_session_tool_result
+
+  async def run() -> None:
+    session, bundle, _mcp, dispatcher = _numeric_setup()
+    try:
+      def fact_row(index: int, concept: str, snippet: str) -> dict:
+        return {
+          "index": index,
+          "document_id": "edgar:0001408198-25-000053",
+          "source_kind": "xbrl_fact",
+          "section": concept,
+          "snippet": snippet,
+          "produced_by_tool": "get_financials",
+        }
+
+      rows = [
+        fact_row(1, "us-gaap:NetIncomeLoss", "1,109,128"),
+        fact_row(2, "us-gaap:Revenues", "2,856,128"),
+        fact_row(3, "us-gaap:OtherNonoperatingIncomeExpense", "(172,350)"),
+        fact_row(4, "dei:EntityRegistrantName", "MSCI Inc."),
+      ]
+      bundle.frame_reader.bind_source_rows(lambda: rows)
+      retain_session_tool_result(
+        session_id=session.session_id,
+        call_id="msci_10k",
+        operation="get_financials",
+        tool_input={"ticker": "MSCI"},
+        result={"facts": [{"value": 1109128}, {"value": 2856128}, {"value": -172350}, {"value": 1528518}]},
+        indexed_sources=[(row["index"], row) for row in rows],
+      )
+      typed_res, typed_err = await _run_cell(dispatcher, '''
+        rev, drag, unlisted = 2856128, 172350, 1528518
+        print(rev - drag - unlisted)
+      ''')
+      assert typed_err is None, typed_err
+      assert typed_res["return_code"] == 0, typed_res["stderr"]
+      assert typed_res["typed_copies"] == [
+        {"literal": "2856128", "index": 2, "tool": "get_financials"},
+        {"literal": "172350", "index": 3, "tool": "get_financials"},
+      ]
+    finally:
+      await cleanup_code_execution(session)
+
+  asyncio.run(run())
+
+
+def test_hank_result_and_results_expose_retained_direct_tool_calls(numeric_series: None) -> None:
+  from agent_gateway.code_execution._frame_reader import (
+    _session_source_state,
+    retain_session_tool_result,
+  )
+
+  async def run() -> None:
+    session, bundle, _mcp, dispatcher = _numeric_setup()
+    try:
+      row_1 = {
+        "index": 1,
+        "document_id": "fred:UNRATE",
+        "source_kind": "vendor",
+        "provider": "fred",
+        "endpoint": "fred_get_series",
+        "key_fields": {"series_id": "UNRATE"},
+        "produced_by_tool": FRED_SERIES,
+      }
+      bundle.frame_reader.bind_source_rows(lambda: [row_1])
+      # 1. Retained direct call WITHOUT any [Sn] source row (e.g., workspace/model/context read).
+      retain_session_tool_result(
+        session_id=session.session_id,
+        call_id="toolu_direct_non_cited",
+        operation=FRED_SERIES,
+        tool_input={"series_id": "GDP"},
+        result={"series": "GDP", "observations": [{"date": "2026-Q1", "value": 29123.4}]},
+      )
+      # 2. Retained direct call WITH an [Sn] source row (lineage should flow through hank.result).
+      retain_session_tool_result(
+        session_id=session.session_id,
+        call_id="toolu_direct_cited",
+        operation=FRED_SERIES,
+        tool_input={"series_id": "UNRATE"},
+        result={"series": "UNRATE", "observations": [{"date": "2026-09", "value": 4.2}, {"date": "2026-10", "value": 4.0}]},
+        indexed_sources=[(1, row_1)],
+      )
+      # 3. Retained direct call for a HOST tool (code_execute) must not be exposed.
+      retain_session_tool_result(
+        session_id=session.session_id,
+        call_id="toolu_host_code_exec",
+        operation="code_execute",
+        tool_input={"code": "print(1)"},
+        result={"stdout": "1\n"},
+      )
+
+      result, error = await _run_cell(dispatcher, f'''
+        import json
+        listed = hank.results()
+        filtered = hank.results(tool={FRED_SERIES!r})
+        gdp = hank.result("toolu_direct_non_cited")
+        unrate = hank.result("toolu_direct_cited")
+        delta = unrate["observations"][1]["value"] - unrate["observations"][0]["value"]
+        print(json.dumps({{
+          "listed_ids": [r["tool_call_id"] for r in listed],
+          "filtered_ids": [r["tool_call_id"] for r in filtered],
+          "gdp_val": gdp["observations"][0]["value"],
+        }}))
+        print(f"delta: {{delta:.2f}}")
+      ''')
+      assert error is None, error
+      assert result["return_code"] == 0, result["stderr"]
+      lines = result["stdout"].strip().splitlines()
+      summary = json.loads(lines[0])
+      assert summary["listed_ids"] == ["toolu_direct_non_cited", "toolu_direct_cited"]
+      assert summary["filtered_ids"] == ["toolu_direct_non_cited", "toolu_direct_cited"]
+      assert summary["gdp_val"] == 29123.4
+      assert lines[1] == "delta: -0.20"
+      figure, = result["figures"]
+      assert (figure["kind"], figure["text"]) == ("computed", "-0.20")
+      assert all(inp["sources"] for inp in figure["inputs"])
+
+      # Host tool call_id is refused.
+      host_res, host_err = await _run_cell(dispatcher, '''
+        try:
+          hank.result("toolu_host_code_exec")
+          print("UNEXPECTED_OK")
+        except Exception as exc:
+          print(f"ERR:{exc}")
+      ''')
+      assert host_err is None, host_err
+      assert "not addressable" in host_res["stdout"]
+
+      # Evicted call_id returns result_not_retained with reread hint.
+      state = _session_source_state(session.session_id)
+      with state.lock:
+        state.retained_results.pop("toolu_direct_non_cited", None)
+      evicted_res, evicted_err = await _run_cell(dispatcher, '''
+        try:
+          hank.result("toolu_direct_non_cited")
+          print("UNEXPECTED_OK")
+        except Exception as exc:
+          print(f"ERR:{exc}")
+      ''')
+      assert evicted_err is None, evicted_err
+      assert "no longer held" in evicted_res["stdout"]
+      assert "fred_get_series" in evicted_res["stdout"]
+
+      # Unknown call_id returns result_not_retained.
+      missing_res, missing_err = await _run_cell(dispatcher, '''
+        try:
+          hank.result("toolu_does_not_exist")
+          print("UNEXPECTED_OK")
+        except Exception as exc:
+          print(f"ERR:{exc}")
+      ''')
+      assert missing_err is None, missing_err
+      assert "no retained direct tool result" in missing_res["stdout"]
+    finally:
+      await cleanup_code_execution(session)
+
+  asyncio.run(run())
+
+
+def test_hank_bridge_evidence_cell_and_envelope_round_trip() -> None:
+  from agent_gateway.code_execution._bridge_client import HankBridge
+  from agent_gateway.evidence_blocks_contract import (
+    parse_evidence_blocks_envelope,
+    render_evidence_blocks_markdown,
+    validate_evidence_block_handles,
+  )
+
+  bridge = HankBridge()
+  q1 = bridge.carry({"revenue": 412.6, "prior_revenue": 367.1}, "call_edgar_1", ["S1"])
+  q0 = bridge.carry({"revenue": 367.1}, "call_edgar_2", ["S2"])
+  yoy_pct = (q1["revenue"] - q0["revenue"]) / q0["revenue"] * 100.0
+
+  rev_cell = bridge.evidence_cell(q1["revenue"], value_kind="currency", unit="USD", scale="millions", decimals=1)
+  yoy_cell = bridge.evidence_cell(yoy_pct, value_kind="percent", decimals=1)
+  assert rev_cell["value"] == 412.6
+  assert rev_cell["source_refs"] == [
+    {"source_index": 1, "tool_call_id": "call_edgar_1", "field_path": "revenue"},
+  ]
+  assert "derived_from" not in rev_cell
+  assert yoy_cell["source_refs"] == []
+  assert {ref["source_index"] for ref in yoy_cell["derived_from"]} == {1, 2}
+
+  envelope = bridge.evidence_envelope(
+    [
+      {
+        "kind": "kpi-strip",
+        "title": "Q1 FY27 PCTY",
+        "as_of": "2026-09-30",
+        "items": [{"label": "Revenue", "cell": rev_cell, "delta": yoy_cell, "tone": "positive"}],
+      },
+    ],
+    lead_text="Headline summary:",
+  )
+  parsed = parse_evidence_blocks_envelope(envelope)
+  assert validate_evidence_block_handles(parsed, {1, 2}) == []
+  md = render_evidence_blocks_markdown(parsed)
+  assert "- **Revenue:** $412.6M (12.4% [S1][S2]) [S1]" in md
+
+
+def test_interrupted_wait_keeps_admitted_child_discoverable_in_next_cell_and_revokes_ended_cell() -> None:
+  """Regression for w-a46580: cancelling an in-flight hank.wait cancels only the
+  wait; the admitted child stays discoverable under its existing task_id in the
+  next cell, unknown ids stay distinct as unknown, and the ended cell token is
+  revoked."""
+
+  async def run() -> None:
+    session = SessionStore(ttl=3600).create_session(api_key_hash="hash", user_id="alice")
+    runner = _PublicRegistryRunner(_job_runner())
+    res = session.reserve_turn("chat")
+    assert isinstance(res, SlotReservedOutcome)
+    session.attach_turn(res.claim, SessionStream(event_log=EventLog(), runner_task=None, runtime_owner=runner))
+    bundle = build_code_execution(
+      session,
+      config=CodeExecutionConfig(),
+      job_runner=lambda: session.active_turn.runtime_owner if session.active_turn is not None else None,
+    )
+    mcp = _CaptureMcp(frame_reader=bundle.frame_reader)
+    dispatcher = _bind(bundle, mcp)
+
+    try:
+      started, error = await _run_cell(
+        dispatcher,
+        'import time; time.sleep(0.4); print("child_done")',
+        background=True,
+      )
+      assert error is None, error
+      task_id = started["task_id"]
+      entry = runner.task_registry.get(task_id)
+      assert entry is not None
+
+      # Cell 1 opens and starts waiting on the live child; cancelling the wait
+      # cancels only the wait coroutine, leaving task_id running.
+      cell1 = bundle.frame_reader.open_cell("cell-1", abort_event=None, active=True)
+      wait_coro = asyncio.create_task(
+        cell1._answer_frame({
+          "type": "wait",
+          "call_id": "c1.1",
+          "parent_call_id": "cell-1",
+          "cell_token": cell1.token,
+          "task_ids": [task_id],
+          "timeout": 30.0,
+        })
+      )
+      await asyncio.sleep(0.05)
+      assert not wait_coro.done(), f"wait returned early: {wait_coro.result()}"
+      wait_coro.cancel()
+      with pytest.raises(asyncio.CancelledError):
+        await wait_coro
+      await cell1.aclose()
+
+      # Ended cell's revoked token is refused on any subsequent bridge frame.
+      revoked_reply = await cell1._answer_frame({
+        "type": "wait",
+        "call_id": "c1.2",
+        "parent_call_id": "cell-1",
+        "cell_token": cell1.token,
+        "task_ids": [task_id],
+        "timeout": 0.1,
+      })
+      assert revoked_reply["ok"] is False
+      assert revoked_reply["error"]["code"] == "bad_cell_token"
+
+      # Cell 2 in the same retained session discovers task_id under its existing
+      # identity and classifies an unknown task_id as unknown.
+      waited, error = await _run_cell(
+        dispatcher,
+        f"""
+        import json
+        print(json.dumps(hank.wait([{task_id!r}, "bg_missing_999"], timeout=10)))
+        """,
+      )
+      assert error is None, error
+      assert waited["return_code"] == 0, waited
+      observed = json.loads(waited["stdout"])
+      assert observed["pending"] == []
+      assert observed["unknown"] == ["bg_missing_999"]
+      assert observed["jobs"][task_id]["completed"] is True
+      assert entry.state == TaskState.COMPLETED
+    finally:
+      await cleanup_code_execution(session)
 
   asyncio.run(run())

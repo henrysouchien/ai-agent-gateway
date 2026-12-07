@@ -2,12 +2,29 @@ from __future__ import annotations
 
 import datetime
 import json
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
 from agent_workflow_contracts import AdmittedTask, TaskResult, ToolGrant
 from pydantic import ValidationError
+
+from .code_execution._tool_defs import (
+  code_cell_nested_completions,
+  is_code_cell_ledger_event,
+)
+from .skill_lifecycle import resolve_canonical_gate_code
+
+
+def _iter_tool_call_completions(entries: Iterable[Any]) -> Iterator[Mapping[str, Any]]:
+  for entry in entries:
+    event = getattr(entry, "event", entry)
+    if not isinstance(event, Mapping):
+      continue
+    if is_code_cell_ledger_event(event):
+      yield from code_cell_nested_completions(event)
+    if event.get("type") == "tool_call_complete":
+      yield event
 
 _FAILURE_OUTCOME_BY_STATUS = {
   "failed": "error",
@@ -55,15 +72,40 @@ class ChildOutcomeClassification:
   is_final: bool = True
 
 
-def declared_terminal_doors_from_grant(grant: ToolGrant | None) -> frozenset[str]:
-  """Return the FMS/product doors already admitted on the child's grant."""
+def _admitted_on_demand_tool_ids(admitted_task: AdmittedTask | None) -> frozenset[str]:
+  if admitted_task is None or admitted_task.execution_snapshot is None:
+    return frozenset()
+  context = admitted_task.execution_snapshot.admitted_context
+  if context is None:
+    return frozenset()
+  return frozenset(context.on_demand_tool_ids)
+
+
+def declared_terminal_doors_from_grant(
+  grant: ToolGrant | None,
+  *,
+  on_demand_tool_ids: Iterable[str] = (),
+) -> frozenset[str]:
+  """Return the FMS/product doors declared (not merely on-demand) on the child's grant."""
 
   if grant is None:
     return frozenset()
+  on_demand = frozenset(on_demand_tool_ids)
   return frozenset(
     entry.tool_id
     for entry in grant.tools
-    if is_declared_terminal_door(entry.tool_id)
+    if entry.tool_id not in on_demand and is_declared_terminal_door(entry.tool_id)
+  )
+
+
+def declared_terminal_doors(admitted_task: AdmittedTask | None) -> frozenset[str]:
+  """Return the child's declared FMS/product doors, excluding profile on-demand tools."""
+
+  if admitted_task is None:
+    return frozenset()
+  return declared_terminal_doors_from_grant(
+    admitted_task.tool_grant,
+    on_demand_tool_ids=_admitted_on_demand_tool_ids(admitted_task),
   )
 
 
@@ -74,12 +116,13 @@ def terminal_result_doors(admitted_task: AdmittedTask | None) -> frozenset[str]:
   parent reads. An operation that persists several units and then reports
   declares ``terminal_on_persist: false``: none of its doors ends the run, its
   narrative is its result, and a refused door still settles it (the refusal
-  reads the grant's doors, not these).
+  reads the grant's declared doors, not these). Profile on-demand tools in
+  ``admitted_context.on_demand_tool_ids`` are never declared doors of the skill.
   """
 
   if admitted_task is None or not admitted_task.operation.terminal_on_persist:
     return frozenset()
-  return declared_terminal_doors_from_grant(admitted_task.tool_grant)
+  return declared_terminal_doors(admitted_task)
 
 
 def is_declared_terminal_door(tool_id: str) -> bool:
@@ -102,16 +145,59 @@ def is_context_door_name(tool_id: str) -> bool:
   )
 
 
-def declared_context_doors_from_grant(grant: ToolGrant | None) -> frozenset[str]:
-  """Return the context doors the child's admitted grant declares."""
+def is_door_name(tool_id: str) -> bool:
+  """Name shape of any door whose answer the skill capture reads.
+
+  Every ``fms_*`` door, terminal or compute, and every context door. The
+  code cell channel keeps the completion of a nested call to one of these
+  (``CellChannel._keep_door_completion``), which is how the capture reads a
+  door answered inside a cell (``skill_result_events.tool_call_completions``).
+  """
+
+  return tool_id.startswith(_FMS_DOOR_PREFIX) or is_context_door_name(tool_id)
+
+
+def declared_context_doors_from_grant(
+  grant: ToolGrant | None,
+  *,
+  on_demand_tool_ids: Iterable[str] = (),
+) -> frozenset[str]:
+  """Return the context doors declared (not merely on-demand) on the child's grant."""
 
   if grant is None:
     return frozenset()
+  on_demand = frozenset(on_demand_tool_ids)
   return frozenset(
     entry.tool_id
     for entry in grant.tools
-    if entry.effect == "read"
+    if entry.tool_id not in on_demand
+    and entry.effect == "read"
     and is_context_door_name(entry.tool_id)
+  )
+
+
+def declared_context_doors(admitted_task: AdmittedTask | None) -> frozenset[str]:
+  """Return the child's declared context doors, excluding profile on-demand tools."""
+
+  if admitted_task is None:
+    return frozenset()
+  return declared_context_doors_from_grant(
+    admitted_task.tool_grant,
+    on_demand_tool_ids=_admitted_on_demand_tool_ids(admitted_task),
+  )
+
+
+def _door_gate_code(result: Mapping[str, Any]) -> str:
+  verdict_echo = result.get("verdict_echo")
+  return (
+    resolve_canonical_gate_code(
+      status=result.get("status"),
+      gate_code=result.get("gate_code"),
+      verdict_echo=verdict_echo if isinstance(verdict_echo, Mapping) else None,
+      successor=result.get("successor"),
+      blocking_root_causes=result.get("blocking_root_causes"),
+    )
+    or ""
   )
 
 
@@ -121,7 +207,7 @@ def _door_refused(result: Any) -> bool:
   status = str(result.get("status") or "").strip().lower()
   return (
     (
-      str(result.get("gate_code") or "").strip() == "STOP"
+      _door_gate_code(result) == "STOP"
       and status not in _TERMINAL_SUCCESS_STATUSES - {"staged"}
     )
     or status in _FAILURE_FMS_STATUSES
@@ -130,7 +216,7 @@ def _door_refused(result: Any) -> bool:
 
 def latest_declared_door_refusal(
   declared_doors: Iterable[str],
-  tool_events: Iterable[Mapping[str, Any]],
+  tool_events: Iterable[Any],
 ) -> dict[str, Any] | None:
   """Return the child's last declared-door answer, verbatim, when it refused.
 
@@ -144,11 +230,8 @@ def latest_declared_door_refusal(
 
   doors = frozenset(declared_doors)
   last: Mapping[str, Any] | None = None
-  for event in tool_events:
-    if (
-      event.get("type") == "tool_call_complete"
-      and event.get("tool_name") in doors
-    ):
+  for event in _iter_tool_call_completions(tool_events):
+    if event.get("tool_name") in doors:
       last = event
   if last is None or not _door_refused(last.get("result")):
     return None
@@ -192,7 +275,7 @@ def _door_result_classification(
 
   terminal = door_results[-1] if door_results else None
   if terminal is not None and _door_refused(terminal):
-    gate_code = str(terminal.get("gate_code") or "").strip()
+    gate_code = _door_gate_code(terminal)
     raw_status = str(terminal.get("status") or "").strip().lower()
     message = f"{terminal.get('tool_name')} returned {gate_code or raw_status}"
     error = terminal.get("error")
@@ -243,7 +326,7 @@ def terminal_fms_result_disposition(
     )
     return "failure" if is_fms_envelope and not recoverable else None
   if (
-    str(result.get("gate_code") or "").strip() == "STOP"
+    _door_gate_code(result) == "STOP"
     and status not in _TERMINAL_SUCCESS_STATUSES - {"staged"}
   ):
     return "failure"
@@ -320,13 +403,7 @@ def latest_successful_declared_terminal_tool_result(
 
   declared = frozenset(declared_terminal_doors)
   accepted: list[dict[str, Any]] = []
-  for entry in entries:
-    event = getattr(entry, "event", entry)
-    if (
-      not isinstance(event, Mapping)
-      or event.get("type") != "tool_call_complete"
-    ):
-      continue
+  for event in _iter_tool_call_completions(entries):
     tool_name = event.get("tool_name")
     result = event.get("result")
     dispatch = event.get("dispatch")
@@ -347,11 +424,7 @@ def latest_successful_declared_terminal_tool_result(
     )
     if candidate is not None:
       accepted.append(candidate)
-  if len(accepted) > 1:
-    raise RuntimeError(
-      "child lineage contains multiple accepted terminal tool results"
-    )
-  return accepted[0] if accepted else None
+  return accepted[-1] if accepted else None
 
 
 def classify_child_outcome(
@@ -536,7 +609,9 @@ __all__ = [
   "classify_child_outcome",
   "latest_declared_door_refusal",
   "accepted_declared_terminal_tool_result_value",
+  "declared_context_doors",
   "declared_context_doors_from_grant",
+  "declared_terminal_doors",
   "declared_terminal_doors_from_grant",
   "declared_terminal_tool_result_disposition",
   "latest_successful_declared_terminal_tool_result",

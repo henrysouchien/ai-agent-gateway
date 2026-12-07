@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 import asyncio
+import contextlib
 import copy
 import hashlib
 import inspect
@@ -11,7 +12,7 @@ import logging
 import os
 import time
 from pathlib import Path
-from typing import AbstractSet, Any, Callable, cast, Dict, get_args, Mapping, Optional, Protocol, Sequence, TYPE_CHECKING, TypeGuard
+from typing import AbstractSet, Any, Awaitable, Callable, cast, Dict, get_args, Mapping, Optional, Protocol, Sequence, TYPE_CHECKING, TypeGuard
 
 from pydantic import ValidationError
 from model_authority.bind import CapabilityBind
@@ -41,8 +42,10 @@ from .approval_policy import (
   ApprovalRequest as PolicyApprovalRequest,
   RunContext,
   ToolClass,
+  TradeRecord,
   approval_is_executable,
   approval_request_from_projection,
+  trade_act_for_tool,
   utc_now,
 )
 from .approval_store import (
@@ -50,10 +53,11 @@ from .approval_store import (
   ExecutableApprovalBinding,
   _executable_result_json,
 )
-from .approval_enrichment import effective_trade_approval_expiry_seconds, enrich_trade_approval_args
+from .approval_enrichment import enrich_trade_approval_args
 from .approval_route import (
   NO_APPROVAL_ROUTE,
   ApprovalRoute,
+  route_carries_prepared_authorization,
   route_ledger,
   route_session,
   NoApprovalRoute,
@@ -62,16 +66,24 @@ from .approval_route import (
   route_store,
 )
 from .event_log import EventLog
-from .single_user_policy import needs_human_approval
+from .single_user_policy import (
+  MONEY_CALL_WITHOUT_CAPTURED_APPROVAL,
+  approval_constraint_for_mode,
+  needs_human_approval,
+  resolve_approval_constraint,
+)
 from .tool_registration import RefusedMcpRoute, UnknownRegisteredMcpToolDescriptorError
 from .execution_identity import DispatchIdentity
 from .investment_capability_claim import (
   INVESTMENT_CAPABILITY_CLAIM_SERVER,
+  INVESTMENT_DESK_STATE_SERVER,
+  INVESTMENT_DESK_STATE_TOOLS,
   INVESTMENT_CAPABILITY_FACADE_TOOLS,
   INVESTMENT_READBACK_FACADE_TOOLS,
   INVESTMENT_JOB_PRINCIPAL_TOOLS,
   InvestmentCapabilityClaimError,
   investment_capability_claim_unavailable_error,
+  investment_capability_signing_available,
   issue_investment_capability_claim,
   issue_investment_job_principal_claim,
 )
@@ -99,18 +111,24 @@ from .tool_policy_registry import (
   ToolPolicyImplementationRegistry,
 )
 from .tool_result_semantics import classify_semantic_tool_error
-from .skill_context import current_skill, current_skill_admission
-from .skill_limits import reconcile_skill_admission
+from .skill_context import current_skill, current_skill_admission, reset_current_skill, set_current_skill
+from .skill_limits import reconcile_skill_admission, skill_admission_of_approval
 from . import tool_dispatcher_audit as _audit_helpers
 from . import tool_dispatcher_approval_lifecycle as _approval_lifecycle_helpers
 from .tool_dispatcher_approval_lifecycle import ApprovalPark
+from .tool_redaction import (
+  CONFIRMATION_KEY,
+  PLANNED_CHANGE_KEY,
+  PLANNED_CHANGE_TRUSTED_KEY,
+  DISPATCHER_ONLY_KEY_CODE,
+  dispatcher_only_key_message,
+  dispatcher_only_keys_in,
+)
+from . import money_confirmation as _money_confirmation
 from . import tool_dispatcher_runtime as _runtime_helpers
 from . import tool_dispatcher_skill_tools as _skill_tool_helpers
 from .tool_dispatcher_helpers import (
-  ApprovalCallback as ApprovalCallback,
-  ApprovalDecision as ApprovalDecision,
   ApprovalKeyQualifier as ApprovalKeyQualifier,
-  ApprovalRequest as ApprovalRequest,
   InterceptContext as InterceptContext,
   InterceptDecision as InterceptDecision,
   InterceptResult as InterceptResult,
@@ -122,8 +140,6 @@ from .tool_dispatcher_helpers import (
   TrustedToolPlanError as TrustedToolPlanError,
   ToolInterceptor as ToolInterceptor,
   ToolResult as ToolResult,
-  TransportApprovalRequest as TransportApprovalRequest,
-  TransportApprovalResult as TransportApprovalResult,
   active_local_tool_schema as _active_local_tool_schema_helper,
   format_expected_type as _format_expected_type_helper,
   json_type_name as _json_type_name_helper,
@@ -160,6 +176,35 @@ _PORTFOLIO_SCOPE_FIELDS = frozenset({"portfolio_id", "portfolio_name"})
 _CATALOG_ACTION_UNSET = object()
 _TOOL_CLASSES = frozenset(get_args(ToolClass))
 
+# The MCP metadata keys Risk reads a money call's decision from. Only
+# ``_call_mcp_tool`` sets them, from the call's claim; a caller cannot.
+APPROVAL_ID_META_KEY = "hank/approval-id"
+APPROVAL_CLAIM_META_KEY = "hank/approval-claim"
+CANCEL_INSTRUCTION_META_KEY = "hank/cancel-instruction-id"
+_APPROVAL_META_KEYS = frozenset({
+  APPROVAL_ID_META_KEY,
+  APPROVAL_CLAIM_META_KEY,
+  CANCEL_INSTRUCTION_META_KEY,
+})
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _ExecutionClaim:
+  """One executable binding's claim: the approval id and its bearer token.
+
+  The token is a bearer of one execution. It reaches the wire only as the MCP
+  call's metadata and is written nowhere else, so the object never prints it.
+  """
+
+  approval_id: str
+  token: str
+  # Set for a cancel, from the instruction its request recorded at the ask.
+  cancel_instruction_id: str | None = None
+
+  def __repr__(self) -> str:
+    return f"_ExecutionClaim(approval_id={self.approval_id!r})"
+
+
 @dataclass(slots=True, repr=False)
 class _ParentClaimedAttempt:
   """What a contained child's dispatch reached for its parent-claimed call.
@@ -169,10 +214,42 @@ class _ParentClaimedAttempt:
   the claim frontier, immediately before the handler runs; a call refused
   earlier never sets it. ``result_known`` is set only when the call returned
   an outcome the parent may record as completed.
+
+  ``claim`` is the parent's claim, handed to the child on its launch pipe for
+  the one call named by ``call_identity`` (approval id, tool call id, nonce).
+  ``take_claim`` gives it out once, to that call only.
   """
 
   may_have_executed: bool = False
   result_known: bool = False
+  claim: _ExecutionClaim | None = None
+  call_identity: tuple[str, str, str] | None = None
+
+  @classmethod
+  def for_continuation(
+    cls, continuation: Mapping[str, Any], claim_token: str | None,
+  ) -> "_ParentClaimedAttempt":
+    """The attempt of a signed continuation's one call and the claim it names."""
+
+    if claim_token is None:
+      return cls()
+    return cls(
+      claim=_ExecutionClaim(continuation["approval_id"], claim_token),
+      call_identity=(
+        continuation["approval_id"],
+        continuation["tool_call_id"],
+        continuation["nonce"],
+      ),
+    )
+
+  def take_claim(self, binding: ExecutableApprovalBinding) -> _ExecutionClaim | None:
+    claim = self.claim
+    if claim is None or self.call_identity != (
+      binding.approval_id, binding.tool_call_id, binding.nonce,
+    ):
+      return None
+    self.claim = None
+    return claim
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -197,6 +274,7 @@ class ToolDispatcherApprovalStore(Protocol):
   async def _read_executable_binding_for_executor(
     self,
     *,
+    approval_id: str,
     job_id: str,
     tool_call_id: str,
     nonce: str,
@@ -423,11 +501,16 @@ class AdmittedApprovedBinding:
 class _ParentDecidedExecutor:
   dispatcher: ToolDispatcher
   continuation: Mapping[str, Any]
+  # The parent's claim for this one call, spent by its single send.
+  attempt: _ParentClaimedAttempt = field(
+    default_factory=_ParentClaimedAttempt, repr=False,
+  )
 
   async def admit_approved_binding(
-    self, *, job_id: str, tool_call_id: str, nonce: str,
+    self, *, approval_id: str, job_id: str, tool_call_id: str, nonce: str,
   ) -> tuple[AdmittedApprovedBinding | None, dict[str, Any] | None]:
     return await self.dispatcher._admit_parent_decided_call(
+      approval_id=approval_id,
       continuation=self.continuation, job_id=job_id,
       tool_call_id=tool_call_id, nonce=nonce,
     )
@@ -438,7 +521,8 @@ class _ParentDecidedExecutor:
     on_executed_prepared_call: Callable[[PreparedToolCall], None] | None,
   ) -> ToolResult:
     return await self.dispatcher._execute_parent_admitted_binding(
-      admitted, continuation=self.continuation, abort_event=abort_event,
+      admitted, continuation=self.continuation, attempt=self.attempt,
+      abort_event=abort_event,
       on_executed_prepared_call=on_executed_prepared_call,
     )
 
@@ -461,7 +545,6 @@ class ToolDispatcher:
     mcp_client: "McpClientManager",
     local_tool_handlers: Dict[str, LocalToolHandler] | None = None,
     needs_approval: Callable[..., bool] | None = None,
-    request_approval: ApprovalCallback | None = None,
     event_log: EventLog | None = None,
     approval_key_qualifier: ApprovalKeyQualifier | None = None,
     interceptors: Sequence[ToolInterceptor] | None = None,
@@ -478,8 +561,6 @@ class ToolDispatcher:
     approval_route: ApprovalRoute = NO_APPROVAL_ROUTE,
     get_tool_definitions: Callable[[], list[dict[str, Any]]] | None = None,
     allowed_mcp_tools_by_server: Mapping[str, AbstractSet[str]] | None = None,
-    mcp_scope_context: str = "skill",
-    describe_mcp_scope_block: Callable[[str | None, str], str | None] | None = None,
     commercial_work_start: Any | None = None,
     commercial_irreversible_recheck: Callable[[Any], None] | None = None,
     commercial_mcp_servers: frozenset[str] | None = None,
@@ -498,6 +579,9 @@ class ToolDispatcher:
     *,
     capability_bind: CapabilityBind,
     run_context: RunContext,
+    # A sealed child's refusal of a call before its handler or scope is read
+    # (an on-demand tool not yet loaded): the typed error to return, or None.
+    call_gate: Callable[[str], Mapping[str, Any] | None] | None = None,
   ) -> None:
     self._mcp = mcp_client
     self._capability_bind = capability_bind
@@ -609,7 +693,6 @@ class ToolDispatcher:
       self._local_tool_classes = local_tool_classes
       self._local_catalog_actions = local_catalog_actions
     self._needs_approval = self._normalize_needs_approval(needs_approval)
-    self._request_approval = request_approval
     self._event_log = event_log
     self._boundary_event_log = _BoundaryEventLogProjection(self)
     self._approval_key_qualifier = approval_key_qualifier
@@ -656,8 +739,7 @@ class ToolDispatcher:
     self._run_context = run_context
     self._research_file_activity_owner = self._refuse_unbound_research_file_activity
     self._get_tool_definitions = get_tool_definitions
-    self._mcp_scope_context = mcp_scope_context
-    self._describe_mcp_scope_block = describe_mcp_scope_block
+    self._call_gate = call_gate
     self._commercial_work_start = commercial_work_start
     self._commercial_irreversible_recheck = commercial_irreversible_recheck
     self._commercial_mcp_servers = commercial_mcp_servers or frozenset()
@@ -823,6 +905,9 @@ class ToolDispatcher:
     local_handler_scopes: Mapping[
       str, Callable[[LocalToolHandler], LocalToolHandler]
     ] | None = None,
+    extra_local_handlers: Mapping[str, LocalToolHandler] | None = None,
+    excluded_tools: AbstractSet[str] | Sequence[str] | None = None,
+    call_gate: Callable[[str], Mapping[str, Any] | None] | None = None,
   ) -> "ToolDispatcher":
     """Return the dispatcher a fork child runs on.
 
@@ -840,6 +925,8 @@ class ToolDispatcher:
     so a rotation re-binds runner and dispatcher as one object. A fork runs
     under this dispatcher's credential mode, whatever the child identity
     carries: it never makes a weaker MCP identity check than its parent.
+    Its call gate is the fork's own ceiling, never a closure over its parent's
+    mutable sealed tool set.
     """
 
     local = dict(self._local)
@@ -848,8 +935,13 @@ class ToolDispatcher:
       if not callable(stock):
         raise KeyError(tool_name)
       local[tool_name] = scope(stock)
+    for tool_name, handler in (extra_local_handlers or {}).items():
+      local[tool_name] = handler
+    for excluded in (excluded_tools or ()):
+      local.pop(excluded, None)
     clone = copy.copy(self)
     clone._local = local
+    clone._call_gate = call_gate
     clone._event_log = event_log
     clone._session_id = session_id
     clone._capability_bind = capability_bind
@@ -887,10 +979,6 @@ class ToolDispatcher:
   def mcp_client(self) -> "McpClientManager":
     return self._mcp
 
-  @property
-  def allowed_mcp_tools_by_server(self) -> Mapping[str, AbstractSet[str]] | None:
-    return self._allowed_mcp_tools_by_server
-
   def bind_tool_definitions(
     self,
     definitions: Sequence[Mapping[str, Any]] | Callable[[], Sequence[Mapping[str, Any]]],
@@ -922,12 +1010,7 @@ class ToolDispatcher:
     self,
     tool_name: str,
   ) -> tuple[Mapping[str, Any] | None, Dict[str, Any] | None]:
-    return _active_local_tool_schema_helper(
-      self._get_tool_definitions,
-      tool_name,
-      channel=getattr(self._session, "channel", None),
-      profile_name=getattr(self._run_context, "profile_name", None),
-    )
+    return _active_local_tool_schema_helper(self._get_tool_definitions, tool_name)
 
   @staticmethod
   def _json_type_name(value: Any) -> str:
@@ -1220,6 +1303,17 @@ class ToolDispatcher:
     registry_scope: DeclaredRegistryScope,
   ) -> ToolExecutionContext:
     run_context = self._resolve_run_context()
+    # An autonomous session names its physical control run and, for a jobs-store
+    # run, its durable job: every call in it (a ``run_agent`` child's included,
+    # which dispatches on its parent's session) binds those, so a build ledger row
+    # carries the job, the control run, and the call. An interactive session names
+    # neither, so a top-level skill run stays its own binding.
+    enclosing_control_run_id = _scope_text(
+      getattr(self._session, "autonomous_control_run_id", None)
+    )
+    enclosing_jobs_store_job_id = _scope_text(
+      getattr(self._session, "autonomous_jobs_store_job_id", None)
+    )
     return ToolExecutionContext(
       registry_scope=replace(registry_scope),
       tool_call_id=tool_call_id,
@@ -1232,11 +1326,17 @@ class ToolDispatcher:
       resolved_qualifier=qualifier,
       abort_event=abort_event,
       skill_run_id=skill_run_id,
+      job_id=(
+        enclosing_jobs_store_job_id
+        or getattr(run_context, "job_id", None)
+        or skill_run_id
+        or run_context.run_id
+      ),
       step_id=step_id,
       workspace_dir=workspace_dir,
       batch_id=batch_id,
       request_id=run_context.request_id,
-      run_id=run_context.run_id,
+      run_id=enclosing_control_run_id or run_context.run_id,
       user_id=run_context.user_id,
       profile=run_context.profile,
       profile_name=run_context.profile_name,
@@ -1308,6 +1408,12 @@ class ToolDispatcher:
   ) -> PreparedToolCall:
     """Prepare one immutable call before redaction, approval, and retry."""
 
+    forged = dispatcher_only_keys_in(tool_input)
+    if forged:
+      raise ToolInputPreparationError({
+        "code": DISPATCHER_ONLY_KEY_CODE,
+        "message": dispatcher_only_key_message(tool_name, forged),
+      })
     tool_input = self._coerce_stringified_json_fields(tool_name, dict(tool_input))
     tool_input = self._apply_research_scope_default(tool_name, tool_input)
 
@@ -1671,6 +1777,17 @@ class ToolDispatcher:
 
     return self.registered_tool_declaration(tool_name)
 
+  @staticmethod
+  def _approval_constraint(
+    tool_name: str,
+    declaration: ToolRegistrationDeclaration | None,
+  ) -> ApprovalConstraint:
+    """The constraint a call's registration states, read where the request is built."""
+
+    if declaration is None:
+      return resolve_approval_constraint(tool_name)
+    return approval_constraint_for_mode(declaration.semantics.approval.mode)
+
   def registered_approval_requirement(
     self,
     declaration: ToolRegistrationDeclaration,
@@ -1686,7 +1803,10 @@ class ToolDispatcher:
       raise TypeError("prepared_call must be an exact PreparedToolCall")
 
     policy = declaration.semantics.approval
-    approval_required = needs_human_approval(declaration.semantics.effect)
+    approval_required = needs_human_approval(
+      declaration.semantics.effect,
+      approval_constraint_for_mode(policy.mode),
+    )
     if not approval_required or policy.cache_key is None:
       return approval_required, None
     return True, registry.execute_approval_cache_key(
@@ -1858,6 +1978,9 @@ class ToolDispatcher:
         return None, error
     dispatch_context = dict(binding.dispatch_context)
     dispatch_context.pop("registry_scope", None)
+    dispatch_context.pop("job_id", None)
+    dispatch_context.pop("build_run_id", None)
+    dispatch_context.pop("fms_resume", None)
     return AdmittedApprovedBinding(
       binding=binding, decision=decision, context=context,
       registry_scope=registry_scope, dispatch_context=dispatch_context,
@@ -1867,6 +1990,7 @@ class ToolDispatcher:
   async def admit_approved_binding(
     self,
     *,
+    approval_id: str,
     job_id: str,
     tool_call_id: str,
     nonce: str,
@@ -1905,6 +2029,7 @@ class ToolDispatcher:
       )
     try:
       binding, decision = await store._read_executable_binding_for_executor(
+        approval_id=approval_id,
         job_id=job_id,
         tool_call_id=tool_call_id,
         nonce=nonce,
@@ -1948,11 +2073,12 @@ class ToolDispatcher:
     )
 
   async def execute_approved_binding(
-    self, *, job_id: str, tool_call_id: str, nonce: str,
+    self, *, approval_id: str, job_id: str, tool_call_id: str, nonce: str,
     abort_event: asyncio.Event | None,
     on_executed_prepared_call: Callable[[PreparedToolCall], None] | None,
   ) -> ToolResult:
     admitted, error = await self.admit_approved_binding(
+      approval_id=approval_id,
       job_id=job_id, tool_call_id=tool_call_id, nonce=nonce,
     )
     if error is not None:
@@ -1966,14 +2092,25 @@ class ToolDispatcher:
   def parent_decided_executor(
     self,
     continuation: Mapping[str, Any],
+    *,
+    claim_token: str | None = None,
   ) -> "ApprovedBindingExecutor":
-    """Bind a signed launch continuation as the resumed call's executor."""
+    """Bind a signed launch continuation as the resumed call's executor.
 
-    return _ParentDecidedExecutor(self, dict(continuation))
+    ``claim_token`` is the parent's claim, read from the child's launch pipe
+    and checked against the signed continuation's digest. It is named by this
+    continuation's one call, once.
+    """
+
+    return _ParentDecidedExecutor(
+      self, dict(continuation),
+      _ParentClaimedAttempt.for_continuation(continuation, claim_token),
+    )
 
   async def _admit_parent_decided_call(
     self,
     *,
+    approval_id: str,
     continuation: Mapping[str, Any],
     job_id: str,
     tool_call_id: str,
@@ -1995,8 +2132,8 @@ class ToolDispatcher:
       )
     if (
       context.tenant is None
+      or continuation.get("approval_id") != approval_id
       or continuation.get("job_id") != job_id
-      or context.job_id != job_id
       or continuation.get("tool_call_id") != tool_call_id
       or continuation.get("nonce") != nonce
       or continuation.get("tenant_storage_id") != context.tenant.storage_id
@@ -2005,6 +2142,15 @@ class ToolDispatcher:
         "approval_binding_call_identity_mismatch",
         "The signed continuation is not the executing job's original call.",
       )
+    if context.job_id != job_id:
+      attempt_lineage = (
+        self._identity.attempt_lineage if self._identity is not None else None
+      )
+      if attempt_lineage is None or not await attempt_lineage(job_id):
+        return None, self._approved_binding_error(
+          "approval_binding_call_identity_mismatch",
+          "The signed continuation is not the executing job's original call.",
+        )
     try:
       decision = approval_request_from_projection(
         continuation["decision_request"]
@@ -2040,36 +2186,19 @@ class ToolDispatcher:
       context=context, binding=binding, decision=decision, completed=None,
     )
 
-  async def execute_parent_decided_call(
-    self, *, continuation: Mapping[str, Any], job_id: str,
-    tool_call_id: str, nonce: str, abort_event: asyncio.Event | None,
-    on_executed_prepared_call: Callable[[PreparedToolCall], None] | None,
-  ) -> ToolResult:
-    admitted, error = await self._admit_parent_decided_call(
-      continuation=continuation, job_id=job_id,
-      tool_call_id=tool_call_id, nonce=nonce,
-    )
-    if error is not None:
-      return None, error
-    assert admitted is not None
-    return await self._execute_parent_admitted_binding(
-      admitted, continuation=continuation, abort_event=abort_event,
-      on_executed_prepared_call=on_executed_prepared_call,
-    )
-
   async def _execute_parent_admitted_binding(
     self, admitted: AdmittedApprovedBinding, *,
-    continuation: Mapping[str, Any], abort_event: asyncio.Event | None,
+    continuation: Mapping[str, Any], attempt: _ParentClaimedAttempt,
+    abort_event: asyncio.Event | None,
     on_executed_prepared_call: Callable[[PreparedToolCall], None] | None,
   ) -> ToolResult:
     binding = admitted.binding
-    parent_attempt = _ParentClaimedAttempt()
     result = await self._settle_decided_binding(
       admitted=admitted,
       tool_call_id=binding.tool_call_id,
       abort_event=abort_event,
       on_executed_prepared_call=on_executed_prepared_call,
-      parent_attempt=parent_attempt,
+      parent_attempt=attempt,
     )
     route = self._approval_route
     writer = (
@@ -2079,12 +2208,13 @@ class ToolDispatcher:
     if (
       continuation.get("decision") == "approved"
       and writer is not None
-      and parent_attempt.result_known
+      and attempt.result_known
     ):
       # The parent holds the claim and completes it only with an outcome the
       # call actually returned; a refused, raised or uncertain call sends no
       # frame, so its claim stays outcome-unknown. The child has no ledger
       # path to record anything itself.
+      attempt.result_known = False  # one frame per attempt: a later send has none
       try:
         result_json = _executable_result_json(result)
       except (TypeError, ValueError):
@@ -2130,8 +2260,8 @@ class ToolDispatcher:
         request=decision,
       )
       return None, self._approved_binding_error(
-        "user_denied",
-        self._approval_denial_message(decision.decision_reason),
+        "policy_denied" if decision.state == "auto_denied" else "user_denied",
+        self._approval_denial_message(decision),
         request=decision,
         next_call="Return the denied decision to the original job without executing or retrying this call.",
       )
@@ -2182,23 +2312,40 @@ class ToolDispatcher:
       parent_attempt=parent_attempt,
     )
     try:
-      execution = self._dispatch_prepared_with_approval(
-        tool_call_id,
-        binding.tool_name,
-        prepared_call,
-        executable_approval=verified,
-        registry_scope=admitted.registry_scope,
-        abort_event=abort_event,
-        on_executed_prepared_call=on_executed_prepared_call,
-        **cast(dict[str, Any], admitted.dispatch_context),
-      )
-    except TypeError:
+      skill_admission = skill_admission_of_approval(decision.skill)
+    except (TypeError, ValueError):
       return None, self._approved_binding_error(
         "approval_binding_operand_mismatch",
         "The durable call lacks its exact original execution context.",
         request=decision,
       )
-    return await execution
+    # A call asked under a skill admission runs under it, as its original dispatch did.
+    # A call asked under none leaves the executing context as it is.
+    admission_token = (
+      set_current_skill(skill_admission) if skill_admission is not None else None
+    )
+    try:
+      try:
+        execution = self._dispatch_prepared_with_approval(
+          tool_call_id,
+          binding.tool_name,
+          prepared_call,
+          executable_approval=verified,
+          registry_scope=admitted.registry_scope,
+          abort_event=abort_event,
+          on_executed_prepared_call=on_executed_prepared_call,
+          **cast(dict[str, Any], admitted.dispatch_context),
+        )
+      except TypeError:
+        return None, self._approved_binding_error(
+          "approval_binding_operand_mismatch",
+          "The durable call lacks its exact original execution context.",
+          request=decision,
+        )
+      return await execution
+    finally:
+      if admission_token is not None:
+        reset_current_skill(admission_token)
 
   async def dispatch_prepared(
     self,
@@ -2339,6 +2486,10 @@ class ToolDispatcher:
         ),
         own_prepared=own_prepared,
       )
+    except _money_confirmation.MoneyConfirmationRefused as refusal:
+      # No confirmation, no ask: the refusal leaves nothing parked (see
+      # ``_run_approval_lifecycle``).
+      return None, refusal.error
     finally:
       close = getattr(prepared_to_close, "close", None)
       if callable(close):
@@ -2421,11 +2572,20 @@ class ToolDispatcher:
     ):
       return None, {
         "code": "role_policy_denied",
-        "message": f"Role '{self._role}' is not authorized to execute '{tool_name}'",
+        "message": (
+          f"Role '{self._role}' is not authorized to execute '{tool_name}' in this "
+          "session, so it did not run: running it needs authority this session "
+          "does not hold, and calling it again here returns this same refusal."
+        ),
       }
 
     if abort_event is not None and abort_event.is_set():
       raise asyncio.CancelledError()
+
+    if self._call_gate is not None:
+      gate_refusal = self._call_gate(tool_name)
+      if gate_refusal is not None:
+        return None, dict(gate_refusal)
 
     input_schema_error = self._validate_local_tool_input(tool_call_id, tool_name, tool_input)
     if input_schema_error is not None:
@@ -2506,18 +2666,50 @@ class ToolDispatcher:
     ) = None
     # This claims one original call attempt, not exactly-once effects. A raised
     # or cancelled consumer leaves its claim intact; no retry or time takeover.
-    execution_claim_token: str | None = None
+    # ``execution_claim`` is what the call may name to Risk: its own claim, or a
+    # contained child's parent claim, given out once and only to its own call.
+    execution_claim: _ExecutionClaim | None = None
     execution_result_known = False
 
     async def claim_original_call() -> ToolResult | None:
-      nonlocal execution_claim_token
+      nonlocal execution_claim
       store = self._approval_store
       if executable_approval is None:
         return None
+      # A cancel's instruction is the one its request recorded at the ask; the
+      # claim carries that id to the wire and nothing else supplies it.
+      recorded_cancel = _money_confirmation.recorded_cancel_instruction(
+        executable_approval.decision,
+      )
+      cancel_instruction_id = (
+        recorded_cancel.instruction_id if recorded_cancel is not None else None
+      )
       if executable_approval.parent_attempt is not None:
-        # The parent's claim already stands; from here the call may run.
+        # The parent's claim already stands, and its late-cancel check ran in its
+        # ``continue_approval`` before the claim; from here the call may run.
         executable_approval.parent_attempt.may_have_executed = True
+        parent_claim = executable_approval.parent_attempt.take_claim(
+          executable_approval.binding,
+        )
+        execution_claim = (
+          replace(parent_claim, cancel_instruction_id=cancel_instruction_id)
+          if parent_claim is not None else None
+        )
         return None
+      if _money_confirmation.cancel_instruction_lapsed(
+        executable_approval.decision, utc_now(),
+      ):
+        # Refused before the claim: nothing is claimed, so the binding stays
+        # unclaimed and the person asks again for a new instruction.
+        return None, self._approved_binding_error(
+          _money_confirmation.INSTRUCTION_LAPSED,
+          "The cancel instruction lapsed before this approval. Nothing was cancelled.",
+          request=executable_approval.decision,
+          next_call=(
+            "Do not retry this call. Ask to cancel the order again; that composes "
+            "a new instruction for a new approval."
+          ),
+        )
       assert store is not None, "captured executable approval requires its ledger"
       claim_token = os.urandom(16).hex()
       try:
@@ -2537,22 +2729,61 @@ class ToolDispatcher:
         )
       if completed is not None:
         return completed
-      execution_claim_token = claim_token
+      execution_claim = _ExecutionClaim(
+        executable_approval.binding.approval_id,
+        claim_token,
+        cancel_instruction_id=cancel_instruction_id,
+      )
       return None
 
-    def note_unknown_execution(error: dict[str, Any]) -> None:
+    def note_unknown_execution(
+      error: dict[str, Any],
+      invocation_report: McpInvocationReport | None = None,
+    ) -> None:
+      """Mark a failed call that may have run: its effect outcome is unknown.
+
+      A claimed call (its own claim, or a parent attempt that may have run)
+      returns that outcome to its job. An MCP call the client sent and got no
+      result for, and does not replay on a dropped response stream (anything
+      but a declared idempotent read), may have run too: the model is told
+      that, not that it failed.
+      """
+      if error.get("code") == MONEY_CALL_WITHOUT_CAPTURED_APPROVAL:
+        # Refused before send: the effect is known to be none. The parent's
+        # claim stays outcome-unknown through the invocation report alone.
+        return
       attempt = (
         executable_approval.parent_attempt
         if executable_approval is not None else None
       )
-      if execution_claim_token is not None or (
+      claimed = execution_claim is not None or (
         attempt is not None and attempt.may_have_executed
-      ):
-        data = error.setdefault("data", {})
-        data["execution_outcome"] = "unknown"
+      )
+      sent_without_result = (
+        invocation_report is not None
+        and invocation_report.certainty == "unknown"
+        and not invocation_report.replays_dropped_stream
+      )
+      if not (claimed or sent_without_result):
+        return
+      data = error.setdefault("data", {})
+      data["execution_outcome"] = "unknown"
+      if claimed:
         data["next_call"] = (
           "Return the original call's unknown effect outcome to its job; "
           "do not retry or reauthorize this call."
+        )
+        return
+      cause = str(error.get("message") or "").strip()
+      error["message"] = (
+        "This call was sent and may have run; its result was not received"
+        + (f" ({cause})" if cause else "")
+        + "."
+      )
+      if data.get("next_call") is None:
+        data["next_call"] = (
+          "Check the current state of what this call changes before calling "
+          "it again; do not report it as failed."
         )
     if local_handler is not None:
       tool_ctx = self._new_tool_execution_context(
@@ -2566,6 +2797,15 @@ class ToolDispatcher:
         workspace_dir=workspace_dir,
         batch_id=batch_id,
       )
+      if executable_approval is not None:
+        fms_resume = executable_approval.binding.dispatch_context.get("fms_resume")
+        if isinstance(fms_resume, Mapping):
+          raw_clock = fms_resume.get("run_clock_iso")
+          raw_run_id = fms_resume.get("run_id")
+          if isinstance(raw_clock, str) and raw_clock.strip():
+            tool_ctx.planned_run_clock_iso = raw_clock.strip()
+          if isinstance(raw_run_id, str) and raw_run_id.strip():
+            tool_ctx.planned_run_id = raw_run_id.strip()
       if (
         tool_name == "fms_persist_business_model"
         and route_ledger(self._approval_route) is not None
@@ -2733,13 +2973,19 @@ class ToolDispatcher:
             "exact-write plan."
           ),
         }
-      if isinstance(
-        self._approval_route,
-        ParentDelegatedApprovalRoute,
-      ) and self._plan_requires_prepared_custody(
-        tool_name,
-        trusted_plan,
-        registered_prepared_authorization,
+      # Only a registered raw-patch authorization is applied from the approval
+      # ledger (its reference resolves to a row and prepared bytes the ledger
+      # owner wrote). A BusinessModel or reviewed-change plan executes in this
+      # process on its own custody (the FMS checkpoint in the research repo).
+      if (
+        registered_prepared_authorization is not None
+        and not route_carries_prepared_authorization(
+          self._approval_route,
+          human_hold=needs_human_approval(
+            self._resolve_tool_class(tool_name),
+            self._approval_constraint(tool_name, registered_approval_declaration),
+          ),
+        )
       ):
         return None, {
           "code": "planned_write_prepared_custody_unsupported",
@@ -2760,6 +3006,7 @@ class ToolDispatcher:
             trusted_plan,
           )
           if trusted_plan is not None
+          and route_ledger(self._approval_route) is not None
           else None
         )
         resume_approval_request = None
@@ -2982,7 +3229,8 @@ class ToolDispatcher:
             )
           approval_args_redacted = {
             **approval_args_redacted,
-            "planned_change": trusted_plan.approval_review(),
+            PLANNED_CHANGE_KEY: trusted_plan.approval_review(),
+            PLANNED_CHANGE_TRUSTED_KEY: True,
           }
         execution_context = self._executing_context()
         lifecycle = (
@@ -3022,11 +3270,22 @@ class ToolDispatcher:
                   if advertised_tool_names is not None else None
                 ),
                 "skill_run_id": skill_run_id,
+                **({"job_id": self._run_context.job_id} if self._run_context.job_id else {}),
                 "step_id": step_id,
                 "workspace_dir": workspace_dir,
                 "batch_id": batch_id,
                 "capture_readable_resource_snapshot": capture_readable_resource_snapshot,
                 "allow_uncertain_mcp_replay": allow_uncertain_mcp_replay,
+                **(
+                  {
+                    "fms_resume": {
+                      "run_clock_iso": tool_ctx.planned_run_clock_iso,
+                      "run_id": tool_ctx.planned_run_id,
+                    }
+                  }
+                  if tool_ctx is not None and tool_ctx.planned_run_clock_iso
+                  else {}
+                ),
               },
               job_id=execution_context.job_id if execution_context is not None else None,
               tenant_storage_id=(
@@ -3047,6 +3306,10 @@ class ToolDispatcher:
             qualifier=qualifier,
             reason=approval_reason,
             allow_persistent=allow_persistent,
+            approval_constraint=self._approval_constraint(
+              tool_name,
+              registered_approval_declaration,
+            ),
             approval_reuse_mode=approval_reuse_mode,
             approval_reuse_key=approval_reuse_key,
             approval_identity=(
@@ -3061,6 +3324,9 @@ class ToolDispatcher:
             resume_approval_request=resume_approval_request,
             approval_args_redacted=approval_args_redacted,
             approval_args_hash=approval_args_hash,
+            skill_run_id=skill_run_id,
+            workspace_dir=workspace_dir,
+            batch_id=batch_id,
           )
         )
       except ApprovalPark:
@@ -3215,11 +3481,18 @@ class ToolDispatcher:
           ),
         }
       if not lifecycle.get("approved"):
-        decision_source = "user_denied"
-        error_dict = {
-          "code": "user_denied",
-          "message": self._approval_denial_message(approval_request_record.decision_reason),
+        error_code, decision_source = self._approval_refusal_code_and_source(
+          approval_request_record
+        )
+        error_dict: Dict[str, Any] = {
+          "code": error_code,
+          "message": self._approval_denial_message(approval_request_record),
         }
+        if approval_request_record is not None:
+          error_dict["data"] = {
+            "approval_id": approval_request_record.approval_id,
+            "tool_call_id": tool_call_id,
+          }
         self._emit_approval_decided(
           tool_call_id,
           tool_name,
@@ -3247,7 +3520,7 @@ class ToolDispatcher:
         }
       if isinstance(registered_mcp_call, RegisteredMcpPlannedToolCall):
         final_tool_input = registered_mcp_call.materialize_authorized_input(
-          tool_call_id
+          approval_request_record.approval_id
         )
       self._emit_approval_decided(
         tool_call_id,
@@ -3282,7 +3555,7 @@ class ToolDispatcher:
         # verifies these original operands, and owns claim/receipt concurrency.
         final_tool_input = {
           **tool_input,
-          "authorization_ref": encode_reference(tool_call_id),
+          "authorization_ref": encode_reference(approval_request_record.approval_id),
         }
       await self._record_durable_approval_decided(
         tool_call_id,
@@ -3326,11 +3599,22 @@ class ToolDispatcher:
                 if advertised_tool_names is not None else None
               ),
               "skill_run_id": skill_run_id,
+              **({"job_id": self._run_context.job_id} if self._run_context.job_id else {}),
               "step_id": step_id,
               "workspace_dir": workspace_dir,
               "batch_id": batch_id,
               "capture_readable_resource_snapshot": capture_readable_resource_snapshot,
               "allow_uncertain_mcp_replay": allow_uncertain_mcp_replay,
+              **(
+                {
+                  "fms_resume": {
+                    "run_clock_iso": tool_ctx.planned_run_clock_iso,
+                    "run_id": tool_ctx.planned_run_id,
+                  }
+                }
+                if tool_ctx is not None and tool_ctx.planned_run_clock_iso
+                else {}
+              ),
             },
             job_id=execution_context.job_id if execution_context is not None else None,
             tenant_storage_id=(
@@ -3351,25 +3635,37 @@ class ToolDispatcher:
           qualifier=qualifier,
           reason=approval_reason,
           allow_persistent=allow_persistent,
+          approval_constraint=self._approval_constraint(
+            tool_name,
+            registered_approval_declaration,
+          ),
           approval_reuse_mode=approval_reuse_mode,
           approval_reuse_key=approval_reuse_key,
           approval_args_redacted=approval_args_redacted,
           approval_args_hash=approval_args_hash,
+          skill_run_id=skill_run_id,
+          workspace_dir=workspace_dir,
+          batch_id=batch_id,
         )
         approval_request_record = lifecycle.get("request")
         if not lifecycle.get("approved"):
-          decision_source = "user_denied"
+          error_code, decision_source = self._approval_refusal_code_and_source(
+            approval_request_record
+          )
           error_dict = {
-            "code": "user_denied",
-            "message": self._approval_denial_message(
-              approval_request_record.decision_reason if approval_request_record else None
-            ),
+            "code": error_code,
+            "message": self._approval_denial_message(approval_request_record),
           }
+          if approval_request_record is not None:
+            error_dict["data"] = {
+              "approval_id": approval_request_record.approval_id,
+              "tool_call_id": tool_call_id,
+            }
           self._emit_approval_decided(
             tool_call_id,
             tool_name,
             outcome="denied",
-            decision_source=decision_source,
+            decision_source=lifecycle.get("decision_source") or decision_source,
             allow_tool_type_applied=lifecycle["allow_tool_type"],
             request=approval_request_record,
           )
@@ -3400,39 +3696,11 @@ class ToolDispatcher:
           allow_tool_type_applied=lifecycle["allow_tool_type"],
           request=approval_request_record,
         )
-      elif self._request_approval is None:
+      else:
         return None, {
           "code": "approval_required",
           "message": f"Tool '{tool_name}' requires approval but no approval handler is configured",
         }
-      else:
-        allow_persistent = not dynamic_ask
-        approval_reason = ir.pending_ask.message if ir.pending_ask is not None else ""
-        approval_tool_input = self._approval_transport_input(tool_name, tool_input)
-        approval_request = ApprovalRequest(
-          tool_call_id=tool_call_id,
-          nonce=os.urandom(8).hex(),
-          tool_name=tool_name,
-          tool_input=approval_tool_input,
-          resolved_qualifier=qualifier,
-          reason=approval_reason,
-          allow_persistent_approval=allow_persistent,
-        )
-        decision = await self._request_approval(approval_request)
-        self._emit_approval_decided(
-          tool_call_id,
-          tool_name,
-          outcome="approved" if decision.approved else "denied",
-          decision_source="user_approved" if decision.approved else "user_denied",
-          allow_tool_type_applied=False,
-          decision_reason=decision.reason,
-          approval_id=approval_request.approval_id,
-        )
-        if not decision.approved:
-          return None, {
-            "code": "user_denied",
-            "message": self._approval_denial_message(decision.reason),
-          }
 
     result: Optional[Any]
     error: Optional[Dict[str, Any]]
@@ -3510,6 +3778,12 @@ class ToolDispatcher:
         completed = await claim_original_call()
         if completed is not None:
           return completed
+        if on_executed_prepared_call is not None:
+          on_executed_prepared_call(
+            registered_prepared_call
+            if isinstance(registered_prepared_call, PreparedToolCall)
+            else PreparedToolCall(final_tool_input)
+          )
         try:
           exact_result = planned_executor(
             trusted_plan.prepared,
@@ -3540,6 +3814,12 @@ class ToolDispatcher:
         completed = await claim_original_call()
         if completed is not None:
           return completed
+        if on_executed_prepared_call is not None:
+          on_executed_prepared_call(
+            registered_prepared_call
+            if isinstance(registered_prepared_call, PreparedToolCall)
+            else PreparedToolCall(final_tool_input)
+          )
         try:
           result, error = await local_handler(final_tool_input, **local_kwargs)
         except Exception as exc:
@@ -3569,83 +3849,49 @@ class ToolDispatcher:
         and callable(getattr(self._mcp, "is_per_user_server", None))
         and self._mcp.is_per_user_server(server)
       )
-      invocation_report = (
-        McpInvocationReport(certainty="settled")
-        if executable_approval is not None
-        else None
-      )
+      # Every MCP call reports whether its outcome is known: a call sent with
+      # no result back may have run, and note_unknown_execution says so.
+      invocation_report = McpInvocationReport(certainty="settled")
       if server and server in self._mcp_meta_inject_servers:
-        resolved_risk_user_id = (
-          self._risk_user_id
-          if (
-            isinstance(self._risk_user_id, int)
-            and not isinstance(self._risk_user_id, bool)
-            and self._risk_user_id > 0
-          )
-          else None
+        meta, resolved_risk_user_id = await self._mcp_base_meta(
+          tool_call_id=tool_call_id,
+          skill_run_id=skill_run_id,
+          workspace_dir=workspace_dir,
+          batch_id=batch_id,
         )
-        if self._credentials_resolver_active and resolved_risk_user_id is None:
-          raise RuntimeError("MCP meta user_id is required in strict mode")
-        meta = {
-          "session_id": self._session_id,
-          "user_id": str(resolved_risk_user_id) if resolved_risk_user_id is not None else None,
-          "channel": self._channel,
-          "role": self._role,
-        }
-        # A gateway-minted session carries an issuer for the delegated bearer an
-        # agent tool callback presents (purpose=agent_tool_callback, one per turn);
-        # a session without one (a runtime child restored from launch secrets)
-        # presents its own token, whose stored purpose already names the runtime.
-        callback_issuer = getattr(self._session, "tool_callback_token_issuer", None)
-        caller_session_token = getattr(self._session, "session_token", None)
-        if callable(callback_issuer):
-          meta["session_token"] = callback_issuer(
-            str(self._run_context.request_id or tool_call_id or self._session_id)
-          )
-        elif caller_session_token is not None:
-          meta["session_token"] = caller_session_token
-        research_binding = session_research_binding(
-          self._session, executing_context=self._executing_context(),
-        )
-        if research_binding.research_file_id is not None:
-          meta["research_file_id"] = research_binding.research_file_id
-        meta.update(
-          self._mcp_meta_run_context(
-            skill_run_id=skill_run_id,
-            workspace_dir=workspace_dir,
-          )
-        )
-        # A session-scoped run keeps its ``[S_N]`` rows in the session registry,
-        # which the run id in this meta does not name; a product route a tool
-        # calls back into reads them only from the scope it is handed. A run
-        # scope is the run id above, so it adds nothing.
-        declared_registry_scope = self._resolve_run_context().registry_scope
-        if (
-          isinstance(declared_registry_scope, RegistryScope)
-          and declared_registry_scope.scope_type == "session"
-        ):
-          meta["registry_scope_type"] = declared_registry_scope.scope_type
-          meta["registry_scope_id"] = declared_registry_scope.scope_id
-        if batch_id is not None:
-          meta["batch_id"] = str(batch_id)
         if (
           server == INVESTMENT_CAPABILITY_CLAIM_SERVER
           and lifecycle_tool_name in INVESTMENT_JOB_PRINCIPAL_TOOLS
+        ) or (
+          server == INVESTMENT_DESK_STATE_SERVER
+          and lifecycle_tool_name in INVESTMENT_DESK_STATE_TOOLS
         ):
           run_context = self._resolve_run_context()
           executing_context = self._executing_context()
           try:
-            meta["investment_capability_claim"] = (
-              issue_investment_job_principal_claim(
-                user_id=str(resolved_risk_user_id or ""),
-                tenant=executing_context.tenant if executing_context is not None else None,
-                session_id=str(self._session_id or run_context.session_id or ""),
-                channel=str(self._channel or run_context.channel or ""),
+            claim_signer = getattr(self._mcp, "_user_claim_signer", None)
+            broker_sign = getattr(claim_signer, "sign_investment_job_principal_claim", None)
+            if (
+              not investment_capability_signing_available()
+              and callable(broker_sign)
+            ):
+              meta["investment_capability_claim"] = await asyncio.to_thread(
+                broker_sign,
                 tool_name=lifecycle_tool_name,
-                request_id=str(run_context.request_id or ""),
                 jti=str(tool_call_id or ""),
               )
-            )
+            else:
+              meta["investment_capability_claim"] = (
+                issue_investment_job_principal_claim(
+                  user_id=str(resolved_risk_user_id or ""),
+                  tenant=executing_context.tenant if executing_context is not None else None,
+                  session_id=str(self._session_id or run_context.session_id or ""),
+                  channel=str(self._channel or run_context.channel or ""),
+                  tool_name=lifecycle_tool_name,
+                  request_id=str(run_context.request_id or ""),
+                  jti=str(tool_call_id or ""),
+                )
+              )
           except InvestmentCapabilityClaimError:
             return None, investment_capability_claim_unavailable_error(
               subject=f"tool '{lifecycle_tool_name}'",
@@ -3707,11 +3953,15 @@ class ToolDispatcher:
           if lifecycle_tool_name == "start_quant_research":
             trusted_research_file_id = run_context.research_file_id
             request_payload = final_tool_input.get("request")
-            request_research_file_id = (
-              request_payload.get("research_file_id")
-              if isinstance(request_payload, dict)
-              else None
-            )
+            if not isinstance(request_payload, dict):
+              return None, {
+                "code": "invalid_input",
+                "message": (
+                  "start_quant_research requires 'request' to be a JSON object "
+                  "(not a JSON string)."
+                ),
+              }
+            request_research_file_id = request_payload.get("research_file_id")
             if (
               isinstance(trusted_research_file_id, bool)
               or not isinstance(trusted_research_file_id, int)
@@ -3725,22 +3975,36 @@ class ToolDispatcher:
               )
           executing_context = self._executing_context()
           try:
-            meta["investment_capability_claim"] = (
-              issue_investment_capability_claim(
-                user_id=str(resolved_risk_user_id or ""),
-                tenant=executing_context.tenant if executing_context is not None else None,
-                session_id=str(self._session_id or run_context.session_id or ""),
-                skill_run_id=effective_skill_run_id,
-                channel=str(self._channel or run_context.channel or ""),
+            claim_signer = getattr(self._mcp, "_user_claim_signer", None)
+            broker_sign = getattr(claim_signer, "sign_investment_capability_claim", None)
+            if (
+              not investment_capability_signing_available()
+              and callable(broker_sign)
+            ):
+              meta["investment_capability_claim"] = await asyncio.to_thread(
+                broker_sign,
                 tool_name=lifecycle_tool_name,
-                request_id=str(run_context.request_id or ""),
                 jti=str(tool_call_id or ""),
-                skill=trusted_skill,
-                admitted_skill_execution_limits=admitted_limits,
-                policy_bundle_hash=str(run_context.policy_bundle_hash or ""),
-                research_file_id=trusted_research_file_id,
+                skill_run_id=effective_skill_run_id,
+                policy_bundle_hash=str(run_context.policy_bundle_hash or "") or None,
               )
-            )
+            else:
+              meta["investment_capability_claim"] = (
+                issue_investment_capability_claim(
+                  user_id=str(resolved_risk_user_id or ""),
+                  tenant=executing_context.tenant if executing_context is not None else None,
+                  session_id=str(self._session_id or run_context.session_id or ""),
+                  skill_run_id=effective_skill_run_id,
+                  channel=str(self._channel or run_context.channel or ""),
+                  tool_name=lifecycle_tool_name,
+                  request_id=str(run_context.request_id or ""),
+                  jti=str(tool_call_id or ""),
+                  skill=trusted_skill,
+                  admitted_skill_execution_limits=admitted_limits,
+                  policy_bundle_hash=str(run_context.policy_bundle_hash or ""),
+                  research_file_id=trusted_research_file_id,
+                )
+              )
           except InvestmentCapabilityClaimError:
             return None, investment_capability_claim_unavailable_error(
               subject=f"tool '{lifecycle_tool_name}'",
@@ -3759,6 +4023,7 @@ class ToolDispatcher:
           allow_uncertain_replay=allow_uncertain_mcp_replay,
           on_executed_prepared_call=on_executed_prepared_call,
           invocation_report=invocation_report,
+          claim=execution_claim,
         )
       elif server and per_user_server:
         completed = await claim_original_call()
@@ -3774,6 +4039,7 @@ class ToolDispatcher:
           allow_uncertain_replay=allow_uncertain_mcp_replay,
           on_executed_prepared_call=on_executed_prepared_call,
           invocation_report=invocation_report,
+          claim=execution_claim,
         )
       elif server and server in self._mcp_session_inject_servers:
         final_tool_input = {**final_tool_input, "_session_id": self._session_id}
@@ -3789,6 +4055,7 @@ class ToolDispatcher:
           allow_uncertain_replay=allow_uncertain_mcp_replay,
           on_executed_prepared_call=on_executed_prepared_call,
           invocation_report=invocation_report,
+          claim=execution_claim,
         )
       else:
         completed = await claim_original_call()
@@ -3803,11 +4070,11 @@ class ToolDispatcher:
           allow_uncertain_replay=allow_uncertain_mcp_replay,
           on_executed_prepared_call=on_executed_prepared_call,
           invocation_report=invocation_report,
+          claim=execution_claim,
         )
-      if invocation_report is not None:
-        execution_result_known = invocation_report.certainty == "settled"
-        if not execution_result_known and error is not None:
-          note_unknown_execution(error)
+      execution_result_known = invocation_report.certainty == "settled"
+      if not execution_result_known and error is not None:
+        note_unknown_execution(error, invocation_report)
     else:
       refused_route = getattr(self._mcp, "get_refused_mcp_route", lambda _name: None)(
         tool_name
@@ -3815,7 +4082,13 @@ class ToolDispatcher:
       if isinstance(refused_route, RefusedMcpRoute):
         result, error = None, refused_route.call_error()
       else:
-        result, error = None, {"code": "unknown_tool", "message": f"Unknown tool: {tool_name}"}
+        result, error = None, {
+          "code": "unknown_tool",
+          "message": (
+            f"Unknown tool: {tool_name}. No tool by that name exists in this "
+            "session, so nothing ran; the names that run are the ones in your tool list."
+          ),
+        }
 
     if ir.warnings and error is None and result is not None and isinstance(result, dict):
       result = dict(result)
@@ -3940,7 +4213,12 @@ class ToolDispatcher:
       and execution_result_known
     ):
       executable_approval.parent_attempt.result_known = True
-    if execution_claim_token is not None and execution_result_known:
+    if (
+      execution_claim is not None
+      and executable_approval is not None
+      and executable_approval.parent_attempt is None
+      and execution_result_known
+    ):
       assert executable_approval is not None
       store = self._approval_store
       assert store is not None
@@ -3948,7 +4226,7 @@ class ToolDispatcher:
         await store._complete_executable_binding_for_executor(
           binding=executable_approval.binding,
           decision_state_version=executable_approval.decision.state_version,
-          claim_token=execution_claim_token,
+          claim_token=execution_claim.token,
           tool_result=(result, error),
         )
       except ApprovalExecutableBindingError as exc:
@@ -3988,12 +4266,13 @@ class ToolDispatcher:
     its own expiry and returns an approval-specific result.
     """
     route_absent = isinstance(self._approval_route, NoApprovalRoute)
-    if self._request_approval is None and route_absent:
+    if route_absent:
       return False
     registered_declaration = self._registered_approval_declaration(tool_name)
     if registered_declaration is not None:
       registered_static_needs_approval = needs_human_approval(
         registered_declaration.semantics.effect,
+        approval_constraint_for_mode(registered_declaration.semantics.approval.mode),
       )
       return self._requires_approval_with_qualifier(
         tool_name,
@@ -4105,28 +4384,6 @@ class ToolDispatcher:
     except TrustedToolPlanError:
       return True
 
-  def _plan_requires_prepared_custody(
-    self,
-    tool_name: str,
-    trusted_plan: TrustedToolPlan | None,
-    registered_prepared_authorization: Any | None,
-  ) -> bool:
-    """Report whether this door needs a prepared payload to survive attempts.
-
-    These plans resume across attempts from a durable prepared row only the
-    process owning the ledger can write, so a route without that custody must
-    refuse rather than mint an approval with nothing behind it.
-    """
-
-    if tool_name == "fms_persist_business_model":
-      return True
-    if registered_prepared_authorization is not None:
-      return True
-    return (
-      trusted_plan is not None
-      and trusted_plan.identity_source == "reviewed_change_binding"
-    )
-
   async def _run_approval_lifecycle(
     self,
     *,
@@ -4138,7 +4395,6 @@ class ToolDispatcher:
     reason: str,
     allow_persistent: bool,
     approval_constraint: ApprovalConstraint = "standard",
-    required_owner_user_id: str | None = None,
     approval_reuse_mode: ApprovalReuseMode = "legacy",
     approval_reuse_key: str | None = None,
     approval_identity: Mapping[str, Any] | None = None,
@@ -4147,7 +4403,48 @@ class ToolDispatcher:
     resume_approval_request: PolicyApprovalRequest | None = None,
     approval_args_redacted: dict[str, Any] | None = None,
     approval_args_hash: str | None = None,
+    skill_run_id: str | None = None,
+    workspace_dir: str | None = None,
+    batch_id: int | str | None = None,
   ) -> dict[str, Any]:
+    # Every ask a capturing route raises passes here, the delegated child's too: it
+    # authors its own ask on its own dispatcher. A money call's confirmation is read
+    # from Risk first, goes on the ask, and is recorded on the request as its act and
+    # instructions; with none, MoneyConfirmationRefused leaves no ask raised and
+    # nothing parked. The act is the tool's own declaration, read before Risk is.
+    original_tool_name = self._original_tool_name(tool_name)
+    trade_record: TradeRecord | None = None
+    if (
+      _money_confirmation.needs_confirmation(original_tool_name)
+      and self._resolve_tool_class(tool_name) == "irreversible"
+    ):
+      act = _money_confirmation.declared_trade_act(original_tool_name)
+
+      async def read_risk(read_tool: str, read_input: dict[str, Any]) -> tuple[Any, Any]:
+        return await self._read_risk_for_ask(
+          read_tool,
+          read_input,
+          tool_call_id=tool_call_id,
+          skill_run_id=skill_run_id,
+          workspace_dir=workspace_dir,
+          batch_id=batch_id,
+        )
+
+      confirmation = await _money_confirmation.read_money_confirmation(
+        original_tool_name,
+        tool_input,
+        read_risk,
+      )
+      trade_record = _money_confirmation.trade_record_for_confirmation(
+        original_tool_name, act, confirmation,
+      )
+      if approval_args_redacted is None or approval_args_hash is None:
+        approval_args_redacted, approval_args_hash = self._redact_for_approval_request(
+          tool_name,
+          tool_input,
+        )
+      # Set after the arguments are hashed: the hash is over the model's input.
+      approval_args_redacted = {**approval_args_redacted, CONFIRMATION_KEY: confirmation}
     return await _approval_lifecycle_helpers.run_approval_lifecycle(
       route=self._approval_route,
       session=route_session(self._approval_route),
@@ -4160,9 +4457,9 @@ class ToolDispatcher:
       reason=reason,
       allow_persistent=allow_persistent,
       approval_constraint=approval_constraint,
-      required_owner_user_id=required_owner_user_id,
       approval_reuse_mode=approval_reuse_mode,
       approval_reuse_key=approval_reuse_key,
+      trade_record=trade_record,
       approval_identity=approval_identity,
       prepared_authorization_payload=prepared_authorization_payload,
       prepared_business_model_change=prepared_business_model_change,
@@ -4173,7 +4470,6 @@ class ToolDispatcher:
       current_skill_admission_fn=current_skill_admission,
       redact_for_approval_request_fn=self._redact_for_approval_request,
       resolve_tool_class_fn=self._resolve_tool_class,
-      effective_trade_approval_decision_fn=self._effective_trade_approval_decision,
       await_user_approval_via_pending_tools_fn=self._await_user_approval_via_pending_tools,
       secret_boundary=getattr(self, "_secret_boundary", None),
     )
@@ -4210,6 +4506,10 @@ class ToolDispatcher:
       qualifier="",
       reason=reason,
       allow_persistent=allow_persistent,
+      approval_constraint=self._approval_constraint(
+        declaration.identity.logical_name,
+        declaration,
+      ),
       approval_reuse_mode=approval_reuse_mode,
       approval_reuse_key=approval_reuse_key,
       approval_args_redacted=approval_args_redacted,
@@ -4220,7 +4520,6 @@ class ToolDispatcher:
       resolve_tool_class_fn=(
         lambda _tool_name: cast(ToolClass, declaration.semantics.effect)
       ),
-      effective_trade_approval_decision_fn=self._effective_trade_approval_decision,
       await_user_approval_via_pending_tools_fn=self._await_user_approval_via_pending_tools,
       secret_boundary=getattr(self, "_secret_boundary", None),
     )
@@ -4283,6 +4582,9 @@ class ToolDispatcher:
     )
 
   def _resolve_tool_class(self, tool_name: str) -> str:
+    registered_declaration = self._registered_approval_declaration(tool_name)
+    if registered_declaration is not None:
+      return registered_declaration.semantics.effect
     if self._local_tool_classes is not None and tool_name in self._local:
       return self._local_tool_classes[tool_name]
     return _approval_lifecycle_helpers.resolve_tool_class(
@@ -4293,8 +4595,6 @@ class ToolDispatcher:
     return _approval_lifecycle_helpers.redact_for_approval_request(
       tool_name,
       tool_input,
-      event_log=self._event_log,
-      enrich_trade_approval_args_fn=enrich_trade_approval_args,
     )
 
   def _redact_registered_prepared_for_approval(
@@ -4330,22 +4630,13 @@ class ToolDispatcher:
   ) -> tuple[dict[str, Any], str]:
     enriched = enrich_trade_approval_args(
       tool_name,
-      dict(redacted),
-      event_log=self._event_log,
+      redacted,
     )
     return (
       enriched,
       _approval_lifecycle_helpers.hash_approval_arguments(
         prepared_call.materialize_input()
       ),
-    )
-
-  def _approval_transport_input(self, tool_name: str, tool_input: Dict[str, Any]) -> Dict[str, Any]:
-    return _approval_lifecycle_helpers.approval_transport_input(
-      tool_name,
-      tool_input,
-      event_log=self._event_log,
-      enrich_trade_approval_args_fn=enrich_trade_approval_args,
     )
 
   def _mcp_tool_argument_guidance(self, tool_name: str) -> str | None:
@@ -4378,14 +4669,53 @@ class ToolDispatcher:
 
     schema = self.tool_input_schema(tool_name)
     properties = _schema_properties(schema)
-    if "research_file_id" not in properties:
-      return tool_input
-    required = schema.get("required", ())
 
     def omitted(field_name: str) -> bool:
       current = tool_input.get(field_name)
       return current is None or (isinstance(current, str) and not current.strip())
 
+    original_name = tool_name
+    get_original_tool_name = getattr(self._mcp, "get_original_tool_name", None)
+    if callable(get_original_tool_name):
+      try:
+        original_name = str(get_original_tool_name(tool_name) or tool_name)
+      except Exception:
+        original_name = tool_name
+
+    if original_name in {"filings_search", "transcripts_search"} and "universe" in properties:
+      if (
+        omitted("universe")
+        and omitted("document_id")
+        and omitted("sector")
+        and omitted("cursor")
+      ):
+        executing_context = self._executing_context()
+        binding = session_research_binding(
+          self._session, executing_context=executing_context,
+        )
+        context_binding = getattr(executing_context, "research_binding", None)
+        active_ticker = getattr(binding, "ticker", None) or (
+          getattr(context_binding, "ticker", None)
+          if context_binding is not None
+          else None
+        )
+        if isinstance(active_ticker, str) and active_ticker.strip():
+          return {**tool_input, "universe": [active_ticker.strip().upper()]}
+      return tool_input
+
+    if "research_file_id" not in properties:
+      return tool_input
+    required = schema.get("required", ())
+
+    view = tool_input.get("view")
+    default_corpus_scope = (
+      original_name == "corpus_state"
+      and (view is None or view in {"overview", "mapping_rows"})
+      and tool_input.get("roles") is None
+      and tool_input.get("statements") is None
+      and omitted("plane")
+      and omitted("page")
+    )
     default_file = omitted("research_file_id") and (
       "research_file_id" in required
       or (
@@ -4394,33 +4724,62 @@ class ToolDispatcher:
       )
     )
     fill_ticker = "ticker" in required and omitted("ticker")
-    if not default_file and not fill_ticker:
+    if not default_file and not fill_ticker and not default_corpus_scope:
       return tool_input
+    executing_context = self._executing_context()
     binding = session_research_binding(
-      self._session, executing_context=self._executing_context(),
+      self._session, executing_context=executing_context,
     )
-    if binding.research_file_id is None:
+    context_binding = getattr(executing_context, "research_binding", None)
+    scope = getattr(binding, "binding_scope", None)
+    if (
+      scope is None
+      and context_binding is not None
+      and getattr(context_binding, "research_file_id", None) is None
+    ):
+      scope = getattr(context_binding, "binding_scope", None)
+    if binding.research_file_id is None and scope is None:
       return tool_input
     additions: Dict[str, Any] = {}
     # A caller-named ticker other than the active file's is a different
     # company's selector: the active file is not its default.
     stated_ticker = tool_input.get("ticker")
+    active_ticker = getattr(binding, "ticker", None) or (
+      getattr(context_binding, "ticker", None) if context_binding is not None else None
+    )
     names_other_company = (
       isinstance(stated_ticker, str)
       and bool(stated_ticker.strip())
-      and binding.ticker is not None
-      and stated_ticker.strip().upper() != str(binding.ticker).strip().upper()
+      and active_ticker is not None
+      and stated_ticker.strip().upper() != str(active_ticker).strip().upper()
     )
-    if default_file and not names_other_company:
+    if default_file and binding.research_file_id is not None and not names_other_company:
       additions["research_file_id"] = binding.research_file_id
     effective_file_id = additions.get("research_file_id", tool_input.get("research_file_id"))
+    matches_active_file = (
+      effective_file_id is not None
+      and (
+        binding.research_file_id is None
+        or str(effective_file_id).strip() == str(binding.research_file_id)
+      )
+    )
     if (
       fill_ticker
       and binding.ticker is not None
-      and effective_file_id is not None
-      and str(effective_file_id).strip() == str(binding.research_file_id)
+      and binding.research_file_id is not None
+      and matches_active_file
     ):
       additions["ticker"] = binding.ticker
+    if (
+      default_corpus_scope
+      and scope is not None
+      and matches_active_file
+      and not names_other_company
+    ):
+      if scope.statements:
+        additions["statements"] = list(scope.statements)
+      if scope.roles and view in {None, "mapping_rows"}:
+        additions["roles"] = list(scope.roles)
     return {**tool_input, **additions} if additions else tool_input
 
   def _apply_dispatch_scope_default(self, tool_name: str, tool_input: Dict[str, Any]) -> Dict[str, Any]:
@@ -4500,6 +4859,120 @@ class ToolDispatcher:
     if workspace_dir is not None:
       context["workspace_dir"] = workspace_dir
     return context
+
+  async def _mcp_base_meta(
+    self,
+    *,
+    tool_call_id: str,
+    skill_run_id: str | None,
+    workspace_dir: str | None,
+    batch_id: int | str | None,
+  ) -> tuple[dict[str, Any], int | None]:
+    """The identity every call to a meta-injected MCP server carries.
+
+    The money call and the read of Risk made at its ask are both built here, so
+    the read runs under the identity and meta the call will.
+    """
+
+    resolved_risk_user_id = (
+      self._risk_user_id
+      if (
+        isinstance(self._risk_user_id, int)
+        and not isinstance(self._risk_user_id, bool)
+        and self._risk_user_id > 0
+      )
+      else None
+    )
+    if self._credentials_resolver_active and resolved_risk_user_id is None:
+      raise RuntimeError("MCP meta user_id is required in strict mode")
+    meta: dict[str, Any] = {
+      "session_id": self._session_id,
+      "user_id": str(resolved_risk_user_id) if resolved_risk_user_id is not None else None,
+      "channel": self._channel,
+      "role": self._role,
+    }
+    # A gateway-minted session carries an issuer for the delegated bearer an
+    # agent tool callback presents (purpose=agent_tool_callback, one per turn);
+    # a session without one (a runtime child restored from launch secrets)
+    # presents its own token, whose stored purpose already names the runtime.
+    # The issuer is awaited: a placed runtime states the bearer to its edge off
+    # the event loop, and a refused statement raises before any call is sent.
+    callback_issuer: Callable[[str], Awaitable[str]] | None = getattr(
+      self._session, "tool_callback_token_issuer", None,
+    )
+    caller_session_token = getattr(self._session, "session_token", None)
+    if callable(callback_issuer):
+      meta["session_token"] = await callback_issuer(
+        str(self._run_context.request_id or tool_call_id or self._session_id)
+      )
+    elif caller_session_token is not None:
+      meta["session_token"] = caller_session_token
+    research_binding = session_research_binding(
+      self._session, executing_context=self._executing_context(),
+    )
+    if research_binding.research_file_id is not None:
+      meta["research_file_id"] = research_binding.research_file_id
+    meta.update(
+      self._mcp_meta_run_context(
+        skill_run_id=skill_run_id,
+        workspace_dir=workspace_dir,
+      )
+    )
+    # A session-scoped run keeps its ``[S_N]`` rows in the session registry,
+    # which the run id in this meta does not name; a product route a tool
+    # calls back into reads them only from the scope it is handed. A run
+    # scope is the run id above, so it adds nothing.
+    declared_registry_scope = self._resolve_run_context().registry_scope
+    if (
+      isinstance(declared_registry_scope, RegistryScope)
+      and declared_registry_scope.scope_type == "session"
+    ):
+      meta["registry_scope_type"] = declared_registry_scope.scope_type
+      meta["registry_scope_id"] = declared_registry_scope.scope_id
+    if batch_id is not None:
+      meta["batch_id"] = str(batch_id)
+    return meta, resolved_risk_user_id
+
+  async def _read_risk_for_ask(
+    self,
+    read_tool: str,
+    read_input: dict[str, Any],
+    *,
+    tool_call_id: str,
+    skill_run_id: str | None,
+    workspace_dir: str | None,
+    batch_id: int | str | None,
+  ) -> tuple[Any, Any]:
+    """Call one of Risk's confirmation reads as the money call itself would be sent.
+
+    It never replays on an unknown outcome: composing a cancel confirmation stores
+    an instruction each time it runs.
+    """
+
+    exposed_name = self._mcp.resolve_tool_name(_money_confirmation.READS_SERVER, read_tool)
+    if exposed_name is None:
+      return None, {"code": "unknown_tool", "message": f"Unknown tool: {read_tool}"}
+    server = self._mcp.get_server_for_tool(exposed_name)
+    per_user_server = bool(
+      server
+      and callable(getattr(self._mcp, "is_per_user_server", None))
+      and self._mcp.is_per_user_server(server)
+    )
+    kwargs: dict[str, Any] = {"allow_uncertain_replay": False}
+    if server and server in self._mcp_meta_inject_servers:
+      kwargs["meta"], _ = await self._mcp_base_meta(
+        tool_call_id=tool_call_id,
+        skill_run_id=skill_run_id,
+        workspace_dir=workspace_dir,
+        batch_id=batch_id,
+      )
+      if per_user_server:
+        kwargs["gateway_session"] = self._session
+    elif server and per_user_server:
+      kwargs["gateway_session"] = self._session
+    elif server and server in self._mcp_session_inject_servers:
+      read_input = {**read_input, "_session_id": self._session_id}
+    return await self._mcp.call_tool(exposed_name, read_input, **kwargs)
 
   def tool_input_schema(
     self, tool_name: str, server: str | None = None,
@@ -4596,20 +5069,6 @@ class ToolDispatcher:
         return parts[2]
     return tool_name
 
-  def _effective_trade_approval_decision(
-    self,
-    tool_name: str,
-    tool_args_redacted: Dict[str, Any],
-    decision: PolicyApprovalDecision,
-  ) -> PolicyApprovalDecision:
-    return _approval_lifecycle_helpers.effective_trade_approval_decision(
-      tool_name,
-      tool_args_redacted,
-      decision,
-      effective_trade_approval_expiry_seconds_fn=effective_trade_approval_expiry_seconds,
-      utc_now_fn=utc_now,
-    )
-
   async def _call_mcp_tool(
     self,
     tool_name: str,
@@ -4623,21 +5082,57 @@ class ToolDispatcher:
     on_executed_prepared_call: (
       Callable[[PreparedToolCall], None] | None
     ) = None,
-    invocation_report: McpInvocationReport | None = None,
+    invocation_report: McpInvocationReport,
+    claim: _ExecutionClaim | None = None,
   ) -> ToolResult:
+    # The class is the add-in's own registration, never Risk's manifest. A money
+    # call that names no claim is refused here before anything is sent; the
+    # check reads only the passed claim, never ``meta``.
+    is_money_call = self._resolve_tool_class(tool_name) == "irreversible"
+    if is_money_call and claim is None:
+      # A parent may already hold a claim for this call and learn its outcome
+      # only from the child's result frame. A refusal is no result to record:
+      # the claim stays outcome-unknown, as for any call refused after it.
+      invocation_report.certainty = "unknown"
+      return None, self._approved_binding_error(
+        MONEY_CALL_WITHOUT_CAPTURED_APPROVAL,
+        f"Tool '{tool_name}' is a money call and carries no captured approval "
+        "claim; nothing was sent.",
+        next_call=(
+          "Do not retry this call. A money call runs only from an approval a "
+          "person decided on a route that captured it."
+        ),
+      )
     kwargs: Dict[str, Any] = {}
-    effective_meta = dict(meta or {})
+    # The caller cannot name an approval: these keys are set below from the
+    # passed claim alone, and any incoming copy is dropped.
+    effective_meta = {
+      key: value
+      for key, value in (meta or {}).items()
+      if key not in _APPROVAL_META_KEYS
+    }
+    if is_money_call:
+      assert claim is not None
+      effective_meta[APPROVAL_ID_META_KEY] = claim.approval_id
+      effective_meta[APPROVAL_CLAIM_META_KEY] = claim.token
+      if (
+        claim.cancel_instruction_id is not None
+        and trade_act_for_tool(self._original_tool_name(tool_name)) == "cancel_order"
+      ):
+        # The instruction the cancel's request recorded; never an argument or a
+        # caller's ``meta`` (dropped above). A cancel that recorded none names none.
+        effective_meta[CANCEL_INSTRUCTION_META_KEY] = claim.cancel_instruction_id
     commercial = self._commercial_work_start
     server = self._mcp.get_server_for_tool(tool_name)
     if commercial is not None and server in self._commercial_mcp_servers:
-      claim = commercial.claim
+      commercial_claim = commercial.claim
       authorization = commercial.authorization
       effective_meta["hank_commercial"] = {
         "tool_name": tool_name,
-        "execution_context_id": str(claim.context_id),
+        "execution_context_id": str(commercial_claim.context_id),
         "work_authorization_id": str(authorization.authorization_id),
         "workflow_run_id": str(authorization.workflow_run_id),
-        "entitlement_revision": claim.entitlement_revision,
+        "entitlement_revision": commercial_claim.entitlement_revision,
         "request_id": authorization.request_id,
         "session_id": authorization.session_id,
         "operation": authorization.operation,
@@ -4667,18 +5162,22 @@ class ToolDispatcher:
         else PreparedToolCall(transport_input)
       )
       on_executed_prepared_call(executed_prepared_call)
-    call_tool = (
-      self._mcp.call_tool_reporting
-      if invocation_report is not None
-      else self._mcp.call_tool
-    )
-    if invocation_report is not None:
-      kwargs["invocation_report"] = invocation_report
-    result, error = await call_tool(
-      tool_name,
-      transport_input,
-      **kwargs,
-    )
+    # The call has no deadline, and a callback late in it presents the turn's delegated
+    # bearer: the session keeps that bearer's edge binding stated while the call runs.
+    keep_bound = getattr(self._session, "tool_callback_binding_keeper", None)
+    presented = effective_meta.get("session_token")
+    binding_kept = keep_bound(presented) if callable(keep_bound) and isinstance(presented, str) else None
+    async with (
+      binding_kept
+      if isinstance(binding_kept, contextlib.AbstractAsyncContextManager)
+      else contextlib.nullcontext()
+    ):
+      result, error = await self._mcp.call_tool_reporting(
+        tool_name,
+        transport_input,
+        invocation_report=invocation_report,
+        **kwargs,
+      )
     if isinstance(error, dict) and "tool_usage_hint" not in error and _is_mcp_validation_error(error):
       hint = self._mcp_tool_argument_guidance(tool_name)
       if hint:
@@ -4699,8 +5198,30 @@ class ToolDispatcher:
     return _runtime_helpers.normalize_needs_approval(needs_approval)
 
   @staticmethod
-  def _approval_denial_message(reason: str | None) -> str:
-    return f"Tool call denied by user: {reason}" if reason else "User denied execution"
+  def _approval_refusal_code_and_source(
+    request: PolicyApprovalRequest | None,
+  ) -> tuple[str, ApprovalDecisionSource]:
+    state = request.state if request is not None else None
+    if state == "auto_denied":
+      return "policy_denied", "policy_denied"
+    if state == "expired":
+      return "approval_expired", "expired"
+    return "user_denied", "user_denied"
+
+  @staticmethod
+  def _approval_denial_message(request: PolicyApprovalRequest | None) -> str:
+    """Who refused the call, with the decider's reason; the call did not run."""
+    reason = request.decision_reason if request is not None else None
+    because = f": {reason}" if reason else ""
+    state = request.state if request is not None else None
+    if state == "auto_denied":
+      return f"The approval policy denied this call{because}. It did not run."
+    if state == "expired":
+      return "The approval request expired before anyone decided it. The call did not run."
+    return (
+      f"The user declined this call{because}. It did not run; whether anything "
+      "runs in its place is the user's choice."
+    )
 
   def _emit_approval_decided(
     self,
@@ -4723,6 +5244,7 @@ class ToolDispatcher:
       allow_tool_type_applied=allow_tool_type_applied,
       approval_id=request.approval_id if request is not None else approval_id,
       decision_reason=request.decision_reason if request is not None else decision_reason,
+      vote_decided_at=request.decided_at if request is not None else None,
       time_fn=time.time,
     )
 

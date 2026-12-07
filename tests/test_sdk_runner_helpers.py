@@ -312,3 +312,67 @@ def test_configured_audit_hmac_secret_is_silent(
   with caplog.at_level("WARNING", logger="agent_gateway.tool_redaction"):
     assert get_audit_hmac_secret() == b"configured-secret"
   assert not caplog.records
+
+
+@pytest.mark.parametrize(
+  "env_updates",
+  [
+    {"ENVIRONMENT": "production"},
+    {"ENVIRONMENT": "prod"},
+    {"ENVIRONMENT": "staging"},
+    {"HANK_ENVIRONMENT_SEALED": "1"},
+  ],
+)
+@pytest.mark.parametrize("secret_value", [None, "", "dev-secret"])
+def test_strict_environments_refuse_missing_or_dev_audit_hmac_secret(
+  monkeypatch: pytest.MonkeyPatch,
+  env_updates: dict[str, str],
+  secret_value: str | None,
+) -> None:
+  from agent_gateway.tool_redaction import AuditHmacSecretError, get_audit_hmac_secret
+
+  monkeypatch.delenv("ENVIRONMENT", raising=False)
+  monkeypatch.delenv("HANK_ENVIRONMENT_SEALED", raising=False)
+  monkeypatch.delenv("GATEWAY_AUDIT_HMAC_SECRET", raising=False)
+  for key, value in env_updates.items():
+    monkeypatch.setenv(key, value)
+  if secret_value is not None:
+    monkeypatch.setenv("GATEWAY_AUDIT_HMAC_SECRET", secret_value)
+
+  with pytest.raises(AuditHmacSecretError):
+    get_audit_hmac_secret()
+
+
+def test_derive_placement_audit_hmac_secret_is_per_placement_and_deterministic() -> None:
+  from agent_gateway.tool_redaction import (
+    AuditHmacSecretError,
+    DEV_AUDIT_HMAC_SECRET,
+    derive_placement_audit_hmac_secret,
+    placement_audit_hmac_key_id,
+  )
+
+  k1 = derive_placement_audit_hmac_secret("placement-secret-a", storage_id="1")
+  k1_again = derive_placement_audit_hmac_secret("placement-secret-a", storage_id="1")
+  k2 = derive_placement_audit_hmac_secret("placement-secret-a", storage_id="2")
+  k3 = derive_placement_audit_hmac_secret("placement-secret-b", storage_id="1")
+
+  assert k1 == k1_again
+  assert len(k1) == 64
+  assert k1 != DEV_AUDIT_HMAC_SECRET
+  assert k1 != k2
+  assert k1 != k3
+  assert placement_audit_hmac_key_id("1", 4) == "placement-1-g4"
+
+  with pytest.raises(AuditHmacSecretError):
+    derive_placement_audit_hmac_secret("", storage_id="1")
+  with pytest.raises(AuditHmacSecretError):
+    derive_placement_audit_hmac_secret("secret", storage_id="")
+
+
+def test_api_shared_tool_redaction_delegates_to_single_audit_hmac_owner() -> None:
+  import agent_gateway.tool_redaction as gw_redaction
+  import api.agent.shared.tool_redaction as api_redaction
+
+  assert api_redaction.get_audit_hmac_secret is gw_redaction.get_audit_hmac_secret
+  assert api_redaction.get_audit_hmac_key_id is gw_redaction.get_audit_hmac_key_id
+  assert api_redaction.hmac_value is gw_redaction.hmac_value

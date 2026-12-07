@@ -70,8 +70,6 @@ def _policy_kwargs() -> dict[str, Any]:
     "session_inject_servers": {"filings-mcp"},
     "tool_packs": ("research",),
     "tool_packs_enabled": True,
-    "model": "analysis-model",
-    "provider": "openai",
     "effort": "high",
     "initial_message": "Reviewing the filing.",
     "delivery_label": "Filing review",

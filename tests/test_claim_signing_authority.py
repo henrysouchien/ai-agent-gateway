@@ -71,6 +71,32 @@ def test_sign_native_risk_request_is_the_exact_domain_hmac_verify_accepts() -> N
   ).sign_native_risk_request(body) != expected
 
 
+def test_trade_decision_signature_binds_exact_body_key_and_domain() -> None:
+  authority = GatewayClaimSigningAuthority(_SECRET)
+  body = b'{"user_id":7,"handle":"opaque"}'
+  signature = authority.sign_trade_decision_read(body)
+  assert signature == hmac.new(
+    _SECRET, b"hank/trade-decision-read/v1\0" + body, hashlib.sha256,
+  ).hexdigest()
+  assert authority.verify_trade_decision_read(body, signature)
+  assert not authority.verify_trade_decision_read(body + b" ", signature)
+  assert not authority.verify_trade_decision_read(body, "not-hex")
+  other = GatewayClaimSigningAuthority(b"another-org-key-at-least-32-bytes!!")
+  assert not other.verify_trade_decision_read(body, signature)
+
+
+def test_native_signature_does_not_admit_a_trade_decision_read() -> None:
+  authority = GatewayClaimSigningAuthority(_SECRET)
+  body = b'{"user_id":7}'
+  assert not authority.verify_trade_decision_read(body, authority.sign_native_risk_request(body))
+
+
+def test_trade_decision_signature_does_not_admit_a_native_callback() -> None:
+  authority = GatewayClaimSigningAuthority(_SECRET)
+  body = b'{"user_id":7}'
+  assert not authority.verify_native_risk_request(body, authority.sign_trade_decision_read(body))
+
+
 _NONCE = "ab" * 32
 
 
@@ -900,3 +926,39 @@ def test_risk_catalog_fetch_mints_a_fresh_claim_per_tier_request(
   ]
   assert all(claim is not None for claim in verified)
   assert len({claim["nonce"] for claim in verified if claim}) == 2
+
+
+def test_ibkr_execute_caller_assertion_binds_key_storage_expiry_and_its_own_domain() -> None:
+  authority = GatewayClaimSigningAuthority(_SECRET.decode())
+  other = GatewayClaimSigningAuthority(b"another-placement-key-at-least-32-bytes!".decode())
+  assertion = authority.sign_ibkr_execute_caller("7", ttl_seconds=90, now=1000)
+  assert authority.verify_ibkr_execute_caller(assertion, storage_id="7", now=1000)
+  assert authority.verify_ibkr_execute_caller(assertion, storage_id="7", now=1089)
+  # Expired, or another key.
+  assert not authority.verify_ibkr_execute_caller(assertion, storage_id="7", now=1090)
+  assert not other.verify_ibkr_execute_caller(assertion, storage_id="7", now=1000)
+  # Valid under the receiver's key but naming another storage id: refused by the receiver's own bind.
+  assert not authority.verify_ibkr_execute_caller(assertion, storage_id="8", now=1000)
+  mismatched = authority.sign_ibkr_execute_caller("8", ttl_seconds=90, now=1000)
+  assert not authority.verify_ibkr_execute_caller(mismatched, storage_id="7", now=1000)
+  # Re-labelled storage or expiry breaks the MAC.
+  _, _, expires, mac = assertion.split(".")
+  for forged in (f"v1.8.{expires}.{mac}", f"v1.7.{int(expires) + 1000}.{mac}"):
+    assert not authority.verify_ibkr_execute_caller(forged, storage_id=forged.split(".")[1], now=1000)
+  for malformed in ("", "v1.7.1.zz", "v2.7.2000.00", assertion.upper(), assertion + "0", "7"):
+    assert not authority.verify_ibkr_execute_caller(malformed, storage_id="7", now=1000)
+  # Domain separation: a MAC under every other domain constant, over exactly the bytes the
+  # execute MAC covers and built by the owner's own helper, is no assertion.
+  other_domains = {
+    name: value
+    for name, value in vars(authority_module).items()
+    if name.endswith("_DOMAIN") and isinstance(value, bytes) and name != "_IBKR_EXECUTE_CALLER_DOMAIN"
+  }
+  assert {"_NATIVE_RISK_REQUEST_DOMAIN", "_NATIVE_CELL_TOKEN_DOMAIN"} <= set(other_domains)
+  for name, domain in other_domains.items():
+    other_mac = authority._native_mac(domain, b"7", b"\0", b"2000").hex()
+    assert not authority.verify_ibkr_execute_caller(
+      f"v1.7.2000.{other_mac}", storage_id="7", now=1000,
+    ), name
+  with pytest.raises(ValueError):
+    authority.sign_ibkr_execute_caller("0", ttl_seconds=90)

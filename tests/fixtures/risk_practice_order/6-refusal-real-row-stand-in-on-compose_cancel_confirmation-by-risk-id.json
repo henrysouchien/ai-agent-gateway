@@ -1,0 +1,7 @@
+{
+  "status": "error",
+  "error_code": "trade.cancel_carrier_not_here",
+  "message": "This installation is in practice mode and sends nothing to a broker, so it cannot cancel an order at Schwab. Nothing was sent.",
+  "error": "This installation is in practice mode and sends nothing to a broker, so it cannot cancel an order at Schwab. Nothing was sent.",
+  "outcome": "not_submitted"
+}

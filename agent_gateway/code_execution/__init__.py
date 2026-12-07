@@ -23,7 +23,7 @@ from ._tool_defs import (
 if TYPE_CHECKING:
   from ._backends import DockerBackend, ExecutionBackend, ExecutionHandle, OnOutputChunk
   from ._cleanup import cleanup_code_execution
-  from ._frame_reader import CellChannel, FrameReader
+  from ._frame_reader import CellChannel, FrameReader, HostWaitExpired
   from ._handlers import (
     CodeExecutionBundle,
     build_code_execution,
@@ -40,6 +40,7 @@ _LAZY_EXPORTS = {
   "cleanup_code_execution": "._cleanup",
   "CellChannel": "._frame_reader",
   "FrameReader": "._frame_reader",
+  "HostWaitExpired": "._frame_reader",
   "CodeExecutionBundle": "._handlers",
   "build_code_execution": "._handlers",
   "clear_docker_availability_cache": "._handlers",
@@ -72,6 +73,7 @@ __all__ = [
   "ExecutionBackend",
   "ExecutionHandle",
   "FrameReader",
+  "HostWaitExpired",
   "OnOutputChunk",
   "build_code_execution",
   "cleanup_code_execution",

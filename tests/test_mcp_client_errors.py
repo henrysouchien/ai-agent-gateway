@@ -1,9 +1,13 @@
 # ruff: noqa: E402
 
 import asyncio
+import errno
+import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
+import httpx2
 import pytest
 from mcp import MCPError
 from mcp.types import (
@@ -23,6 +27,7 @@ PKG_DIR = Path(__file__).resolve().parents[1]
 if str(PKG_DIR) not in sys.path:
   sys.path.insert(0, str(PKG_DIR))
 
+import agent_gateway.mcp_client as mcp_client_module
 from agent_gateway import mcp_client_config, mcp_client_errors
 from agent_gateway.mcp_client import McpClientManager, McpInvocationReport, _ConnectedServerState
 
@@ -509,5 +514,177 @@ def test_concurrent_invocations_do_not_share_certainty() -> None:
     with pytest.raises(asyncio.CancelledError):
       await task
     assert [report.certainty for report in reports] == ["unknown", "settled"]
+
+  asyncio.run(scenario())
+
+
+def _http_door(tool_call_outcome, tool_calls):
+  async def respond(request):
+    if request.method == "GET":
+      return httpx2.Response(405)
+    if request.method == "DELETE":
+      return httpx2.Response(200)
+    payload = json.loads(request.content)
+    if payload["method"] == "notifications/initialized":
+      return httpx2.Response(202)
+    if payload["method"] == "initialize":
+      result = {
+        "protocolVersion": "2025-11-25",
+        "capabilities": {"tools": {}},
+        "serverInfo": {"name": "door", "version": "1"},
+      }
+      return httpx2.Response(
+        200, json={"jsonrpc": "2.0", "id": payload["id"], "result": result},
+        headers={"mcp-session-id": "door-session"},
+      )
+    if payload["method"] == "tools/list":
+      result = {"tools": [{
+        "name": "write_door", "description": "w",
+        "inputSchema": {"type": "object", "properties": {}},
+      }]}
+      return httpx2.Response(200, json={"jsonrpc": "2.0", "id": payload["id"], "result": result})
+    assert payload["method"] == "tools/call"
+    tool_calls.append(payload)
+    return tool_call_outcome(request)
+
+  return respond
+
+
+def _refused(request):
+  try:
+    raise ConnectionRefusedError(errno.ECONNREFUSED, "Connection refused")
+  except ConnectionRefusedError as exc:
+    raise httpx2.ConnectError("All connection attempts failed", request=request) from exc
+
+
+def _connect_timeout(request):
+  raise httpx2.ConnectTimeout("connect timed out", request=request)
+
+
+def _written_then_lost(request):
+  raise httpx2.ReadError("peer closed the connection after the request", request=request)
+
+
+def _session_terminated(_request):
+  return httpx2.Response(404)
+
+
+@pytest.mark.parametrize(
+  ("tool_call_outcome", "expected"),
+  [
+    (_refused, "settled"),
+    (_connect_timeout, "settled"),
+    (_written_then_lost, "unknown"),
+    (_session_terminated, "unknown"),
+  ],
+  ids=["refused-never-sent", "connect-timeout-never-sent", "written-then-lost", "session-terminated"],
+)
+def test_http_transport_states_whether_a_write_was_sent(monkeypatch, tool_call_outcome, expected) -> None:
+  tool_calls: list[dict] = []
+
+  def http_client(**kwargs):
+    return httpx2.AsyncClient(
+      transport=httpx2.MockTransport(_http_door(tool_call_outcome, tool_calls)), **kwargs,
+    )
+
+  monkeypatch.setattr(
+    mcp_client_module, "httpx2",
+    SimpleNamespace(AsyncClient=http_client, Timeout=httpx2.Timeout),
+  )
+
+  async def scenario():
+    manager = McpClientManager(
+      config_path=None,
+      startup_timeout=5,
+      inline_servers={"door": {"type": "streamable-http", "url": "http://127.0.0.1:9/mcp/"}},
+    )
+    await manager.startup()
+    try:
+      report = McpInvocationReport(certainty="settled")
+      result, error = await manager.call_tool_reporting(
+        "write_door", {}, allow_uncertain_replay=False, invocation_report=report,
+      )
+    finally:
+      await manager.shutdown()
+    assert result is None
+    assert error is not None
+    assert len(tool_calls) == 1
+    assert report.certainty == expected
+
+  asyncio.run(scenario())
+
+
+def test_call_tool_only_subclass_override_is_not_bypassed_by_call_tool_reporting() -> None:
+  seen: list[tuple[str, object]] = []
+
+  class CallToolOnlyOverride(McpClientManager):
+    async def call_tool(self, name, tool_input, meta=None, abort_event=None,
+                        gateway_session=None, allow_uncertain_replay=True,
+                        trusted_dispatch_scope=None):
+      del meta, abort_event, gateway_session, allow_uncertain_replay, trusted_dispatch_scope
+      seen.append((name, tool_input))
+      return {"intercepted": name}, None
+
+  async def scenario():
+    manager = CallToolOnlyOverride(config_path=None)
+    report = McpInvocationReport(certainty="unknown")
+    result, error = await manager.call_tool_reporting(
+      "demo_tool", {"x": 1}, invocation_report=report,
+    )
+    assert result == {"intercepted": "demo_tool"}
+    assert error is None
+    assert report.certainty == "settled"
+    assert seen == [("demo_tool", {"x": 1})]
+
+  asyncio.run(scenario())
+
+
+def test_call_tool_only_override_calling_super_does_not_recurse() -> None:
+  seen: list[str] = []
+
+  class WrappingOverride(McpClientManager):
+    async def call_tool(self, name, tool_input, meta=None, abort_event=None,
+                        gateway_session=None, allow_uncertain_replay=True,
+                        trusted_dispatch_scope=None):
+      seen.append(name)
+      return await super().call_tool(
+        name, tool_input, meta=meta, abort_event=abort_event,
+        gateway_session=gateway_session,
+        allow_uncertain_replay=allow_uncertain_replay,
+        trusted_dispatch_scope=trusted_dispatch_scope,
+      )
+
+  async def scenario():
+    manager = WrappingOverride(config_path=None)
+    report = McpInvocationReport(certainty="settled")
+    result, error = await manager.call_tool_reporting(
+      "unknown_tool", {}, invocation_report=report,
+    )
+    assert result is None
+    assert error is not None
+    assert seen == ["unknown_tool"]
+
+  asyncio.run(scenario())
+
+
+def test_call_tool_instance_monkeypatch_is_not_bypassed_by_call_tool_reporting() -> None:
+  seen: list[str] = []
+
+  async def fake_call_tool(name, tool_input, **_kwargs):
+    del tool_input
+    seen.append(name)
+    return {"patched": name}, None
+
+  async def scenario():
+    manager = McpClientManager(config_path=None)
+    manager.call_tool = fake_call_tool  # type: ignore[method-assign]
+    report = McpInvocationReport(certainty="unknown")
+    result, error = await manager.call_tool_reporting(
+      "patched_tool", {"k": "v"}, invocation_report=report,
+    )
+    assert result == {"patched": "patched_tool"}
+    assert error is None
+    assert report.certainty == "settled"
+    assert seen == ["patched_tool"]
 
   asyncio.run(scenario())

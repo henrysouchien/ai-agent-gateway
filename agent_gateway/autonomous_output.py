@@ -11,7 +11,8 @@ from ._io import _atomic_write_json, _read_json_object
 
 _STATE_JSON_MARKER = "## STATE_UPDATE_JSON"
 _JSON_FENCE_RE = re.compile(r"```json\s*(\{.*?\})\s*```", re.DOTALL)
-
+_JSON_FENCE_OPENER_RE = re.compile(r"```json\s*(?=\{)")
+_CLOSING_FENCE_RE = re.compile(r"\s*```")
 
 class ApprovalReferences(TypedDict, total=False):
   approval_id: str
@@ -199,21 +200,112 @@ def extract_state_update(
   if not str(text or "").strip():
     return {}
 
-  section = text
-  marker_idx = text.rfind(state_json_marker)
-  if marker_idx >= 0:
-    section = text[marker_idx:]
-
-  matches = list(json_fence_re.finditer(section))
-  for match in reversed(matches):
-    candidate = match.group(1)
-    try:
-      payload = json.loads(candidate)
-    except json.JSONDecodeError:
+  # One raw_decode parser serves every fence regex, so a "}" plus fence inside a JSON
+  # string literal never truncates a block.
+  opener_re, closer_re = _fence_parsers(json_fence_re)
+  decoder = json.JSONDecoder()
+  blocks: list[tuple[int, int, dict[str, Any]]] = []
+  position = 0
+  while (opener := opener_re.search(text, position)) is not None:
+    brace_idx = _fence_brace_index(text, opener)
+    if brace_idx < 0:
+      position = max(opener.end(), opener.start() + 1)
       continue
-    if isinstance(payload, dict):
+    try:
+      payload, end = decoder.raw_decode(text, brace_idx)
+    except json.JSONDecodeError:
+      position = max(opener.end(), opener.start() + 1)
+      continue
+    close_end = _fence_close_end(
+      text,
+      opener_start=opener.start(),
+      brace_idx=brace_idx,
+      end=end,
+      json_fence_re=json_fence_re,
+      closer_re=closer_re,
+    )
+    if close_end is not None and isinstance(payload, dict):
+      blocks.append((opener.start(), close_end, payload))
+      position = close_end
+    else:
+      position = max(opener.end(), opener.start() + 1)
+  # The last outside-block marker is authoritative. blocks is ascending and disjoint,
+  # so a marker inside a decoded block skips the whole block in one step.
+  section_start = 0
+  search_end = len(text)
+  block_idx = len(blocks) - 1
+  while (marker_idx := text.rfind(state_json_marker, 0, search_end)) >= 0:
+    while block_idx >= 0 and blocks[block_idx][0] >= marker_idx:
+      block_idx -= 1
+    if block_idx >= 0 and marker_idx < blocks[block_idx][1]:
+      search_end = blocks[block_idx][0]
+      block_idx -= 1
+      continue
+    section_start = marker_idx
+    break
+
+  for start, _end, payload in reversed(blocks):
+    if start >= section_start:
       return payload
   return {}
+
+
+_CAPTURE_BRACE_GROUP_RE = re.compile(r"(?:\((?:\?P<[^>]+>)?)+\\\{.*?\\\}(?:\))+")
+
+
+def _fence_parsers(json_fence_re: Pattern[str]) -> tuple[Pattern[str], Pattern[str]]:
+  pattern = json_fence_re.pattern
+  if pattern in (_JSON_FENCE_RE.pattern, _JSON_FENCE_OPENER_RE.pattern):
+    if json_fence_re.flags == _JSON_FENCE_RE.flags:
+      return _JSON_FENCE_OPENER_RE, _CLOSING_FENCE_RE
+    return (
+      re.compile(_JSON_FENCE_OPENER_RE.pattern, json_fence_re.flags),
+      re.compile(_CLOSING_FENCE_RE.pattern, json_fence_re.flags),
+    )
+  if isinstance(pattern, str) and (group_match := _CAPTURE_BRACE_GROUP_RE.search(pattern)) is not None:
+    prefix = pattern[: group_match.start()]
+    suffix = pattern[group_match.end() :]
+    try:
+      return (
+        re.compile(prefix + r"(?=\{)", json_fence_re.flags),
+        re.compile(suffix or r"\s*```", json_fence_re.flags),
+      )
+    except re.error:
+      pass
+  return json_fence_re, _CLOSING_FENCE_RE
+
+
+def _fence_close_end(
+  text: str,
+  *,
+  opener_start: int,
+  brace_idx: int,
+  end: int,
+  json_fence_re: Pattern[str],
+  closer_re: Pattern[str],
+) -> int | None:
+  if json_fence_re is _JSON_FENCE_RE or json_fence_re is _JSON_FENCE_OPENER_RE:
+    close_match = closer_re.match(text, end)
+    return close_match.end() if close_match is not None else None
+  # Validate the custom regex itself against the fence with the decoded JSON object
+  # replaced by a stub ("{\n}" when multi-line, "{}" when single-line) free of inner
+  # "}" or backticks, so inline flags like (?s:...) and custom closers are honored.
+  stub = "{\n}" if "\n" in text[brace_idx:end] else "{}"
+  prefix_len = brace_idx - opener_start
+  probe = text[opener_start:brace_idx] + stub + text[end:]
+  fence_match = json_fence_re.match(probe)
+  if fence_match is None:
+    return None
+  if fence_match.end() > prefix_len + len(stub):
+    return end + (fence_match.end() - prefix_len - len(stub))
+  close_match = closer_re.match(text, end)
+  return close_match.end() if close_match is not None else None
+def _fence_brace_index(text: str, opener: re.Match[str]) -> int:
+  if opener.lastindex and opener.start(1) >= 0 and text[opener.start(1):opener.start(1) + 1] == "{":
+    return opener.start(1)
+  if text[opener.end():opener.end() + 1] == "{":
+    return opener.end()
+  return text.find("{", opener.start(), opener.end())
 
 
 def build_state_payload(

@@ -12,7 +12,16 @@ import pytest
 
 from gateway_test_support.host_policy import owner_session_host_policy
 
-from agent_gateway import ApprovalDecision, ToolDispatcher
+from agent_gateway import ToolDispatcher
+from gateway_test_support.money_call_claim_support import (
+  CANCEL_CONFIRMATION_TOOL,
+  TRADE_CONFIRMATION_TOOL,
+  MONEY_TOOL,
+  READ_TOOL,
+  RecordingRiskMcp,
+  declare_money_policy,
+  money_call_harness,
+)
 from agent_gateway.mcp_client import McpClientManager
 
 
@@ -74,49 +83,53 @@ def irreversible_tool_policy(owner_session_host_policy):
   owner_session_host_policy.get_tool_class = lambda _server, _name: "irreversible"
 
 
-@pytest.mark.usefixtures("irreversible_tool_policy")
-def test_irreversible_rechecks_after_approval_and_injects_token_free_lineage() -> None:
-  sequence = []
-  mcp = _Mcp(sequence)
+class _SequencedRiskMcp(RecordingRiskMcp):
+  def __init__(self, sequence: list[str]) -> None:
+    super().__init__()
+    self.sequence = sequence
+
+  async def call_tool(self, name, tool_input, *args, **kwargs):
+    # Risk's confirmation reads happen at the ask; the sequence is the money call's.
+    if name not in (TRADE_CONFIRMATION_TOOL, CANCEL_CONFIRMATION_TOOL):
+      self.sequence.append("mcp")
+    return await super().call_tool(name, tool_input, *args, **kwargs)
+
+
+def test_irreversible_rechecks_after_approval_and_injects_token_free_lineage(
+  tmp_path,
+  owner_session_host_policy,
+) -> None:
+  declare_money_policy(owner_session_host_policy)
+  sequence: list[str] = []
   commercial = _commercial()
   rechecks = []
-
-  async def approve(_request):
-    sequence.append("approval")
-    return ApprovalDecision(approved=True)
 
   def recheck(context):
     sequence.append("recheck")
     rechecks.append(context)
 
-  dispatcher = ToolDispatcher(
-    capability_bind=TEST_CAPABILITY_BIND,
-    mcp_client=mcp,
-    role="owner",
-    needs_approval=lambda *_args, **_kwargs: True,
-    request_approval=approve,
-    commercial_work_start=commercial,
-    commercial_irreversible_recheck=recheck,
-    commercial_mcp_servers=frozenset({"portfolio-trades-mcp"}),
-    run_context=run_context_for_test(registry_scope=RegistryScope('run', 'test-run', '/tmp/test-store')),
-  )
-
-  result, error = asyncio.run(
-    dispatcher.dispatch(
-      "call-1",
-      "execute_trade",
-      {"preview_id": "preview-1"},
-      advertised_tool_names=frozenset({"execute_trade"}),
+  async def scenario():
+    harness = money_call_harness(
+      tmp_path,
+      _SequencedRiskMcp(sequence),
+      commercial_work_start=commercial,
+      commercial_irreversible_recheck=recheck,
+      commercial_mcp_servers=frozenset({"portfolio-trades-mcp"}),
     )
-  )
+    park = await harness.park("call-1", {"preview_id": "preview-1"})
+    await harness.decide(park)
+    sequence.append("approval")
+    result = await harness.execute(park)
+    return harness, park, result
+
+  harness, park, (result, error) = asyncio.run(scenario())
 
   assert error is None
-  assert result == {"ok": True}
+  assert result == {"status": "success"}
   assert rechecks == [commercial]
   assert sequence == ["approval", "recheck", "mcp"]
-  meta_payload = mcp.calls[0][2]["meta"]
-  assert isinstance(meta_payload, dict)
-  meta = meta_payload["hank_commercial"]
+  [sent] = harness.mcp.sent
+  meta = sent["meta"]["hank_commercial"]
   assert isinstance(meta, dict)
   assert meta == {
     "tool_name": "execute_trade",
@@ -131,6 +144,10 @@ def test_irreversible_rechecks_after_approval_and_injects_token_free_lineage() -
     "provider": "anthropic",
     "billing_mode": "metered",
   }
+  # The lineage rides beside the approval's claim, and holds none of it.
+  token = harness.ledger_claim_token(park.approval_id)
+  assert token and sent["meta"]["hank/approval-claim"] == token
+  assert token not in repr(meta)
 
 
 @pytest.mark.usefixtures("irreversible_tool_policy")
@@ -225,9 +242,9 @@ def test_missing_irreversible_recheck_fails_closed() -> None:
   assert mcp.calls == []
 
 
-@pytest.mark.usefixtures("irreversible_tool_policy")
-def test_noncommercial_dispatch_remains_metadata_free() -> None:
-  mcp = _Mcp()
+def test_noncommercial_dispatch_remains_metadata_free(owner_session_host_policy) -> None:
+  declare_money_policy(owner_session_host_policy)
+  mcp = RecordingRiskMcp()
   dispatcher = ToolDispatcher(
     capability_bind=TEST_CAPABILITY_BIND,
     mcp_client=mcp,
@@ -239,12 +256,40 @@ def test_noncommercial_dispatch_remains_metadata_free() -> None:
   result, error = asyncio.run(
     dispatcher.dispatch(
       "call-1",
-      "execute_trade",
-      {"preview_id": "preview-1"},
-      advertised_tool_names=frozenset({"execute_trade"}),
+      READ_TOOL,
+      {"ticker": "SGOV"},
+      advertised_tool_names=frozenset({READ_TOOL}),
     )
   )
 
   assert error is None
-  assert result == {"ok": True}
-  assert "meta" not in mcp.calls[0][2]
+  assert result == {"status": "success"}
+  assert mcp.sent[0]["meta"] == {}
+
+
+def test_noncommercial_money_call_with_no_claim_is_refused_and_sends_nothing(
+  owner_session_host_policy,
+) -> None:
+  declare_money_policy(owner_session_host_policy)
+  mcp = RecordingRiskMcp()
+  dispatcher = ToolDispatcher(
+    capability_bind=TEST_CAPABILITY_BIND,
+    mcp_client=mcp,
+    role="owner",
+    needs_approval=lambda *_args, **_kwargs: False,
+    run_context=run_context_for_test(registry_scope=RegistryScope('run', 'test-run', '/tmp/test-store')),
+  )
+
+  result, error = asyncio.run(
+    dispatcher.dispatch(
+      "call-1",
+      MONEY_TOOL,
+      {"preview_id": "preview-1"},
+      advertised_tool_names=frozenset({MONEY_TOOL}),
+    )
+  )
+
+  assert result is None
+  assert error is not None
+  assert error["code"] == "money_call_without_captured_approval"
+  assert mcp.sent == []

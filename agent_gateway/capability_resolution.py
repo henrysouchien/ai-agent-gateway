@@ -34,7 +34,7 @@ and the gateway never statically imports ``agent.*``.
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, Literal, Protocol, TypeGuard
@@ -48,7 +48,10 @@ from agent_workflow_contracts import (
   PlatformToolCatalog,
   ResolvedAuthority,
   SemanticCapabilityRequirement,
+  ToolGrant,
+  ToolGrantEntry,
   UnsatisfiedCapability,
+  sha256_digest,
 )
 from agent_workflow_contracts.models import CatalogToolEffect
 
@@ -79,13 +82,6 @@ ToolEffectResolver = Callable[
   [str, str | None, bool],
   CatalogToolEffect | None,
 ]
-
-
-_WORKSPACE_EFFECT_CEILINGS: Mapping[str, frozenset[str]] = MappingProxyType({
-  "read_only": frozenset({"read"}),
-  "workspace_write": frozenset({"read", "propose", "write"}),
-  "model_write": frozenset({"read", "propose", "write", "external_effect"}),
-})
 
 
 def _json_descriptor(value: Any) -> Any:
@@ -408,6 +404,15 @@ class OperationDeclaration:
   own operation without, in the same id form as ``tool_ceiling``. Resolution
   is unavailable when the principal's admitted routes do not include them,
   even when another route satisfies every declared capability.
+
+  ``capability_tool_ids`` are the routes the required capabilities and the
+  essential routes are compiled against: what the operation declares plus its
+  private routes. A route of ``tool_ceiling`` outside it is granted unbound and
+  never satisfies a capability, so a tool an agent type has on demand cannot
+  stand in for one the skill declares. ``None``: every admitted route.
+
+  ``workspace_scope`` describes the operation for snapshots and workspace
+  grants. It does not restrict the effects of its tools.
   """
 
   operation_name: str
@@ -418,10 +423,11 @@ class OperationDeclaration:
   mcp_tool_ceiling: frozenset[str] | None = None
   inputs: tuple[AdmittedInputBinding, ...] = ()
   essential_routes: frozenset[str] = frozenset()
+  capability_tool_ids: frozenset[str] | None = None
 
 
 class AdmittedCatalogRoute(Protocol):
-  """Static view of a catalog route whose effect passed the authority ceiling."""
+  """Static view of a catalog route with a declared effect."""
 
   @property
   def tool_id(self) -> str: ...
@@ -441,10 +447,8 @@ class AdmittedCatalogRoute(Protocol):
 
 def _has_admitted_effect(
   entry: CatalogToolEntry,
-  *,
-  ceiling: Collection[str],
 ) -> TypeGuard[AdmittedCatalogRoute]:
-  return entry.effect is not None and entry.effect in ceiling
+  return entry.effect is not None
 
 
 def _admitted_catalog_route_views(
@@ -456,7 +460,6 @@ def _admitted_catalog_route_views(
   tuple[AdmittedCatalogRoute, ...],
   tuple[CatalogToolEntry, ...],
 ]:
-  ceiling = _WORKSPACE_EFFECT_CEILINGS[declaration.workspace_scope]
   excluded = frozenset(exclusions)
   mcp_ceiling = declaration.mcp_tool_ceiling
   admitted_routes: list[AdmittedCatalogRoute] = []
@@ -467,7 +470,7 @@ def _admitted_catalog_route_views(
       continue
     if entry.tool_id in excluded:
       continue
-    if not _has_admitted_effect(entry, ceiling=ceiling):
+    if not _has_admitted_effect(entry):
       continue
     if (
       entry.origin == "mcp"
@@ -574,8 +577,8 @@ def inherited_operation_declaration(
   """Describe inheritance of a parent's offered tools, not a fresh semantic compile.
 
   Every capability and effect comes from the catalog owner. Registry names use
-  the existing live-tool requirement shape; workspace authority follows the
-  owner's ordered effect ceilings. Effect-less routes remain undelegable;
+  the existing live-tool requirement shape; workspace scope describes those
+  effects without filtering them. Effect-less routes remain undelegable;
   every remaining inherited route must carry its owner's capability tag.
   """
 
@@ -604,21 +607,12 @@ def inherited_operation_declaration(
       f"{operation_name}: an inherited ceiling can only name routes the catalog "
       f"tags; {', '.join(untagged)} have no capability"
     )
-  for workspace_scope, effect_ceiling in _WORKSPACE_EFFECT_CEILINGS.items():
-    if all(_has_admitted_effect(entry, ceiling=effect_ceiling) for entry in entries):
-      break
-  else:
-    unsupported = next(
-      entry for entry in entries
-      if not any(
-        _has_admitted_effect(entry, ceiling=effect_ceiling)
-        for effect_ceiling in _WORKSPACE_EFFECT_CEILINGS.values()
-      )
-    )
-    raise CapabilityResolutionInputError(
-      f"inherited tool {unsupported.tool_id!r} has no admitting workspace scope "
-      f"for effect {unsupported.effect!r}"
-    )
+  effects = {entry.effect for entry in entries}
+  workspace_scope = (
+    "model_write" if "external_effect" in effects
+    else "workspace_write" if effects & {"propose", "write"}
+    else "read_only"
+  )
 
   capability_names = sorted({
     entry.capability for entry in entries if entry.capability is not None
@@ -668,7 +662,7 @@ def resolve_operation_authority(
     catalog=catalog,
     exclusions=exclusions,
   )
-  routes = tuple(
+  all_routes = tuple(
     SemanticToolRoute(
       tool_id=entry.tool_id,
       effect=entry.effect,
@@ -676,6 +670,12 @@ def resolve_operation_authority(
       capability=entry.capability,
     )
     for entry in admitted
+  )
+  capability_ids = declaration.capability_tool_ids
+  routes = (
+    all_routes
+    if capability_ids is None
+    else tuple(route for route in all_routes if route.tool_id in capability_ids)
   )
   missing_routes = _missing_essential_routes(declaration, routes=routes)
   essential_detail = (
@@ -711,10 +711,31 @@ def resolve_operation_authority(
       detail=essential_detail[:2_048],
       missing_routes=missing_routes,
     )
-  granted = compiled.tool_ids
+  grant = compiled.tool_grant
+  unbound = tuple(route for route in all_routes if route.tool_id not in compiled.tool_ids)
+  if unbound:
+    # Routes outside what the operation declares are granted unbound: they
+    # are the agent type's other tools, and they never serve a capability.
+    entries = {entry.tool_id: entry for entry in grant.tools}
+    for route in unbound:
+      entries[route.tool_id] = ToolGrantEntry(
+        tool_id=route.tool_id,
+        route_id=f"tool:{route.tool_id}",
+        effect=route.effect,
+      )
+    ordered = tuple(entries[name] for name in sorted(entries))
+    grant = ToolGrant(
+      grant_id=declaration.grant_id,
+      tools=ordered,
+      digest=sha256_digest({
+        "grant_id": declaration.grant_id,
+        "tools": [entry.model_dump(mode="json") for entry in ordered],
+      }),
+    )
+  granted = frozenset(entry.tool_id for entry in grant.tools)
   return ResolvedAuthority(
     operation_name=declaration.operation_name,
-    grant=compiled.tool_grant,
+    grant=grant,
     bindings=compiled.capability_bindings,
     routes=tuple(entry for entry in admitted_entries if entry.tool_id in granted),
     identity=identity,

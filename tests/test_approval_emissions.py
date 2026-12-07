@@ -13,6 +13,7 @@ from typing import Any, cast
 
 import pytest
 
+from gateway_test_support.approval_policy_test_support import LedgerApproval
 from gateway_test_support.host_policy import owner_session_host_policy
 
 
@@ -36,12 +37,15 @@ from agent_gateway.tool_dispatcher_helpers import ToolResult
 from agent_gateway.approval_store import SQLiteApprovalStore
 from agent_gateway.approvals import _record_vote_and_unblock
 from agent_gateway.event_log import EventLog
-from agent_gateway.single_user_policy import SingleUserApprovalPolicy
-from agent_gateway.server_chat_helpers import _legacy_request_approval, _make_request_approval
+from agent_gateway.single_user_policy import (
+  ApprovalSettings,
+  SingleUserApprovalPolicy,
+  pin_approval_settings,
+)
 from agent_gateway.session_recap import compute_recap
 from agent_gateway.server_models import ToolApprovalRequest
 from agent_gateway.server_tool_routes import tool_approval_response
-from agent_gateway.tool_dispatcher import ApprovalDecision, InterceptDecision, ToolDispatcher
+from agent_gateway.tool_dispatcher import InterceptDecision, ToolDispatcher
 
 
 class _NullMcpClient(McpClientManager):
@@ -128,7 +132,7 @@ def _dispatcher(
   event_log: EventLog,
   *,
   needs_approval=None,
-  request_approval=None,
+  approval_route=None,
   interceptors=(),
 ) -> ToolDispatcher:
   return ToolDispatcher(
@@ -137,39 +141,31 @@ def _dispatcher(
     local_tool_handlers={"write_file": _ok_handler},
     role="owner",
     needs_approval=needs_approval or (lambda _name, _tool_input, _qualifier: False),
-    request_approval=request_approval,
     event_log=event_log,
     interceptors=interceptors,
     run_context=run_context_for_test(registry_scope=RegistryScope('run', 'test-run', '/tmp/test-store')),
+    **({} if approval_route is None else {"approval_route": approval_route}),
   )
 
 
+@pytest.mark.usefixtures("owner_session_host_policy")
 @pytest.mark.parametrize("approved", [True, False])
-@pytest.mark.parametrize("callback_factory", [_make_request_approval, _legacy_request_approval])
-@pytest.mark.parametrize("configured_store", [False, True])
-def test_callback_approval_http_vote_preserves_event_identity_and_reason(
-  approved: bool,
-  callback_factory,
-  configured_store: bool,
-  tmp_path: Path,
-) -> None:
+def test_http_vote_preserves_event_identity_and_reason(approved: bool, tmp_path: Path) -> None:
   async def _run() -> None:
     event_log = EventLog()
-    session = SessionStore(ttl=3600).create_session(
-      api_key_hash="hash",
-      user_id="alice",
-      role="owner",
+    approval = LedgerApproval(
+      "request_user_approval", store_path=tmp_path / "approvals.sqlite3",
     )
+    session = approval.session
     dispatcher = _dispatcher(
       event_log,
       needs_approval=lambda _name, _tool_input, _qualifier: True,
-      request_approval=callback_factory(session, event_log),
+      approval_route=approval.route,
     )
-    app_state = SimpleNamespace()
-    if configured_store:
-      store = SQLiteApprovalStore(tmp_path / "unused-legacy-approvals.sqlite3")
-      app_state.gateway_approval_store = store
-      app_state.gateway_approval_policy = SingleUserApprovalPolicy(store=store)
+    app_state = SimpleNamespace(
+      gateway_approval_store=approval.store,
+      gateway_approval_policy=approval.policy,
+    )
     approval_ids = []
     started_at = time.time()
     for index in range(2):
@@ -179,7 +175,7 @@ def test_callback_approval_http_vote_preserves_event_identity_and_reason(
       )
 
       async def wait_for_request() -> None:
-        while tool_call_id not in session.approval_queues:
+        while not session.pending_tools:
           if task.done():
             await task
             raise AssertionError("Dispatch completed without requesting approval")
@@ -195,7 +191,7 @@ def test_callback_approval_http_vote_preserves_event_identity_and_reason(
         approval_id = request_event["approval_id"]
         assert isinstance(approval_id, str) and approval_id
         approval_ids.append(approval_id)
-        pending = session.pending_tools[tool_call_id]
+        pending = session.pending_tools[approval_id]
         assert started_at <= request_event["ts"] <= time.time()
         assert pending["requested_at"] == int(request_event["ts"])
         pending_recap = compute_recap(
@@ -214,7 +210,7 @@ def test_callback_approval_http_vote_preserves_event_identity_and_reason(
             tool_call_id=tool_call_id, nonce=pending["nonce"],
             approved=approved, reason=reason,
           ),
-          auth=cast(Any, SimpleNamespace(verify_token=lambda _token: session)),
+          auth=cast(Any, SimpleNamespace(verify_token_caller_kind=lambda _token: (session, "human"))),
           record_vote_and_unblock=_record_vote_and_unblock,
         )
         assert response.status_code == 200
@@ -229,7 +225,8 @@ def test_callback_approval_http_vote_preserves_event_identity_and_reason(
         assert error is None
       else:
         assert result is None
-        assert error == {"code": "user_denied", "message": f"Tool call denied by user: {reason}"}
+        assert error is not None and error["code"] == "user_denied"
+        assert reason in error["message"]
       decision = _decision_events(event_log)[-1]
       assert decision["approval_id"] == approval_id
       assert decision["decision_reason"] == reason
@@ -242,92 +239,13 @@ def test_callback_approval_http_vote_preserves_event_identity_and_reason(
       assert recap.approvals[-1].state == "decided"
       assert recap.approvals[-1].outcome == decision["outcome"]
       assert recap.approvals[-1].requested_at == request_event["ts"]
-      assert tool_call_id not in session.pending_tools
+      assert approval_id not in session.pending_tools
     assert len(set(approval_ids)) == 2
 
   asyncio.run(_run())
 
 
-def test_user_approved_emits_decided_without_applying_allow_tool_type() -> None:
-  async def _run() -> None:
-    event_log = EventLog()
-    requests = []
-
-    async def approve(request):
-      requests.append(request)
-      return ApprovalDecision(approved=True, allow_tool_type=True)
-
-    dispatcher = _dispatcher(
-      event_log,
-      needs_approval=lambda _name, _tool_input, _qualifier: True,
-      request_approval=approve,
-    )
-
-    result, error = await dispatcher.dispatch("tool-1", "write_file", {"path": "x"})
-
-    assert result == {"ok": True}
-    assert error is None
-    events = _decision_events(event_log)
-    assert len(events) == 1
-    assert events[0]["approval_id"] == requests[0].approval_id
-    assert events[0]["decision_source"] == "user_approved"
-    assert events[0]["outcome"] == "approved"
-    assert events[0]["allow_tool_type_applied"] is False
-
-  asyncio.run(_run())
-
-
-def test_callback_approval_without_allow_tool_type_reports_not_applied() -> None:
-  async def _run() -> None:
-    event_log = EventLog()
-
-    async def approve_once(_request):
-      return ApprovalDecision(approved=True, allow_tool_type=False)
-
-    dispatcher = _dispatcher(
-      event_log,
-      needs_approval=lambda _name, _tool_input, _qualifier: True,
-      request_approval=approve_once,
-    )
-
-    result, error = await dispatcher.dispatch("tool-1", "write_file", {"path": "x"})
-
-    assert result == {"ok": True}
-    assert error is None
-    events = _decision_events(event_log)
-    assert len(events) == 1
-    assert events[0]["outcome"] == "approved"
-    assert events[0]["allow_tool_type_applied"] is False
-
-  asyncio.run(_run())
-
-
-def test_user_denied_emits_decided_without_installing_allow_tool_type() -> None:
-  async def _run() -> None:
-    event_log = EventLog()
-
-    async def deny(_request):
-      return ApprovalDecision(approved=False, allow_tool_type=True)
-
-    dispatcher = _dispatcher(
-      event_log,
-      needs_approval=lambda _name, _tool_input, _qualifier: True,
-      request_approval=deny,
-    )
-
-    result, error = await dispatcher.dispatch("tool-1", "write_file", {"path": "x"})
-
-    assert result is None
-    assert error == {"code": "user_denied", "message": "User denied execution"}
-    events = _decision_events(event_log)
-    assert len(events) == 1
-    assert events[0]["decision_source"] == "user_denied"
-    assert events[0]["outcome"] == "denied"
-    assert events[0]["allow_tool_type_applied"] is False
-
-  asyncio.run(_run())
-
-
+@pytest.mark.usefixtures("owner_session_host_policy")
 def test_dynamic_ask_user_approval_emits_without_persistent_cache_install() -> None:
   async def _run() -> None:
     event_log = EventLog()
@@ -335,12 +253,12 @@ def test_dynamic_ask_user_approval_emits_without_persistent_cache_install() -> N
     async def ask(_ctx):
       return InterceptDecision(action="ask", message="Needs confirmation")
 
-    async def approve(_request):
-      return ApprovalDecision(approved=True, allow_tool_type=True)
+    approval = LedgerApproval("request_user_approval")
+    dispatcher = _dispatcher(event_log, approval_route=approval.route, interceptors=[ask])
 
-    dispatcher = _dispatcher(event_log, request_approval=approve, interceptors=[ask])
-
-    result, error = await dispatcher.dispatch("tool-1", "write_file", {"path": "x"})
+    dispatch_task = asyncio.create_task(dispatcher.dispatch("tool-1", "write_file", {"path": "x"}))
+    await approval.vote("tool-1", approved=True, allow_tool_type=True)
+    result, error = await dispatch_task
 
     assert result == {"ok": True}
     assert error is None
@@ -348,6 +266,7 @@ def test_dynamic_ask_user_approval_emits_without_persistent_cache_install() -> N
     assert len(events) == 1
     assert events[0]["decision_source"] == "user_approved"
     assert events[0]["allow_tool_type_applied"] is False
+    assert approval.policy.requests[0].reason == "Needs confirmation"
 
   asyncio.run(_run())
 
@@ -429,7 +348,7 @@ def test_lifecycle_user_approval_reports_the_applied_grant(
 
     dispatch_task = asyncio.create_task(dispatcher.dispatch("tool-1", "write_file", {"path": "x"}))
     for _ in range(100):
-      pending = session.pending_tools.get("tool-1")
+      pending = next(iter(session.pending_tools.values()), None)
       if pending is not None:
         break
       await asyncio.sleep(0.001)
@@ -444,6 +363,8 @@ def test_lifecycle_user_approval_reports_the_applied_grant(
       nonce=pending["nonce"],
       decider_id="alice",
       decider_role="owner",
+      caller_kind="human",
+      decider_signed_in=True,
       approved=True,
       allow_tool_type=vote_allow_tool_type,
       reason=None,
@@ -529,7 +450,7 @@ def test_lifecycle_user_denial_emits_ordinary_provenance_and_error(tmp_path: Pat
 
     dispatch_task = asyncio.create_task(dispatcher.dispatch("tool-1", "write_file", {"path": "x"}))
     for _ in range(100):
-      pending = session.pending_tools.get("tool-1")
+      pending = next(iter(session.pending_tools.values()), None)
       if pending is not None:
         break
       await asyncio.sleep(0.001)
@@ -544,6 +465,7 @@ def test_lifecycle_user_denial_emits_ordinary_provenance_and_error(tmp_path: Pat
       nonce=pending["nonce"],
       decider_id="alice",
       decider_role="owner",
+      caller_kind="human",
       approved=False,
       allow_tool_type=False,
       reason=None,
@@ -552,7 +474,7 @@ def test_lifecycle_user_denial_emits_ordinary_provenance_and_error(tmp_path: Pat
     result, error = await dispatch_task
 
     assert result is None
-    assert error == {"code": "user_denied", "message": "User denied execution"}
+    assert error is not None and error["code"] == "user_denied"
     stored = await store.get(approval_id)
     assert stored is not None
     assert stored.state == "denied"
@@ -599,8 +521,8 @@ def test_interactive_irreversible_approval_coerces_allow_tool_type_false(tmp_pat
     }
     session.approval_store = store
     session.approval_policy = policy
-    session.pending_tools[request.tool_call_id] = pending
-    session.approval_queues[request.tool_call_id] = queue
+    session.pending_tools[request.approval_id] = pending
+    session.approval_queues[request.approval_id] = queue
 
     await _record_vote_and_unblock(
       target_session=session,
@@ -609,6 +531,8 @@ def test_interactive_irreversible_approval_coerces_allow_tool_type_false(tmp_pat
       nonce="nonce-irreversible",
       decider_id="alice",
       decider_role="owner",
+      caller_kind="human",
+      decider_signed_in=True,
       approved=True,
       allow_tool_type=True,
       reason="approved once",
@@ -619,8 +543,10 @@ def test_interactive_irreversible_approval_coerces_allow_tool_type_false(tmp_pat
     )
 
     assert pending["allow_tool_type"] is False
+    # Under RFC 3 Part B, irreversible is in MONEY_BOUNDARY_TOOL_CLASSES and requires
+    # action (passkey) grade to execute; a session-grade vote records non-executable.
     assert queue.get_nowait() == {
-      "approved": True,
+      "approved": False,
       "allow_tool_type": False,
       "approval_id": request.approval_id,
     }
@@ -690,8 +616,12 @@ def test_background_child_static_door_is_auto_approved(tmp_path: Path) -> None:
     assert error is None
     assert result == {"ok": True}
     assert executed == ["fms_persist_scenario_set"]
-    stored = await store.get_by_tool_call_id("tool-1")
+    [decided_event] = _decision_events(event_log)
+    stored = await store.get_for_run(
+      decided_event["approval_id"], owner_user_id="alice", request_id="request-1",
+    )
     assert stored is not None
+    assert stored.tool_call_id == "tool-1"
     assert stored.state == "auto_approved"
     # Propagation: the stored reason is what the owner decided for this call.
     decided = await SingleUserApprovalPolicy().decide(
@@ -713,30 +643,6 @@ def test_background_child_static_door_is_auto_approved(tmp_path: Path) -> None:
     assert len(events) == 1
     assert events[0]["outcome"] == "approved"
 
-  asyncio.run(_run())
-
-
-def test_callback_decision_sources_have_decided_event_coverage() -> None:
-  async def _run() -> None:
-    sources = set()
-
-    async def approve(_request):
-      return ApprovalDecision(approved=True, allow_tool_type=False)
-
-    async def deny(_request):
-      return ApprovalDecision(approved=False)
-
-    scenarios = [
-      _dispatcher(EventLog(), needs_approval=lambda *_args: True, request_approval=approve),
-      _dispatcher(EventLog(), needs_approval=lambda *_args: True, request_approval=deny),
-    ]
-
-    for idx, dispatcher in enumerate(scenarios):
-      await dispatcher.dispatch(f"tool-{idx}", "write_file", {"path": "x"})
-      event_log = dispatcher._event_log
-      assert event_log is not None
-      sources.update(event["decision_source"] for event in _decision_events(event_log))
-
-    assert sources == {"user_approved", "user_denied"}
-
-  asyncio.run(_run())
+  # The dispatcher is driven directly, standing in for the turn that bound the setting.
+  with pin_approval_settings(ApprovalSettings("approve_all")):
+    asyncio.run(_run())

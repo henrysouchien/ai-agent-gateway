@@ -1,4 +1,7 @@
 from __future__ import annotations
+from functools import partial
+from agent.autonomous.launch_admission import answer_tool_question
+from api.product_tool_registration import product_tool_registration_composition
 
 import asyncio
 import copy
@@ -146,6 +149,7 @@ semantic_metadata:
     getattr(self.runner._dispatcher, "_local")["resume"] = self.resume_handler
     self.run_agent = make_run_agent_handler(
       [self.runner], parent_session=session, skill_loader=loader,
+      tool_answerer=partial(answer_tool_question, catalog=product_tool_registration_composition().catalog, claim_signing_authority=None, storage_root=None, commercial_work_start=None),
       mcp_client=_NullMcpClient(), local_tool_handlers=local,
       needs_approval=lambda *_args: self.require_approval,
       capability_execution_resolver=self.resolver,
@@ -570,15 +574,13 @@ def test_child_approval_continuation_retains_prepark_tool_use(
       approval = approvals[0].event
       request = await store.get(approval["approval_id"])
       assert request is not None
-      binding, _ = await store._read_executable_binding_for_executor(
-        job_id=source.task_id, tool_call_id=request.tool_call_id,
-        nonce=approval["nonce"], tenant_storage_id="alice",
-      )
+      binding, _ = await store._read_executable_binding_for_executor(approval_id=request.approval_id, job_id=source.task_id, tool_call_id=request.tool_call_id, nonce=approval["nonce"], tenant_storage_id="alice",)
       assert await store._read_completed_executable_result_for_executor(binding=binding) is None
       await store.record_vote(request.approval_id, ApprovalVote(
         vote_id="child-vote", approval_id=request.approval_id,
         decider_id="alice", decider_role="owner", decision="approved",
         decision_reason=None, decided_at=request.requested_at,
+        decider_signed_in=True,
       ))
       # Approval delivery can restore a host after the original parent turn.
       # Rebuild the source from its durable registration, not the warm claim.
@@ -588,7 +590,7 @@ def test_child_approval_continuation_retains_prepark_tool_use(
       completed = []
       successor, resume_error = await continue_approved_child(
         runner, parked_task_id=source.task_id,
-        approved_call=ApprovedCallRef(source.task_id, request.tool_call_id, approval["nonce"]),
+        approved_call=ApprovedCallRef(request.approval_id, source.task_id, request.tool_call_id, approval["nonce"]),
         on_complete=completed.append, on_park=None,
       )
       assert resume_error is None
@@ -605,7 +607,7 @@ def test_child_approval_continuation_retains_prepark_tool_use(
       )
       replay, replay_error = await continue_approved_child(
         runner, parked_task_id=source.task_id,
-        approved_call=ApprovedCallRef(source.task_id, request.tool_call_id, approval["nonce"]),
+        approved_call=ApprovedCallRef(request.approval_id, source.task_id, request.tool_call_id, approval["nonce"]),
         on_complete=completed.append, on_park=None,
       )
       assert replay_error is None and replay is successor
@@ -640,6 +642,151 @@ def test_child_approval_continuation_retains_prepark_tool_use(
         )
       )
       assert registrations[0].seq < original_assistant.seq
+    finally:
+      await live.close()
+
+  asyncio.run(case())
+
+
+def _admit_as_pipeline_stage(monkeypatch: pytest.MonkeyPatch, *, stage_id=None):
+  """Admit the next child as a pipeline stage, as `bind_pipeline_stage_admission` does.
+
+  The stage is the same factory with a `PipelineStageTaskRef` override and no
+  typed inputs; ``stage_id`` defaults to the stage's own physical task id.
+  """
+  import agent_gateway.sub_agent as sub_agent_module
+  from agent_workflow_contracts import PipelineStageTaskRef
+
+  factory = sub_agent_module.ordinary_admitted_task_factory
+
+  def stage_factory(**kwargs: Any):
+    def admit(entry: Any):
+      return factory(
+        **{**kwargs, "inputs": ()},
+        logical_task_override=PipelineStageTaskRef(
+          pipeline_id="pipeline-stage-test",
+          stage_id=stage_id or entry.task_id,
+          operation=kwargs["operation"].operation,
+        ),
+      )(entry)
+    return admit
+
+  monkeypatch.setattr(sub_agent_module, "ordinary_admitted_task_factory", stage_factory)
+
+
+async def _park_pipeline_stage_on_approval(live, tmp_path: Path):
+  from agent_gateway.approval_policy import ApprovalVote
+  from agent_gateway.admission import root_context
+  from agent_gateway.approval_route import DurableLocalApprovalRoute
+  from agent_gateway.approval_store import SQLiteApprovalStore
+  from agent_gateway.sub_agent import ApprovedCallRef
+  from agent_workflow_contracts import PipelineStageTaskRef
+  from gateway_test_support.approval_policy_test_support import FixedOutcomeApprovalPolicy
+
+  runner = live.runner
+  store = SQLiteApprovalStore(tmp_path / "stage-approvals.sqlite3")
+  live.session.agent_session_log = runner._agent_session_log
+  live.session.approval_route = DurableLocalApprovalRoute(
+    store, FixedOutcomeApprovalPolicy("request_user_approval"), live.session,
+  )
+  root_context(live.session, withheld_tools=frozenset(), research_file_id=None, selection_provenance=None)
+  live.require_approval = True
+  live.provider.release["first"].set()
+  result, error = await live.run_agent({
+    "operation": live.operation,
+    "objective": "[child:first] Review the original admitted evidence.",
+    "background": True,
+  }, call_index=1)
+  assert error is None and result is not None
+  (source,) = runner._task_registry.list_tasks()
+  assert source.admitted_task is not None
+  assert isinstance(source.admitted_task.logical_task, PipelineStageTaskRef)
+  if source.asyncio_task is not None:
+    await asyncio.wait_for(asyncio.shield(source.asyncio_task), timeout=5)
+  assert source.state == TaskState.AWAITING_APPROVAL
+  assert live.executed == []
+  log = runner._agent_session_log
+  assert log is not None
+  approvals, _ = await log.query(event_types={"tool_approval_request"})
+  (approval,) = [row.event for row in approvals]
+  request = await store.get(approval["approval_id"])
+  assert request is not None
+  await store.record_vote(request.approval_id, ApprovalVote(
+    vote_id="stage-vote", approval_id=request.approval_id,
+    decider_id="alice", decider_role="owner", decision="approved",
+    decision_reason=None, decided_at=request.requested_at,
+    decider_signed_in=True,
+  ))
+  return source, ApprovedCallRef(
+    request.approval_id, source.task_id, request.tool_call_id, approval["nonce"],
+  )
+
+
+@pytest.mark.parametrize("restored", [False, True])
+def test_approved_pipeline_stage_continues_on_its_stage_log(
+  children, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, restored: bool,
+) -> None:
+  from agent_gateway.sub_agent import continue_approved_child
+
+  _admit_as_pipeline_stage(monkeypatch)
+
+  async def case() -> None:
+    live = children()
+    runner = live.runner
+    try:
+      source, approved_call = await _park_pipeline_stage_on_approval(live, tmp_path)
+      if restored:
+        runner._task_registry = TaskRegistry()
+      completed: list[Any] = []
+      successor, error = await continue_approved_child(
+        runner, parked_task_id=source.task_id, approved_call=approved_call,
+        on_complete=completed.append, on_park=None,
+      )
+      assert error is None
+      assert successor is not None and successor.asyncio_task is not None
+      await asyncio.wait_for(asyncio.shield(successor.asyncio_task), timeout=5)
+      assert successor.state == TaskState.COMPLETED
+      assert completed == [successor]
+      assert successor.admitted_task is not None
+      assert successor.admitted_task.logical_task == source.admitted_task.logical_task
+      # The approved call ran once, on the stage's own durable log.
+      assert live.executed == [{"query": "first"}]
+      log = runner._agent_session_log
+      assert log is not None
+      transcript = await reconstruct_messages_for_task(log, successor.task_id)
+      results = [
+        block for message in transcript if isinstance(message["content"], list)
+        for block in message["content"]
+        if block["type"] == "tool_result"
+        and block["tool_use_id"] == approved_call.tool_call_id
+      ]
+      assert len(results) == 1
+      assert json.loads(results[0]["content"]) == {"evidence": "Original evidence for first"}
+    finally:
+      await live.close()
+
+  asyncio.run(case())
+
+
+def test_approved_pipeline_stage_with_foreign_stage_ref_is_refused(
+  children, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  from agent_gateway.sub_agent import continue_approved_child
+
+  _admit_as_pipeline_stage(monkeypatch, stage_id="another-pipeline-stage")
+
+  async def case() -> None:
+    live = children()
+    try:
+      source, approved_call = await _park_pipeline_stage_on_approval(live, tmp_path)
+      successor, error = await continue_approved_child(
+        live.runner, parked_task_id=source.task_id, approved_call=approved_call,
+        on_complete=lambda entry: pytest.fail("a foreign stage ref never completes"),
+        on_park=None,
+      )
+      assert successor is None and error is not None
+      assert error["code"] == "logical_task_mismatch"
+      assert live.executed == []
     finally:
       await live.close()
 

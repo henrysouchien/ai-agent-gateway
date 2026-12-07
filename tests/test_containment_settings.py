@@ -51,18 +51,25 @@ def test_defaults_are_the_ratified_values(settings_file: Path) -> None:
   assert settings.max_spawn_depth == 2
   assert settings.max_concurrent_children == 6
   assert settings.writer_soft_turn_budget is None
-  assert settings.child_soft_turn_budget == 100
-  assert settings.fork_soft_turn_budget == 10
+  assert settings.autonomous_soft_turn_budget == 200
+  assert settings.child_soft_turn_budget == 200
+  assert settings.fork_soft_turn_budget == 40
+  assert settings.advisor_soft_call_budget is None
   assert settings.soft_budget_final_factor == 1.5
   assert settings.soft_budget_grace_turns == 2
   assert settings.child_silence_timeout_seconds == 600.0
   assert settings.repeat_tool_error_limit is None
   assert settings.model_context_limit == 200_000
   assert settings.context_warning_pct == 80
-  assert settings.context_pressure_reminder_pct == 60
+  assert settings.context_pressure_reminder_pct == 70
   assert settings.context_pressure_reminder_step_pct == 10
-  assert settings.compaction_trigger_pct == 25
-
+  assert settings.compaction_trigger_pct == 85
+  assert settings.team_max_active_members == 8
+  assert settings.team_max_total_spawns is None
+  assert settings.team_member_soft_turn_budget == 80
+  assert settings.team_soft_turn_budget is None
+  assert settings.team_max_handoff_rounds == 10
+  assert settings.team_stall_timeout_seconds == 600.0
 
 def test_live_settings_see_a_file_change_on_the_next_read(settings_file: Path) -> None:
   settings = ContainmentSettings()
@@ -86,20 +93,32 @@ def test_pinned_settings_ignore_the_file(settings_file: Path) -> None:
 def test_soft_turn_threshold_is_keyed_by_kind(settings_file: Path) -> None:
   settings = ContainmentSettings()
   assert settings.soft_turn_threshold("writer") is None
-  assert settings.soft_turn_threshold("sub_agent") == 100
-  assert settings.soft_turn_threshold("autonomous") == 100
-  assert settings.soft_turn_threshold("fork") == 10
+  assert settings.soft_turn_threshold("sub_agent") == 200
+  assert settings.soft_turn_threshold("autonomous") == 200
+  assert settings.soft_turn_threshold("fork") == 40
 
   _write_settings(
     settings_file,
-    {"writer_soft_turn_budget": 40, "child_soft_turn_budget": 25, "fork_soft_turn_budget": 4},
+    {
+      "writer_soft_turn_budget": 40,
+      "autonomous_soft_turn_budget": 90,
+      "child_soft_turn_budget": 25,
+      "fork_soft_turn_budget": 4,
+    },
   )
 
   assert settings.soft_turn_threshold("writer") == 40
   assert settings.soft_turn_threshold("sub_agent") == 25
-  assert settings.soft_turn_threshold("autonomous") == 25
+  assert settings.soft_turn_threshold("autonomous") == 90
   assert settings.soft_turn_threshold("fork") == 4
 
+  _write_settings(settings_file, {"autonomous_soft_turn_budget": None})
+  assert settings.soft_turn_threshold("autonomous") is None
+  assert SoftBudgetLadder(
+    turn_threshold=settings.soft_turn_threshold("autonomous"),
+    final_factor=settings.soft_budget_final_factor,
+    grace_turns=settings.soft_budget_grace_turns,
+  ).observe(turn_count=10_000) is None
 
 def test_a_malformed_file_is_observed_not_refused(
   settings_file: Path, caplog: pytest.LogCaptureFixture,

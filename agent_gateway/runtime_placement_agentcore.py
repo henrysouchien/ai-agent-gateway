@@ -12,6 +12,8 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
+import ctypes
+import ctypes.util
 import itertools
 import json
 import logging
@@ -22,7 +24,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Any, TypeVar
+from typing import Any, ClassVar, TypeVar
 from urllib.parse import quote, urlencode
 import uuid
 
@@ -30,22 +32,51 @@ import httpx
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from .desk_durability import DeskNotDurable
 from .runtime_placement import (
   DESK_LEASE_SECONDS, DeskLeaseRefused, RuntimePlacement, RuntimePlacementAuthority,
   WriterRecord, _storage_id,
 )
-from .runtime_tunnel import Handler, TunnelClosed, TunnelEndpoint, TunnelRequest, TunnelResponse
+from .runtime_tunnel import (
+  Handler, TunnelClosed, TunnelEndpoint, TunnelNotSent, TunnelRequest, TunnelResponse,
+  attach_proof_frame, parse_attach_hello,
+)
 from hank_model_transport.user_runtime_credentials import (
-  DeskReplica, USER_RUNTIME_CREDENTIALS_FILE_ENV,
-  UserRuntimeIdentity, bundle_to_json, load_user_runtime_credentials,
+  DeskReplica, PlacementKind, USER_RUNTIME_CREDENTIALS_FILE_ENV,
+  UserRuntimeIdentity, bundle_to_json, load_user_runtime_credentials, tunnel_attach_proof,
 )
 
 log = logging.getLogger(__name__)
 T = TypeVar("T")
-EgressFactory = Callable[[UserRuntimeIdentity, str, int, Mapping[str, str]], Handler]
+# (identity, storage id, generation, the bundle's sealed approval claim key, the edge's environment)
+EgressFactory = Callable[[UserRuntimeIdentity, str, int, str, Mapping[str, str]], Handler]
 # Bound on one runtime's acknowledgement of an admission close, inside the edge
 # readiness the deploy drain reads (its read timeout is 10 s).
 SELF_ADMISSION_CONFIRM_SECONDS = 3.0
+# How long the edge waits for a runtime's whole-desk flush before a replacement or idle stop.
+# The runtime sizes its own barrier by the desk's bytes and always answers; this only bounds
+# a runtime that cannot answer, and a stop it does not confirm is deferred, never forced.
+DESK_FLUSH_ACK_SECONDS = 300.0
+# How long the edge waits for the runtime's attach hello after dialing.
+ATTACH_HELLO_TIMEOUT_SECONDS = 10.0
+# Slack past one full desk lease when proving a predecessor's writer record expired: the
+# predecessor cannot release its lease, so the bound covers one lease plus clock skew.
+FRESH_INSTANCE_EXPIRY_MARGIN_SECONDS = 30.0
+
+
+# The runtime lifecycle cap (`maxLifetime`, seconds) the deploy carries into the edge's
+# environment beside AGENTCORE_RUNTIME_ARN: the host role cannot read the runtime's
+# configuration. Absent (or blank), the lifetime bound of a generation is unknown.
+MAX_LIFETIME_ENV = "AGENTCORE_RUNTIME_MAX_LIFETIME_S"
+
+
+def _max_lifetime_s(environ: Mapping[str, str]) -> int | None:
+  raw = environ.get(MAX_LIFETIME_ENV, "").strip()
+  if not raw:
+    return None
+  if not (raw.isascii() and raw.isdecimal()) or int(raw) <= 0:
+    raise ValueError(f"{MAX_LIFETIME_ENV} must be a positive integer number of seconds")
+  return int(raw)
 
 
 async def _sdk_call(function: Callable[..., T], *args: Any, **kwargs: Any) -> T:
@@ -90,7 +121,7 @@ def desk_session_policy(bucket: str, storage_id: str, expires_at: float) -> dict
   return {
     "Version": "2012-10-17",
     "Statement": [
-      {"Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"],
+      {"Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:AbortMultipartUpload"],
        "Resource": f"arn:aws:s3:::{bucket}/{prefix}/*", "Condition": deadline},
       {"Effect": "Allow", "Action": "s3:ListBucket", "Resource": f"arn:aws:s3:::{bucket}",
        "Condition": {"StringLike": {"s3:prefix": [f"{prefix}/*", f"{prefix}/"]}}},
@@ -133,6 +164,139 @@ def desk_observer_policy(bucket: str, storage_id: str, expires_at: float) -> dic
   }
 
 
+def scoped_desk_credentials(
+  sts: Any, *, role_arn: str, storage_id: str, expires_at: float, suffix: str, policy: Mapping[str, Any],
+) -> dict[str, str]:
+  """Assume the desk role as `hank-desk-<storage_id>-<suffix>` under `policy`.
+
+  The one `AssumeRole` call of the desk role: the edge's backend and the host-desk seed
+  both mint through it. The credential's Expiration is the lease deadline the policy
+  carries, not the STS session expiry.
+  """
+  response = sts.assume_role(
+    RoleArn=role_arn, RoleSessionName=f"hank-desk-{storage_id}-{suffix}",
+    DurationSeconds=900, Policy=json.dumps(policy),
+  )
+  credentials = response["Credentials"]
+  return {
+    "AccessKeyId": credentials["AccessKeyId"], "SecretAccessKey": credentials["SecretAccessKey"],
+    "SessionToken": credentials["SessionToken"],
+    "Expiration": _lease_deadline(expires_at),
+  }
+
+
+def mint_desk_credentials(
+  sts: Any, *, role_arn: str, bucket: str, storage_id: str, expires_at: float, generation: int | None = None,
+) -> dict[str, str]:
+  """Prelease credentials (`-prelease`) for a restore, or the won epoch's (`-g<generation>`)."""
+  policy = (
+    desk_prelease_policy(bucket, storage_id, expires_at) if generation is None
+    else desk_session_policy(bucket, storage_id, expires_at)
+  )
+  suffix = "prelease" if generation is None else f"g{generation}"
+  return scoped_desk_credentials(
+    sts, role_arn=role_arn, storage_id=storage_id, expires_at=expires_at, suffix=suffix, policy=policy,
+  )
+
+
+def mint_observer_credentials(
+  sts: Any, *, role_arn: str, bucket: str, storage_id: str, expires_at: float,
+) -> dict[str, str]:
+  return scoped_desk_credentials(
+    sts, role_arn=role_arn, storage_id=storage_id, expires_at=expires_at, suffix="observer",
+    policy=desk_observer_policy(bucket, storage_id, expires_at),
+  )
+
+
+def desk_sts_client(region: str, aws_profile: str | None = None) -> Any:
+  """The edge principal's STS client, the one place that principal is built for minting."""
+  return _default_aws_session(region, aws_profile).client("sts", region_name=region)
+
+
+def desk_minter(sts: Any, *, role_arn: str, bucket: str) -> Callable[[str, float, int | None], dict[str, str]]:
+  """`mint(storage_id, expires_at, generation)`: prelease credentials, or the won epoch's with `generation`."""
+  def mint(storage_id: str, expires_at: float, generation: int | None) -> dict[str, str]:
+    return mint_desk_credentials(
+      sts, role_arn=role_arn, bucket=bucket, storage_id=storage_id, expires_at=expires_at,
+      generation=generation,
+    )
+  return mint
+
+
+STA_UNSYNC = 0x0040
+STA_NANO = 0x2000
+TIME_ERROR = 5  # Darwin ntp_gettime: the clock is unsynchronised
+
+
+class _LinuxTimex(ctypes.Structure):
+  """`struct timex` on 64-bit Linux (glibc <sys/timex.h>): `time` at offset 72, maxerror 24, status 40."""
+  _fields_ = [
+    ("modes", ctypes.c_uint), ("offset", ctypes.c_long), ("freq", ctypes.c_long),
+    ("maxerror", ctypes.c_long), ("esterror", ctypes.c_long), ("status", ctypes.c_int),
+    ("constant", ctypes.c_long), ("precision", ctypes.c_long), ("tolerance", ctypes.c_long),
+    ("time_sec", ctypes.c_long), ("time_frac", ctypes.c_long),  # struct timeval; frac is ns under STA_NANO
+    ("tail", ctypes.c_char * 128),  # tick .. tai and padding, unread
+  ]
+
+
+class _DarwinNtpTimeval(ctypes.Structure):
+  """`struct ntptimeval` in the macOS SDK <sys/timex.h>."""
+  _fields_ = [
+    ("time_sec", ctypes.c_long), ("time_nsec", ctypes.c_long), ("maxerror", ctypes.c_long),
+    ("esterror", ctypes.c_long), ("tai", ctypes.c_long), ("time_state", ctypes.c_int),
+  ]
+
+
+class EdgeClockUnsynchronised(RuntimeError):
+  """The edge host's clock cannot vouch for `edge_sent_at`: unsynchronised or unreadable."""
+
+
+def _instance_key(handle: str) -> str:
+  """A key for one microVM instance: the session handle plus a nonce drawn here on the edge.
+
+  AgentCore keeps a session handle across instances, and a snapshot-restored guest can repeat
+  its own RNG and process state, so neither the handle nor a guest-drawn value names an instance.
+  """
+  return f"{handle}:{uuid.uuid4().hex}"
+
+
+def _synchronised_edge_clock() -> tuple[float, float]:
+  """The edge's wall clock and its maximum error in seconds, from one read-only kernel sample.
+
+  The timestamp, the error bound and the sync state all come from the same call (Linux
+  adjtimex, Darwin ntp_gettime), so a clock step cannot pair a new time with an old bound.
+  Refuses unless the kernel reports the clock synchronised. Every edge stamp is taken through
+  here, so each carries the error bound of its own read.
+  """
+  try:
+    if ctypes.sizeof(ctypes.c_long) != 8:
+      raise OSError("unsupported timex layout")
+    libc = ctypes.CDLL(ctypes.util.find_library("c") or None, use_errno=True)
+    if sys.platform == "darwin":
+      function = libc.ntp_gettime
+      sample: Any = _DarwinNtpTimeval()
+    else:
+      function = libc.adjtimex
+      sample = _LinuxTimex()  # zeroed: modes=0 reads without adjusting
+    function.argtypes = [ctypes.c_void_p]
+    function.restype = ctypes.c_int
+    state = function(ctypes.byref(sample))
+    if state < 0:
+      raise OSError(ctypes.get_errno(), "kernel clock read failed")
+  except (OSError, AttributeError) as exc:
+    raise EdgeClockUnsynchronised(f"edge clock state unreadable: {type(exc).__name__}") from exc
+  if sys.platform == "darwin":
+    if sample.time_state == TIME_ERROR or state == TIME_ERROR:
+      raise EdgeClockUnsynchronised("edge clock is unsynchronised (TIME_ERROR)")
+    now = sample.time_sec + sample.time_nsec / 1_000_000_000
+  else:
+    if sample.status & STA_UNSYNC:
+      raise EdgeClockUnsynchronised("edge clock is unsynchronised (STA_UNSYNC)")
+    unit = 1_000_000_000 if sample.status & STA_NANO else 1_000_000
+    now = sample.time_sec + sample.time_frac / unit
+  return now, sample.maxerror / 1_000_000
+
+
 class _RuntimeReady(BaseModel):
   model_config = ConfigDict(frozen=True, strict=True, extra="forbid")
   generation: int
@@ -149,6 +313,13 @@ class _RuntimeAdmission(BaseModel):
   model_config = ConfigDict(frozen=True, strict=True, extra="forbid")
   closed: bool
   seq: int = Field(ge=0)
+
+
+class _RuntimeFlush(BaseModel):
+  model_config = ConfigDict(frozen=True, strict=True, extra="forbid")
+  seq: int = Field(ge=0)
+  durable: bool
+  reason: str | None = None
 
 
 def generate_ws_connection(
@@ -183,6 +354,8 @@ class _Session:
   bootstrap: dict[str, Any] = field(default_factory=dict)
   handler: Handler | None = None
   lease: WriterRecord | None = None
+  # Generation of the instance held as ready before the edge met a fresh one; any lease the new instance hands must be above it.
+  predecessor_generation: int | None = None
   ready: asyncio.Event = field(default_factory=asyncio.Event)
   endpoint: TunnelEndpoint | None = None
   socket: Any = None
@@ -190,6 +363,8 @@ class _Session:
   error: BaseException | None = None
   # Admission-frame seq -> whether the runtime acknowledged it closed.
   admission_acks: dict[int, asyncio.Future[bool]] = field(default_factory=dict)
+  # Flush-frame seq -> the runtime's answer: whether its whole desk is on the replica.
+  flush_acks: dict[int, asyncio.Future[_RuntimeFlush]] = field(default_factory=dict)
 
 
 class _ResponseStream(httpx.AsyncByteStream):
@@ -214,17 +389,21 @@ class _ResponseStream(httpx.AsyncByteStream):
 
 
 class _TunnelTransport(httpx.AsyncBaseTransport):
-  def __init__(self, backend: AgentCoreRuntimeBackend, placement: RuntimePlacement) -> None:
+  def __init__(self, backend: AgentCoreRuntimeBackend, placement: RuntimePlacement, *, launch: bool = True) -> None:
     self._backend = backend
     self._placement = placement
+    self._launch = launch
 
   async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
     body = await request.aread()
     try:
       response = await asyncio.wrap_future(self._backend._submit(self._backend._request(
         self._placement, request.method, request.url.raw_path.decode("ascii"),
-        list(request.headers.multi_items()), body,
+        list(request.headers.multi_items()), body, launch=self._launch,
       )))
+    except TunnelNotSent as exc:
+      # Refused before the frame was written: the one failure a caller may treat as "not sent".
+      raise httpx.ConnectError(f"runtime tunnel not sent: {exc}", request=request) from None
     except Exception as exc:
       raise httpx.ReadError(f"runtime tunnel request failed: {type(exc).__name__}", request=request) from None
     return httpx.Response(
@@ -236,12 +415,14 @@ class _TunnelTransport(httpx.AsyncBaseTransport):
 class AgentCoreRuntimeBackend(RuntimePlacementAuthority):
   """One full product app per AgentCore session; no provider keys in bootstrap."""
 
+  placement_kind: ClassVar[PlacementKind] = "agentcore"
+
   def __init__(
     self, *, placement_root: str | os.PathLike[str], org_claim_key: str,
     runtime_arn: str, runtime_qualifier: str, desk_bucket: str, desk_role_arn: str,
     region: str = "us-east-2",
     extra_env: Mapping[str, str] | None = None, egress_factory: EgressFactory | None = None,
-    session: Any = None, connect: Any = None, ready_timeout: float = 300,
+    session: Any = None, connect: Any = None, ready_timeout: float = 420,
     shutdown_timeout: float = 180, aws_profile: str | None = None, tunnels: bool = True,
   ) -> None:
     super().__init__(placement_root=placement_root, org_claim_key=org_claim_key)
@@ -252,6 +433,7 @@ class AgentCoreRuntimeBackend(RuntimePlacementAuthority):
     self._region = region
     self._aws_profile = aws_profile
     self._extra_env = dict(extra_env or {})
+    self._max_lifetime_s = _max_lifetime_s(self._extra_env)
     self._egress_factory = egress_factory
     self._aws = session if session is not None else _default_aws_session(region, aws_profile)
     self._sts = self._aws.client("sts", region_name=region)
@@ -267,6 +449,7 @@ class AgentCoreRuntimeBackend(RuntimePlacementAuthority):
     # every connect delivers it after bootstrap. Read and written on the tunnel loop.
     self._admission_closed = False
     self._admission_seq = itertools.count()
+    self._flush_seq = itertools.count()
     self._loop: asyncio.AbstractEventLoop | None = None
     self._thread: threading.Thread | None = None
     if tunnels:
@@ -303,38 +486,25 @@ class AgentCoreRuntimeBackend(RuntimePlacementAuthority):
     environ["HANK_APPROVAL_TRANSPORT"] = "agentcore"
     return environ
 
-  def _scoped_desk_credentials(
-    self, storage_id: str, expires_at: float, suffix: str, policy: Mapping[str, Any],
-  ) -> dict[str, str]:
-    response = self._sts.assume_role(
-      RoleArn=self._desk_role_arn, RoleSessionName=f"hank-desk-{storage_id}-{suffix}",
-      DurationSeconds=900, Policy=json.dumps(policy),
-    )
-    credentials = response["Credentials"]
-    return {
-      "AccessKeyId": credentials["AccessKeyId"], "SecretAccessKey": credentials["SecretAccessKey"],
-      "SessionToken": credentials["SessionToken"],
-      "Expiration": _lease_deadline(expires_at),
-    }
-
   def _desk_credentials(
     self, storage_id: str, expires_at: float, generation: int | None = None,
   ) -> dict[str, str]:
-    policy = (
-      desk_prelease_policy(self._desk_bucket, storage_id, expires_at) if generation is None
-      else desk_session_policy(self._desk_bucket, storage_id, expires_at)
+    return mint_desk_credentials(
+      self._sts, role_arn=self._desk_role_arn, bucket=self._desk_bucket,
+      storage_id=storage_id, expires_at=expires_at, generation=generation,
     )
-    suffix = "prelease" if generation is None else f"g{generation}"
-    return self._scoped_desk_credentials(storage_id, expires_at, suffix, policy)
 
   def _observer_credentials(self, storage_id: str, expires_at: float) -> dict[str, str]:
-    return self._scoped_desk_credentials(
-      storage_id, expires_at, "observer", desk_observer_policy(self._desk_bucket, storage_id, expires_at),
+    return mint_observer_credentials(
+      self._sts, role_arn=self._desk_role_arn, bucket=self._desk_bucket,
+      storage_id=storage_id, expires_at=expires_at,
     )
 
   async def _accept_lease(self, state: _Session, record: WriterRecord) -> None:
     if record.state != "held":
       raise DeskLeaseRefused("runtime no longer holds its desk writer lease", record=record)
+    if state.predecessor_generation is not None and record.epoch <= state.predecessor_generation:
+      raise DeskLeaseRefused("a fresh instance cannot hold its predecessor's epoch", record=record)
     if state.placement is not None and record.epoch != state.placement.generation:
       raise DeskLeaseRefused("runtime lease epoch no longer matches its placement", record=record)
     if state.lease is not None and record.holder != state.lease.holder:
@@ -353,10 +523,22 @@ class AgentCoreRuntimeBackend(RuntimePlacementAuthority):
     update: dict[str, Any] = {"desk": credentials}
     if state.placement is None:
       scoped_desk = DeskReplica(f"s3://{self._desk_bucket}", None, None, None, None)
-      bundle_path = self._mint_bundle(state.storage_id, state.identity, scoped_desk, record.epoch)
+      # Each hosted session is a new microVM on a new disk, so an expired takeover is
+      # fenced: the predecessor's desk writes are refused after its `expires_at` (the
+      # session policies' DateLessThan). A first epoch has no predecessor to fence; a
+      # termination-proven one is not an expiry fence. The local backend hands none.
+      bundle_path = self._mint_bundle(
+        state.storage_id, state.identity, scoped_desk, record.epoch,
+        took_over=record.took_over, predecessor_released=record.predecessor_released,
+        fence=record.took_over == "expired",
+      )
       bundle = load_user_runtime_credentials({USER_RUNTIME_CREDENTIALS_FILE_ENV: str(bundle_path)})
       assert bundle is not None
-      state.handler = self._egress_factory(state.identity, state.storage_id, record.epoch, self._extra_env) if self._egress_factory else None
+      state.handler = (
+        self._egress_factory(
+          state.identity, state.storage_id, record.epoch, bundle.approval_claim_signing.key, self._extra_env,
+        ) if self._egress_factory else None
+      )
       timestamp = time.time()
       state.placement = self.store.upsert(RuntimePlacement(
         state.storage_id, f"agentcore://{state.handle}", "starting", "agentcore", state.handle,
@@ -383,6 +565,49 @@ class AgentCoreRuntimeBackend(RuntimePlacementAuthority):
         async with self._connect(url, additional_headers=upgrade_headers, max_size=None, proxy=None) as socket:
           if not self._owns_session(state):
             raise TunnelClosed("runtime session stopped before reconnect")
+          # The runtime opens every connection with its attach hello; a nonce asks this edge
+          # to prove it holds the bundle it minted before the runtime will serve it.
+          nonce = parse_attach_hello(await asyncio.wait_for(socket.recv(), ATTACH_HELLO_TIMEOUT_SECONDS))
+          if nonce is None and state.placement is not None and state.placement.state == "ready":
+            # AgentCore's `maxLifetime` binds to the microVM instance, not the session: the
+            # same handle can meet a fresh instance that never received this placement's
+            # bundle. One instance serves one generation, so it is placed as a new one,
+            # after the predecessor's lease has provably expired, and never adopted.
+            log.info(
+              "AgentCore fresh instance under a ready handle storage_id=%s predecessor_generation=%s",
+              state.storage_id, state.placement.generation,
+            )
+            try:
+              await _sdk_call(
+                self._await_writer_safe, state.storage_id, state.placement.generation,
+                time.monotonic() + DESK_LEASE_SECONDS + FRESH_INSTANCE_EXPIRY_MARGIN_SECONDS,
+              )
+            except Exception as exc:
+              state.error = exc
+              state.ready.set()
+              raise
+            if not self._owns_session(state):
+              raise TunnelClosed("runtime session stopped before a new generation")
+            state.predecessor_generation = state.placement.generation
+            state.placement = None
+            state.lease = None
+            state.handler = None
+            state.bootstrap = self._bootstrap_body(state)
+          elif nonce is None:
+            # No attach proof: this instance does not hold the bundle this edge minted, so
+            # the edge cannot tell a dropped socket to the instance it bootstrapped from a
+            # replacement microVM under the same handle (before the lease, or while the
+            # placement starts). It gets a new instance key; if it is the same instance
+            # the adapter keeps the first one, and nothing on the edge reads this value.
+            state.bootstrap["session_id"] = _instance_key(state.handle)
+          if nonce is not None:
+            if state.placement is None:
+              raise TunnelClosed("runtime asked for an attach proof before this edge minted its bundle")
+            bundle = load_user_runtime_credentials(
+              {USER_RUNTIME_CREDENTIALS_FILE_ENV: state.placement.bundle_path},
+            )
+            assert bundle is not None
+            await socket.send(attach_proof_frame(tunnel_attach_proof(bundle, nonce)))
           state.socket = socket
 
           async def control(kind: str, body: dict[str, Any]) -> None:
@@ -398,6 +623,18 @@ class AgentCoreRuntimeBackend(RuntimePlacementAuthority):
               if acknowledged is not None and not acknowledged.done():
                 acknowledged.set_result(ack.closed)
               return
+            if kind == "flush":
+              # An unmatched or malformed answer leaves the stop deferred: the edge never
+              # reads silence as durable.
+              try:
+                flushed = _RuntimeFlush.model_validate(body)
+              except ValidationError:
+                log.warning("AgentCore runtime sent a malformed flush answer storage_id=%s", state.storage_id)
+                return
+              waiting = state.flush_acks.get(flushed.seq)
+              if waiting is not None and not waiting.done():
+                waiting.set_result(flushed)
+              return
             try:
               if kind == "lease":
                 await self._accept_lease(state, WriterRecord.model_validate(body))
@@ -405,6 +642,19 @@ class AgentCoreRuntimeBackend(RuntimePlacementAuthority):
                 ready = _RuntimeReady.model_validate(body)
                 if state.placement is None or ready.generation != state.placement.generation:
                   raise DeskLeaseRefused("runtime became ready without its placement lease epoch", record=state.lease)
+                # The instance exists by now: the edge's own clock at the bootstrap
+                # acknowledgement, never a time the instance reports (a session starts
+                # from a snapshot taken before any session existed).
+                seen_at, seen_maxerror_s = _synchronised_edge_clock()
+                self.store.record_instance(
+                  state.storage_id, ready.generation, seen_at, self._max_lifetime_s, seen_maxerror_s,
+                )
+                if state.predecessor_generation is not None and state.placement.state != "ready":
+                  # No start() call waits for this generation: this loop moves the row.
+                  current = self.store.get(state.storage_id)
+                  if current is None or current.state != "starting" or current.handle != state.handle or current.generation != ready.generation:
+                    raise TunnelClosed("placement no longer owns this runtime session")
+                  state.placement = self.store.upsert(replace(state.placement, state="ready", updated_at=time.time()))
                 state.ready.set()
               elif kind == "failed":
                 failure = _RuntimeFailure.model_validate(body)
@@ -433,7 +683,16 @@ class AgentCoreRuntimeBackend(RuntimePlacementAuthority):
             if not self._owns_session(state):
               raise TunnelClosed("runtime session stopped before bootstrap")
             state.bootstrap["desk"]["credentials"] = credentials
-          await endpoint.control("bootstrap", state.bootstrap)
+          # Stamped at send: a reconnect re-sends and each send carries its own edge time.
+          try:
+            sent_at, sent_maxerror_s = _synchronised_edge_clock()
+          except EdgeClockUnsynchronised as exc:
+            state.error = exc
+            state.ready.set()
+            raise
+          await endpoint.control("bootstrap", {
+            **state.bootstrap, "edge_sent_at": sent_at, "edge_sent_maxerror_s": sent_maxerror_s,
+          })
           # A reconnect or new session receives the edge's current admission
           # state; a fresh edge's open state reopens one a prior edge closed.
           await endpoint.control("admission", {"closed": self._admission_closed, "seq": next(self._admission_seq)})
@@ -449,10 +708,28 @@ class AgentCoreRuntimeBackend(RuntimePlacementAuthority):
           state.ready.clear()
         if state.endpoint is not None:
           state.endpoint.close()
+        if state.socket is not None:
+          transport = getattr(state.socket, "transport", None)
+          if transport is not None:
+            try:
+              transport.abort()
+            except Exception:
+              pass
         state.socket = None
       if state.error is not None:
         return
       await asyncio.sleep(1)
+
+  def _bootstrap_body(self, state: _Session) -> dict[str, Any]:
+    # One body per instance: the handle names the session, which AgentCore keeps across
+    # microVM instances, so the instance key adds a nonce drawn here on the edge (never in a
+    # snapshot-restored guest). A re-send reuses this body and so the same value.
+    return {
+      "storage_id": state.storage_id,
+      "desk": {"url": f"s3://{self._desk_bucket}"},
+      "env": self._environment(), "lease_seconds": DESK_LEASE_SECONDS,
+      "session_id": _instance_key(state.handle),
+    }
 
   async def _launch_session(self, state: _Session) -> None:
     with self._sessions_guard:
@@ -461,11 +738,7 @@ class AgentCoreRuntimeBackend(RuntimePlacementAuthority):
       self._sessions[state.handle] = state
     generation = state.placement.generation if state.placement is not None else None
     self.store.retain_shutdown_session(state.storage_id, state.handle, generation)
-    state.bootstrap = {
-      "storage_id": state.storage_id,
-      "desk": {"url": f"s3://{self._desk_bucket}"},
-      "env": self._environment(), "lease_seconds": DESK_LEASE_SECONDS,
-    }
+    state.bootstrap = self._bootstrap_body(state)
     state.task = asyncio.create_task(self._maintain(state))
 
   async def _wait_ready(self, state: _Session) -> _Session:
@@ -488,20 +761,43 @@ class AgentCoreRuntimeBackend(RuntimePlacementAuthority):
         bundle = load_user_runtime_credentials({USER_RUNTIME_CREDENTIALS_FILE_ENV: placement.bundle_path})
         assert bundle is not None
         state = _Session(placement.storage_id, bundle.user, placement.handle, placement=placement)
-        state.handler = self._egress_factory(bundle.user, placement.storage_id, placement.generation, self._extra_env) if self._egress_factory else None
+        state.handler = (
+          self._egress_factory(
+            bundle.user, placement.storage_id, placement.generation, bundle.approval_claim_signing.key,
+            self._extra_env,
+          ) if self._egress_factory else None
+        )
         await self._launch_session(state)
     return await self._wait_ready(state)
 
   async def _request(
     self, placement: RuntimePlacement, method: str, path: str,
-    headers: list[tuple[str, str]], body: bytes,
+    headers: list[tuple[str, str]], body: bytes, *, launch: bool = True,
   ) -> TunnelResponse:
+    """One request frame to the placement's session.
+
+    `launch=False` never starts or waits for a session: a session that is missing, not
+    ready, closed or no longer this placement's raises `TunnelNotSent` before any frame.
+    """
+    not_sent: type[TunnelClosed] = TunnelClosed if launch else TunnelNotSent
     stored = self.store.get(placement.storage_id)
     if stored is None or stored.state != "ready" or stored.handle != placement.handle or stored.generation != placement.generation:
-      raise TunnelClosed("placement no longer owns this runtime session")
-    state = await self._ensure_session(placement)
+      raise not_sent("placement no longer owns this runtime session")
+    if launch:
+      state = await self._ensure_session(placement)
+    else:
+      with self._sessions_guard:
+        existing = None if placement.handle is None else self._sessions.get(placement.handle)
+      if existing is None or not existing.ready.is_set() or existing.error is not None:
+        raise not_sent("runtime session is not running")
+      state = existing
+    # A fresh instance under this handle is placed as a new generation; this request
+    # belongs to the one before it.
+    stored = self.store.get(placement.storage_id)
+    if stored is None or stored.state != "ready" or stored.handle != placement.handle or stored.generation != placement.generation:
+      raise not_sent("placement no longer owns this runtime session")
     if state.endpoint is None or state.endpoint.closed:
-      raise TunnelClosed("runtime tunnel is disconnected")
+      raise not_sent("runtime tunnel is disconnected")
     return await state.endpoint.request(method, path, headers, body)
 
   async def _health(self, placement: RuntimePlacement) -> bool:
@@ -516,6 +812,31 @@ class AgentCoreRuntimeBackend(RuntimePlacementAuthority):
 
   def health(self, placement: RuntimePlacement) -> bool:
     return placement.state == "ready" and self._submit(self._health(placement)).result()
+
+  def _runtime_gone(self, placement: RuntimePlacement) -> bool:
+    """Provably gone, by this edge's own session record only: no handle, or a session that failed for good.
+
+    `_maintain` sets `state.error` when the session can never serve (a refused lease or boot, an
+    unsynchronised edge clock) and returns, and `_wait_ready` raises that error on every later request;
+    the state stays registered until `stop`. Nothing else is proof: a session this edge holds no
+    record of (an edge restart), or one whose tunnel is reconnecting, may be alive, and the
+    `bedrock-agentcore` client has no runtime-session status call (it has `InvokeAgentRuntime` and
+    `StopRuntimeSession`; its `ListSessions` lists AgentCore Memory sessions), so its silence follows
+    the window rule (`_reuse_ready_placement`).
+    """
+    if placement.handle is None:
+      return True
+    with self._sessions_guard:
+      state = self._sessions.get(placement.handle)
+    return state is not None and state.error is not None
+
+  def degraded_desks(self) -> list[str]:
+    """Storage ids whose latest writer record says the file mirror holds a namer past the degraded
+    threshold (`WriterRecord.degraded`): safe but stale, so an operator must see it. Names only."""
+    return sorted(
+      state.storage_id for state in list(self._sessions.values())
+      if state.lease is not None and state.lease.degraded()
+    )
 
   async def _confirm_admission_closed(self, placement: RuntimePlacement) -> None:
     async with asyncio.timeout(SELF_ADMISSION_CONFIRM_SECONDS):
@@ -582,17 +903,52 @@ class AgentCoreRuntimeBackend(RuntimePlacementAuthority):
     """Reopen every session's own admission; reconnects deliver it to the rest."""
     self._submit(self._open_self_admission()).result()
 
+  def _owned_starting_session(self, placement: RuntimePlacement) -> _Session | None:
+    """Return this edge's live, non-errored session if it owns `placement`'s starting generation."""
+    if placement.state != "starting" or placement.handle is None:
+      return None
+    with self._sessions_guard:
+      state = self._sessions.get(placement.handle)
+    if state is None or state.error is not None or state.storage_id != placement.storage_id:
+      return None
+    if state.task is None or state.task.done():
+      return None
+    if state.placement is None or state.placement.generation != placement.generation:
+      return None
+    return state
+
   def start(self, storage_id: str, identity: UserRuntimeIdentity, desk: DeskReplica) -> RuntimePlacement:
     with self._lock(storage_id):
       if type(identity.risk_user_id) is not int or storage_id != str(identity.risk_user_id):
         raise ValueError("storage_id must match identity.risk_user_id")
       existing = self.store.get(storage_id)
-      if existing and existing.state == "ready":
-        running = load_user_runtime_credentials({USER_RUNTIME_CREDENTIALS_FILE_ENV: existing.bundle_path})
-        if self._bundle_serves(running, identity, existing) and self.health(existing):
+      # A bundle of another schema version is an unusable placement: stopped below by its row and
+      # re-minted at the next generation.
+      running, _stale_bundle = self._stored_bundle(existing)
+      if existing and existing.state == "ready" and running is not None:
+        if self._reuse_ready_placement(existing, self._bundle_serves(running, identity, existing)):
           return existing
+      if existing and existing.state == "starting" and running is not None:
+        owned = self._owned_starting_session(existing)
+        if owned is not None and self._bundle_serves(running, identity, existing):
+          try:
+            self._submit(self._wait_ready(owned)).result(timeout=self._ready_timeout + 30)
+          except BaseException:
+            current = self.store.get(storage_id)
+            if current is not None and current.handle == existing.handle and current.generation == existing.generation:
+              self.stop(current)
+            raise
+          current = self.store.get(storage_id)
+          if current is not None and current.handle == existing.handle and current.generation == existing.generation:
+            if current.state == "ready":
+              return current
+            if current.state == "starting":
+              ready = self.store.upsert(replace(current, state="ready", updated_at=time.time()))
+              owned.placement = ready
+              return ready
+          existing = current
       if existing:
-        self.stop(existing)
+        self.stop(existing, require_durable=True)
       # The runtime's restore CAS chooses the epoch. Until its lease event there
       # is no placement row, bundle, handler, or locally allocated generation.
       state = _Session(storage_id, identity, f"hank-u{storage_id}-{uuid.uuid4().hex}")
@@ -649,11 +1005,38 @@ class AgentCoreRuntimeBackend(RuntimePlacementAuthority):
         self.store.upsert(replace(stored, state="stopped", handle=None, updated_at=time.time()))
       self.store.complete_shutdown_session(handle)
 
-  def stop(self, placement: RuntimePlacement) -> RuntimePlacement:
+  async def _flush_desk(self, placement: RuntimePlacement) -> None:
+    """Ask the runtime to put its whole desk on the replica; raise `DeskNotDurable` unless it says so.
+
+    A runtime this edge holds no tunnel to is not asked: an idle-terminated session's supervisor
+    already made its final pass, and a lost one cannot be made to answer.
+    """
+    with self._sessions_guard:
+      state = self._sessions.get(placement.handle) if placement.handle is not None else None
+    endpoint = None if state is None else state.endpoint
+    if state is None or endpoint is None or endpoint.closed:
+      return
+    seq = next(self._flush_seq)
+    acknowledged: asyncio.Future[_RuntimeFlush] = asyncio.get_running_loop().create_future()
+    state.flush_acks[seq] = acknowledged
+    try:
+      await endpoint.control("flush", {"seq": seq})
+      async with asyncio.timeout(DESK_FLUSH_ACK_SECONDS):
+        answer = await acknowledged
+    except (TimeoutError, TunnelClosed, OSError) as exc:
+      raise DeskNotDurable(f"the runtime did not confirm its desk ({type(exc).__name__})") from exc
+    finally:
+      state.flush_acks.pop(seq, None)
+    if not answer.durable:
+      raise DeskNotDurable(answer.reason or "the runtime's desk is not on the replica")
+
+  def stop(self, placement: RuntimePlacement, *, require_durable: bool = False) -> RuntimePlacement:
     with self._lock(placement.storage_id):
       stored = self.store.get(placement.storage_id)
       if stored and (stored.generation != placement.generation or stored.handle != placement.handle):
         return replace(placement, state="stopped", handle=None, updated_at=time.time())
+      if require_durable:
+        self._submit(self._flush_desk(placement)).result(timeout=DESK_FLUSH_ACK_SECONDS + 30)
       # The routing row may stop naming this compute, but teardown retains its
       # handle and epoch until both stop and the old writer proof complete.
       if placement.handle is not None:
@@ -848,12 +1231,12 @@ class AgentCoreRuntimeBackend(RuntimePlacementAuthority):
         raise KeyError(placement.storage_id)
       bundle = load_user_runtime_credentials({USER_RUNTIME_CREDENTIALS_FILE_ENV: stored.bundle_path})
       assert bundle is not None
-      self.stop(stored)
+      self.stop(stored, require_durable=True)
       self.store.mark(placement.storage_id, "replaced")
       return self.start(placement.storage_id, bundle.user, bundle.desk)
 
-  def transport(self, placement: RuntimePlacement) -> httpx.AsyncBaseTransport:
-    return _TunnelTransport(self, placement)
+  def transport(self, placement: RuntimePlacement, *, launch: bool = True) -> httpx.AsyncBaseTransport:
+    return _TunnelTransport(self, placement, launch=launch)
 
   def close(self, *, timeout: float | None = None) -> None:
     """Release edge sockets without ever joining SDK executor threads."""

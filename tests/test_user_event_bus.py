@@ -294,7 +294,7 @@ def test_runs_ending_do_not_shrink_a_global_watchers_allotment() -> None:
     await _next_event(subscriber)
     await _next_event(subscriber)
     for r in range(1, 5):
-      await bus.cleanup_run("alice", f"run-{r}")
+      bus.finalize("alice", f"run-{r}")
 
     await bus.publish("alice", "run-0", {"type": "message", "run": 0, "i": 2})
 
@@ -364,6 +364,40 @@ def test_user_event_bus_seeds_replay_buffer_from_durable_events() -> None:
 
     assert await bus.seed_replay_buffer("alice", "run-1", [{"type": "message", "value": "duplicate"}]) == 0
     await subscriber.aclose()
+    await bus.shutdown()
+
+  asyncio.run(_run())
+
+
+def test_seed_of_a_held_run_reads_no_events_and_keeps_its_buffer() -> None:
+  class _Unreadable(list):
+    def __iter__(self):
+      raise AssertionError("a held run's seed events were read")
+
+  async def _run() -> None:
+    bus = UserEventBus()
+    assert bus.holds_replay_buffer("alice", "run-1") is False
+    assert await bus.seed_replay_buffer("alice", "run-1", [{"type": "message", "value": "one"}]) == 1
+    assert bus.holds_replay_buffer("alice", "run-1") is True
+    assert bus.holds_replay_buffer("alice", "run-2") is False
+    await bus.publish("alice", "run-1", {"type": "message", "value": "two"})
+
+    assert await bus.seed_replay_buffer("alice", "run-1", _Unreadable([{"type": "message"}])) == 0
+
+    subscriber = await bus.subscribe_entries("alice", control_run_id="run-1", after_seq=0)
+    replayed = [await asyncio.wait_for(subscriber.__anext__(), timeout=0.5) for _ in range(2)]
+    assert [(entry.seq, entry.event["value"]) for entry in replayed] == [(1, "one"), (2, "two")]
+    await subscriber.aclose()
+    await bus.shutdown()
+
+  asyncio.run(_run())
+
+
+def test_publish_alone_makes_the_bus_hold_a_run() -> None:
+  async def _run() -> None:
+    bus = UserEventBus()
+    await bus.publish("alice", "run-1", {"type": "message", "value": "live"})
+    assert bus.holds_replay_buffer("alice", "run-1") is True
     await bus.shutdown()
 
   asyncio.run(_run())
@@ -519,7 +553,7 @@ def test_user_event_bus_fast_run_race_replays_after_termination_before_cleanup()
     bus._cleanup_delay_seconds = 0.5
     await bus.publish("alice", "bg_1", {"type": "run_state_changed", "state": "running"})
     await bus.publish("alice", "bg_1", {"type": "run_state_changed", "state": "complete"})
-    await bus.cleanup_run("alice", "bg_1")
+    bus.finalize("alice", "bg_1")
 
     subscriber = _subscribe(bus, "alice", control_run_id="bg_1")
     assert await _next_event(subscriber) == {"type": "run_state_changed", "state": "running"}
@@ -536,7 +570,7 @@ def test_user_event_bus_drops_replay_buffer_after_cleanup_delay() -> None:
     bus = UserEventBus()
     bus._cleanup_delay_seconds = 0.01
     await bus.publish("alice", "run-1", {"type": "message", "seq": 1})
-    await bus.cleanup_run("alice", "run-1")
+    bus.finalize("alice", "run-1")
     await asyncio.sleep(0.05)
 
     subscriber = _subscribe(bus, "alice", control_run_id="run-1")
@@ -568,6 +602,6 @@ def test_user_event_bus_shutdown_and_cancelled_subscriber_cleanup_do_not_leak() 
     await asyncio.wait_for(shutdown_task, timeout=0.5)
 
     assert bus._subscribers == {}
-    assert bus._cleanup_tasks == {}
+    assert bus._runs == {}
 
   asyncio.run(_run())

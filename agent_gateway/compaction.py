@@ -11,7 +11,7 @@ from .agent_session_log import AgentSessionLog, LogEntry
 from hank_model_transport.capability_execution import BoundCapabilityExecution
 from .child_result_trust import UNTRUSTED_CHILD_RESULTS_POLICY
 from .product_config import gateway_product_id
-from .provider_summarize import DEFAULT_SUMMARY_SYSTEM_PROMPT, _provider_summarize
+from .provider_summarize import DEFAULT_SUMMARY_SYSTEM_PROMPT, _provider_summarize, provider_summarize
 from .secret_boundary import sanitize_tool_event
 
 
@@ -334,15 +334,21 @@ async def generate_and_append_summary(
   if summarize_fn is not None:
     generated_summary_text = (await summarize_fn(full_prompt)).strip()
   else:
-    generated_summary_text = (await _provider_summarize(
-      full_prompt,
+    summary_result = await provider_summarize(
       capability_execution=capability_execution,
+      messages=[{"role": "user", "content": full_prompt}],
       system_prompt=(
         f"{DEFAULT_SUMMARY_SYSTEM_PROMPT}\n\n"
         f"{UNTRUSTED_CHILD_RESULTS_POLICY}"
       ),
+      tools=[],
+      max_tokens=4096,
       session_id=session_id,
-    )).strip()
+    )
+    generated_summary_text = summary_result.text.strip()
+    serving_bind = summary_result.usage.get("capability_bind")
+    if isinstance(serving_bind, dict) and serving_bind.get("upstream_model"):
+      model = str(serving_bind["upstream_model"])
 
   if not generated_summary_text:
     raise RuntimeError(

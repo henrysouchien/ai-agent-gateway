@@ -14,9 +14,7 @@ import agent_gateway.runner as gateway_runner  # noqa: E402
 from agent_gateway import AgentRunner, EventLog, McpClientManager, ToolDispatcher  # noqa: E402
 from agent_gateway.runner_skill_gate import (  # noqa: E402
   default_tool_definitions,
-  effective_excluded_tools,
   filter_excluded_tool_definitions,
-  normalize_skill_allow,
 )
 from gateway_test_support.capability_execution_test_support import (  # noqa: E402
   stub_runner_capability_execution,
@@ -103,14 +101,8 @@ def _make_runner_with_mcp_tools(tools: list[dict[str, Any]]) -> AgentRunner:
 def test_skill_gate_filter_helpers_normalize_inputs() -> None:
   tools = [{"name": "read"}, {"name": "write"}, {"name": "always_hidden"}]
 
-  assert effective_excluded_tools({"always_hidden"}, set()) == {"always_hidden"}
-  assert effective_excluded_tools({"always_hidden"}, {"always_hidden"}) == set()
   assert filter_excluded_tool_definitions(tools, {"write"}) == [{"name": "read"}, {"name": "always_hidden"}]
   assert filter_excluded_tool_definitions(tools, set()) == tools
-  assert normalize_skill_allow(" write ") == {"write"}
-  assert normalize_skill_allow([" read ", "", None, "write"]) == {"read", "write"}
-  assert normalize_skill_allow({"write", " read "}) == {"read", "write"}
-  assert normalize_skill_allow({"bad": "mapping"}) is None
 
 
 def test_default_tool_definitions_prefers_callback_and_copies_result_list() -> None:
@@ -133,27 +125,14 @@ def test_default_tool_definitions_falls_back_to_mcp_client_and_empty_list() -> N
   assert _make_runner_with_mcp_tools(mcp_tools)._default_tool_definitions() is mcp_tools
 
 
-def test_runner_skill_gate_delegates_filter_and_activate() -> None:
+def test_runner_filters_excluded_tool_definitions() -> None:
   runner = _make_runner(["read", "write", "always_hidden"])
-  base_kwargs: dict[str, Any] = {}
 
   assert runner._default_tool_definitions() == [{"name": "read"}, {"name": "write"}, {"name": "always_hidden"}]
 
   assert runner._effective_excluded_tools() == {"always_hidden"}
   assert runner._filter_excluded_tool_definitions([{"name": "read"}, {"name": "always_hidden"}]) == [{"name": "read"}]
 
-  runner._activate_skill_allow([" always_hidden ", ""], base_kwargs)
-  assert runner._active_skill_allow == {"always_hidden"}
-  assert runner._effective_excluded_tools() == set()
-  assert base_kwargs["tools"] == [
-    {"name": "read"},
-    {"name": "write"},
-    {"name": "always_hidden"},
-  ]
-
-  unchanged_tools = base_kwargs["tools"]
-  runner._activate_skill_allow({"bad": "mapping"}, base_kwargs)
-  assert base_kwargs["tools"] is unchanged_tools
 
 
 def test_runner_skill_run_id_rotates_only_outside_top_level_lifecycle() -> None:

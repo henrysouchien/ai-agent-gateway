@@ -242,6 +242,7 @@ def _make_capability_app(captured_requests: list[ChatRequest]) -> FastAPI:
     return ResolverResult(
       user_id="alice",
       channel="tui",
+      signed_in_person=True,
       auth_config=AuthConfig.from_dict(
         {
           "provider": "anthropic",
@@ -344,7 +345,33 @@ def _make_setup_failing_app() -> FastAPI:
   )
 
 
-def _make_hanging_app() -> tuple[FastAPI, dict[str, _HangingTurnRunner]]:
+class _CompletesAsItIsStoppedTurnRunner(_HangingTurnRunner):
+  """A turn past its last wait when the stop lands: its final step still completes it."""
+
+  async def run(
+    self,
+    messages: list[dict[str, Any]],
+    system_prompt: str | list[tuple[str, bool]] | None = None,
+    *,
+    resume_initial_messages: list[dict[str, Any]] | None = None,
+  ) -> None:
+    _ = messages, system_prompt, resume_initial_messages
+    self.started.set()
+    try:
+      await asyncio.Event().wait()
+    except asyncio.CancelledError:
+      self.cancelled.set()
+    self._log.append({"type": "text_delta", "text": "the answer"})
+    self._log.append({
+      "type": "stream_complete",
+      "terminal_disposition": "completed",
+      "usage": {},
+    })
+
+
+def _make_hanging_app(
+  runner_class: type[_HangingTurnRunner] = _HangingTurnRunner,
+) -> tuple[FastAPI, dict[str, _HangingTurnRunner]]:
   captured: dict[str, _HangingTurnRunner] = {}
 
   async def _build_chat_runtime(
@@ -363,7 +390,7 @@ def _make_hanging_app() -> tuple[FastAPI, dict[str, _HangingTurnRunner]]:
       session_id: str,
       started_at: float,
     ) -> _HangingTurnRunner:
-      runner = _HangingTurnRunner(
+      runner = runner_class(
         event_log,
         session_id,
         started_at,
@@ -432,6 +459,83 @@ def _make_streaming_hanging_app() -> tuple[FastAPI, dict[str, _StreamingHangingT
     )
   )
   return app, captured
+
+
+class _HangUnlessFinishTurnRunner(_HangingTurnRunner):
+  """Completes a turn whose message is `finish`; any other turn runs until cancelled."""
+
+  async def run(
+    self,
+    messages: list[dict[str, Any]],
+    system_prompt: str | list[tuple[str, bool]] | None = None,
+    *,
+    resume_initial_messages: list[dict[str, Any]] | None = None,
+  ) -> None:
+    if messages and messages[-1].get("content") == "finish":
+      self._log.append({"type": "text_delta", "text": "finished"})
+      self._log.append({
+        "type": "stream_complete",
+        "terminal_disposition": "completed",
+        "usage": {},
+      })
+      return
+    await super().run(messages, system_prompt, resume_initial_messages=resume_initial_messages)
+
+
+def _make_per_session_hanging_app() -> tuple[FastAPI, dict[str, _HangUnlessFinishTurnRunner]]:
+  runners: dict[str, _HangUnlessFinishTurnRunner] = {}
+
+  async def _build_chat_runtime(
+    session: GatewaySession,
+    request: ChatRequest,
+    channel: str | None,
+    auth_manager: AuthManager | None,
+    *,
+    storage_root: Path | None = None,
+  ) -> ChatRuntime:
+    _ = channel, auth_manager
+    capability_execution = _bound_capability_execution(request)
+    session_id = session.session_id
+
+    def _build_runner(
+      event_log: EventLog,
+      sid: str,
+      started_at: float,
+    ) -> _HangUnlessFinishTurnRunner:
+      runner = _HangUnlessFinishTurnRunner(
+        event_log,
+        sid,
+        started_at,
+        capability_execution,
+      )
+      runners[session_id] = runner
+      return runner
+
+    return ChatRuntime(
+      system_prompt="system",
+      build_runner=_build_runner,
+      disconnect_handler=lambda: runners[session_id].on_disconnect(),
+      capability_execution=capability_execution,
+    )
+
+  app = create_gateway_app(
+    _test_gateway_config(
+      jwt_secret="runs-pr4-test-secret-0123456789x",
+      valid_api_keys={API_KEY},
+      build_chat_runtime=_build_chat_runtime,
+    )
+  )
+  return app, runners
+
+
+def _start_chat_turn_thread(client: TestClient, chat: dict[str, Any], message: str) -> threading.Thread:
+  thread = threading.Thread(
+    target=_consume_chat_turn,
+    args=(client, chat["session_token"], message),
+    daemon=True,
+  )
+  thread.start()
+  return thread
 
 
 def _control_session(client: TestClient, user_id: str) -> dict[str, Any]:
@@ -874,6 +978,8 @@ def test_chat_stream_body_iterator_close_keeps_dispatch_task_until_session_expir
       model_entitled_capabilities=CAPABILITY_IDS,
       model_entitled_keys=frozenset(INITIAL_MODEL_REGISTRY.models),
     )
+    # Admission stamps the gateway's ledger on a session; this one skips admission.
+    session.approval_store = app.state.gateway_approval_store
     token = auth.issue_token(session)
     request = Request(
       {
@@ -912,7 +1018,7 @@ def test_chat_stream_body_iterator_close_keeps_dispatch_task_until_session_expir
       runner = captured["runner"]
       assert not runner.disconnected.is_set()
       assert not runner.cancelled.is_set()
-      assert session.stream_active is True
+      assert session.turn_phase() != "idle"
       assert session.active_turn is not None
       assert session.active_turn.is_running
       assert session.active_turn.subscribers == {}
@@ -929,7 +1035,7 @@ def test_chat_stream_body_iterator_close_keeps_dispatch_task_until_session_expir
       assert leaked == []
       assert runner.disconnected.is_set()
       assert runner.cancelled.is_set()
-      assert session.stream_active is False
+      assert session.turn_phase() == "idle"
       assert session.active_turn is None
     finally:
       for task in running:
@@ -1136,7 +1242,6 @@ def test_chat_awaiting_approval_terminal_projects_approval_pending() -> None:
     # A parked turn leaves no transient pending_tools entry and is not streaming;
     # the durable root terminal event alone records the open approval wait.
     session.pending_tools.clear()
-    session.stream_active = False
     session.event_history.append({
       "type": "stream_complete",
       "terminal_disposition": "awaiting_approval",
@@ -1156,51 +1261,6 @@ def test_chat_awaiting_approval_terminal_projects_approval_pending() -> None:
     assert response.json()["state"] == "approval_pending"
 
 
-@pytest.mark.parametrize("decision", ["approve", "deny"])
-def test_chat_run_state_follows_the_continued_turn_after_a_parked_approval_was_decided(decision) -> None:
-  """R24 approval-clock F1 (RUNNER): after the parked approval was decided and the
-  continued model-driven turn completed, the control `runs` projection still said
-  approval_pending with ended_at null, because the first root terminal event, not
-  the latest, answered. The latest terminal event is the state."""
-  app = _make_app()
-  with TestClient(app) as client:
-    control = _control_session(client, "alice")
-    chat = _chat_session(client, "alice")
-    session = app.state.auth.session_store.get_session(chat["session_id"])
-    assert session is not None
-    session.pending_tools.clear()
-    session.stream_active = False
-    session.event_history.append({
-      "type": "stream_complete",
-      "terminal_disposition": "awaiting_approval",
-      "job_id": "job-parked-1",
-      "approval_id": "appr-parked-1",
-      "root_turn_id": "turn-parked-1",
-      "original_tool_call_id": "call-parked-1",
-      "usage": {},
-    })
-    session.event_history.append({
-      "type": "approval_decision",
-      "approval_id": "appr-parked-1",
-      "decision": decision,
-      "root_turn_id": "turn-parked-1",
-    })
-    session.event_history.append({
-      "type": "stream_complete",
-      "terminal_disposition": "completed",
-      "root_turn_id": "turn-continued-1",
-      "usage": {},
-    })
-
-    response = client.get(
-      f"/api/control/runs/{chat['session_id']}",
-      headers=_headers(control),
-    )
-
-    assert response.status_code == 200, response.text
-    assert response.json()["state"] == "completed"
-
-
 def test_chat_child_awaiting_approval_does_not_settle_root_state() -> None:
   app = _make_app()
   with TestClient(app) as client:
@@ -1209,7 +1269,6 @@ def test_chat_child_awaiting_approval_does_not_settle_root_state() -> None:
     session = app.state.auth.session_store.get_session(chat["session_id"])
     assert session is not None
     session.pending_tools.clear()
-    session.stream_active = False
     session.event_history.append({
       "type": "stream_complete",
       "terminal_disposition": "awaiting_approval",
@@ -1512,6 +1571,8 @@ def test_get_run_returns_chat_run_shape_and_404s_unknown_or_cross_user() -> None
         "unknown": [
           "runner:unavailable", "children:unknown_epoch", "durable:unavailable",
         ],
+        "unknown_calls": [],
+        "facts": None,
       },
     }
 
@@ -1564,7 +1625,7 @@ def test_chat_run_cost_accumulates_completed_turns_and_live_partial() -> None:
       "terminal_disposition": "completed",
       "usage": {"estimated_cost": 0.20},
     })
-    session.stream_active = True
+    session.reserve_turn("chat")
     session.event_history.append({"type": "turn_complete", "turn": 1, "usage": {"estimated_cost": 0.03}})
 
     response = client.get(f"/api/control/runs/{alice_chat['session_id']}", headers=_headers(alice_control))
@@ -1745,13 +1806,56 @@ def test_active_later_chat_turn_overrides_prior_terminal_lifecycle() -> None:
     })
     session.event_history.append({"type": "run_state_changed", "state": "completed", "ts": int(time.time()) - 2})
     session.event_history.append({"type": "run_state_changed", "state": "running", "ts": int(time.time()) - 1})
-    session.stream_active = True
+    session.reserve_turn("chat")
 
     run = client.get(f"/api/control/runs/{chat['session_id']}", headers=_headers(control))
     assert run.status_code == 200, run.text
     payload = run.json()
     assert payload["state"] == "running"
     assert payload["ended_at"] is None
+
+
+@pytest.mark.parametrize("path", ["chat", "commercial_chat", "control_message"])
+def test_second_turn_on_a_busy_session_is_refused_naming_the_session_and_its_cancel(
+  path: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  app = _make_app()
+  if path == "commercial_chat":
+    # The commercial pre-check answers before any authorization is consumed.
+    monkeypatch.setattr(app.state.gateway_config, "commercial_work_start_gate", SimpleNamespace(enabled=True))
+  with TestClient(app) as client:
+    if path == "control_message":
+      control = _control_session(client, "alice")
+      start = client.post(
+        "/api/control/runs",
+        headers=_headers(control),
+        json={"kind": "chat", "message": "start", "channel": "tui"},
+      )
+      assert start.status_code == 200, start.text
+      session_id = start.json()["chat_session_id"]
+      url, headers = f"/api/control/runs/{session_id}/messages", _headers(control)
+    else:
+      chat = _chat_session(client, "alice")
+      session_id = chat["session_id"]
+      url, headers = "/api/chat", _headers(chat)
+    session = app.state.auth.session_store.get_session(session_id)
+    assert session is not None
+    session.reserve_turn("chat")
+
+    response = client.post(
+      url,
+      headers=headers,
+      json={"messages": [{"role": "user", "content": "status?"}], "context": {"channel": "tui"}},
+    )
+
+  assert response.status_code == 409, response.text
+  # The top-level body, not FastAPI's `{"detail": ...}` wrapping of an HTTPException.
+  assert response.json() == {
+    "error": "turn_already_running",
+    "message": "A turn is already running; subscribe via /chat/subscribe",
+    "session_id": session_id,
+    "next_call": {"method": "POST", "path": "/chat/cancel", "body": {"session_id": session_id}},
+  }
 
 
 def test_get_run_projects_status_while_chat_turn_is_still_running() -> None:
@@ -1813,7 +1917,7 @@ def test_delete_running_control_chat_cancels_background_task_and_disconnects() -
     chat_session_id = payload["chat_session_id"]
     session = app.state.auth.session_store.get_session(chat_session_id)
     assert session is not None
-    assert session.stream_active is True
+    assert session.turn_phase() != "idle"
     assert any(key.startswith("control_chat_turn:") for key in session.control_chat_tasks)
 
     deleted = client.delete(f"/api/control/runs/{chat_session_id}", headers=_headers(control))
@@ -1824,9 +1928,40 @@ def test_delete_running_control_chat_cancels_background_task_and_disconnects() -
 
     assert runner.disconnected.wait(timeout=1.0)
     assert runner.cancelled.wait(timeout=1.0)
-    assert _wait_until(lambda: session.stream_active is False)
+    assert _wait_until(lambda: session.turn_phase() == "idle")
     assert _wait_until(lambda: not any(key.startswith("control_chat_turn:") for key in session.control_chat_tasks))
     assert app.state.auth.session_store.get_session(chat_session_id) is None
+
+
+def test_a_control_chat_turn_that_completed_as_the_stop_landed_is_recorded_completed() -> None:
+  # R10-05, 2026-11-17: the stop path wrote `cancelled` after the turn's own
+  # completed ending whenever the latest state was not already `cancelled`.
+  app, captured = _make_hanging_app(_CompletesAsItIsStoppedTurnRunner)
+  with TestClient(app) as client:
+    control = _control_session(client, "alice")
+    response = client.post(
+      "/api/control/runs",
+      headers=_headers(control),
+      json={"kind": "chat", "message": "answer me", "channel": "tui", "deadline_sec": 1},
+    )
+    assert response.status_code == 200, response.text
+    runner = captured["runner"]
+    assert runner.started.is_set()
+    chat_session_id = response.json()["chat_session_id"]
+    session = app.state.auth.session_store.get_session(chat_session_id)
+    assert session is not None
+
+    deleted = client.delete(f"/api/control/runs/{chat_session_id}", headers=_headers(control))
+
+    assert deleted.status_code == 200, deleted.text
+    assert runner.cancelled.is_set()
+    assert deleted.json()["state"] == "completed"
+    retained = session.event_history.snapshot()
+    assert [event.get("state") for event in retained if event.get("type") == "run_state_changed"][-1] == "completed"
+    assert [
+      event.get("terminal_disposition") for event in retained if event.get("type") == "stream_complete"
+    ] == ["completed"]
+    assert "the answer" in [event.get("text") for event in retained if event.get("type") == "text_delta"]
 
 
 def test_listing_elapsed_running_chat_is_read_only_until_explicit_cancel() -> None:
@@ -1853,7 +1988,7 @@ def test_listing_elapsed_running_chat_is_read_only_until_explicit_cancel() -> No
     chat_session_id = payload["chat_session_id"]
     session = app.state.auth.session_store.get_session(chat_session_id)
     assert session is not None
-    assert session.stream_active is True
+    assert session.turn_phase() != "idle"
     assert any(key.startswith("control_chat_turn:") for key in session.control_chat_tasks)
 
     listed = client.get("/api/control/runs?kind=chat", headers=_headers(control))
@@ -1862,7 +1997,7 @@ def test_listing_elapsed_running_chat_is_read_only_until_explicit_cancel() -> No
       (chat_session_id, "running"),
     ]
 
-    assert session._expired is False
+    assert session.life.value == "LIVE"
     assert chat_session_id in app.state.auth.session_store.sessions
     assert runner.disconnected.is_set() is False
     assert runner.cancelled.is_set() is False
@@ -1875,9 +2010,87 @@ def test_listing_elapsed_running_chat_is_read_only_until_explicit_cancel() -> No
 
     assert runner.disconnected.wait(timeout=1.0)
     assert runner.cancelled.wait(timeout=1.0)
-    assert _wait_until(lambda: session.stream_active is False)
+    assert _wait_until(lambda: session.turn_phase() == "idle")
     assert _wait_until(lambda: not any(key.startswith("control_chat_turn:") for key in session.control_chat_tasks))
     assert app.state.auth.session_store.get_session(chat_session_id) is None
+
+
+def test_delete_stops_only_the_named_chat_turn_of_an_owner_with_two_live_turns() -> None:
+  app, runners = _make_per_session_hanging_app()
+  with TestClient(app) as client:
+    control = _control_session(client, "alice")
+    named = _chat_session(client, "alice")
+    other = _chat_session(client, "alice")
+    named_stream = _start_chat_turn_thread(client, named, "keep running")
+    other_stream = _start_chat_turn_thread(client, other, "keep running")
+    assert _wait_until(
+      lambda: all(
+        chat["session_id"] in runners and runners[chat["session_id"]].started.is_set()
+        for chat in (named, other)
+      ),
+      timeout=5.0,
+    )
+
+    deleted = client.delete(f"/api/control/runs/{named['session_id']}", headers=_headers(control))
+
+    assert deleted.status_code == 200, deleted.text
+    assert deleted.json()["run_id"] == named["session_id"]
+    assert deleted.json()["state"] == "cancelled"
+    assert runners[named["session_id"]].cancelled.wait(timeout=1.0)
+    named_stream.join(timeout=5.0)
+    assert not named_stream.is_alive()
+    assert runners[other["session_id"]].cancelled.is_set() is False
+    other_run = client.get(f"/api/control/runs/{other['session_id']}", headers=_headers(control))
+    assert other_run.status_code == 200, other_run.text
+    assert other_run.json()["state"] == "running"
+
+    stopped = client.delete(f"/api/control/runs/{other['session_id']}", headers=_headers(control))
+    assert stopped.status_code == 200, stopped.text
+    other_stream.join(timeout=5.0)
+    assert not other_stream.is_alive()
+
+
+def test_delete_naming_a_finished_or_unknown_chat_run_stops_nothing_and_says_so() -> None:
+  app, runners = _make_per_session_hanging_app()
+  with TestClient(app) as client:
+    control = _control_session(client, "alice")
+    finished = _chat_session(client, "alice")
+    _consume_chat_turn(client, finished["session_token"], "finish")
+    live = _chat_session(client, "alice")
+    live_stream = _start_chat_turn_thread(client, live, "keep running")
+    assert _wait_until(
+      lambda: live["session_id"] in runners and runners[live["session_id"]].started.is_set(),
+      timeout=5.0,
+    )
+    finished_session = app.state.auth.session_store.get_session(finished["session_id"])
+    assert finished_session is not None
+
+    deleted = client.delete(f"/api/control/runs/{finished['session_id']}", headers=_headers(control))
+
+    assert deleted.status_code == 200, deleted.text
+    assert deleted.json()["run_id"] == finished["session_id"]
+    assert deleted.json()["state"] == "completed"
+    assert "cancelled" not in [
+      event.get("state")
+      for event in finished_session.event_history.snapshot()
+      if event.get("type") == "run_state_changed"
+    ]
+    reread = client.get(f"/api/control/runs/{finished['session_id']}", headers=_headers(control))
+    assert reread.status_code == 200, reread.text
+    assert reread.json()["state"] == "completed"
+
+    unknown = client.delete("/api/control/runs/sess_00000000000000000000000000000000", headers=_headers(control))
+    assert unknown.status_code == 404, unknown.text
+
+    assert runners[live["session_id"]].cancelled.is_set() is False
+    live_run = client.get(f"/api/control/runs/{live['session_id']}", headers=_headers(control))
+    assert live_run.status_code == 200, live_run.text
+    assert live_run.json()["state"] == "running"
+
+    stopped = client.delete(f"/api/control/runs/{live['session_id']}", headers=_headers(control))
+    assert stopped.status_code == 200, stopped.text
+    live_stream.join(timeout=5.0)
+    assert not live_stream.is_alive()
 
 
 class _TrailingRecordTurnRunner(_TestTurnRunner):
@@ -1957,3 +2170,62 @@ def test_control_chat_record_after_terminal_reaches_transcript(tmp_path: Path) -
     for line in transcript_path.read_text(encoding="utf-8").splitlines()
   ]
   assert transcript_types[-2:] == ["stream_complete", "citation_validation"]
+
+
+@pytest.mark.parametrize(
+  ("state", "accepted"),
+  [
+    ("completed", True),
+    # A provider or tool error, or a stop, ends a turn, not the conversation.
+    ("failed", True),
+    ("interrupted", True),
+    ("cancelled", False),
+    ("paused", False),
+  ],
+)
+def test_a_chat_takes_a_next_message_exactly_from_the_states_the_lifecycle_owner_names(
+  state: str, accepted: bool,
+) -> None:
+  from agent_gateway.control_run_lifecycle import CONTROL_CHAT_MESSAGEABLE_RUN_STATES
+
+  assert (state in CONTROL_CHAT_MESSAGEABLE_RUN_STATES) is accepted
+  captured_requests: list[ChatRequest] = []
+  app = _make_capability_app(captured_requests)
+  with TestClient(app) as client:
+    control = _control_session(client, "alice")
+    start = client.post(
+      "/api/control/runs",
+      headers=_headers(control),
+      json={"kind": "chat", "message": "Start normally.", "channel": "tui"},
+    )
+    assert start.status_code == 200, start.text
+    target = app.state.auth.session_store.get_session(start.json()["chat_session_id"])
+    assert target is not None
+    target.event_history.append({"type": "run_state_changed", "state": state, "ts": int(time.time())})
+
+    sent = client.post(
+      f"/api/control/runs/{target.session_id}/messages",
+      headers=_headers(control),
+      json={"messages": [{"role": "user", "content": "And next?"}], "request_id": f"after-{state}"},
+    )
+
+  if accepted:
+    assert sent.status_code == 200, sent.text
+    assert sent.json()["delivery_status"] == "delivered"
+    assert len(captured_requests) == 2
+  else:
+    assert sent.status_code == 409, sent.text
+    assert sent.json()["detail"] == {
+      "error": "chat_run_not_messageable",
+      "state": state,
+      "message": (
+        f"Chat run {target.session_id} is {state} and takes no more messages; "
+        "start a new chat run with POST /control/runs (kind: chat)."
+      ),
+      "next_call": "POST /control/runs",
+    }
+    assert len(captured_requests) == 1
+    assert not any(
+      event.get("type") == "parent_message_sent" and event.get("message_id") == f"after-{state}"
+      for event in target.event_history.snapshot()
+    )

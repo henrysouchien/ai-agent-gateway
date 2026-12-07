@@ -3,18 +3,25 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from fnmatch import fnmatchcase
 from glob import escape
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
-from typing import Any, Iterator
+from typing import Any, Iterable, Iterator
 
 from hank_model_transport.openai_history_fence import _SCOPE_SEPARATOR
 
 from .agent_session_log_records import slugify
-from .artifact_paths import autonomous_log_dir as configured_autonomous_log_dir
+from .artifact_paths import autonomous_registry_dir, autonomous_run_store_path
+from .autonomous_run_store import (
+  AutonomousRunStoreAbsentError,
+  AutonomousRunStoreError,
+  StoredRun,
+  read_stored_runs,
+)
 from .tool_result_spill import (
   SPILL_READ_DEFAULT_FILE_MAX_BYTES,
   _SPILL_REF_RE,
@@ -104,6 +111,7 @@ def archive_session(
   session_log_base: Path | None = None,
   autonomous_log_dir: Path | None = None,
   surface_content_path: Path | None = None,
+  session_log_streams: Iterable[Path] = (),
 ) -> ArchiveResult:
   """Copy a session's records and resolved payloads to ``output_dir/session_id``.
 
@@ -112,6 +120,10 @@ def archive_session(
   Explicit store paths take precedence over records-root, which takes precedence over
   the environment the gateway writes with. A chat or session root none of these
   names raises ValueError rather than reading a guessed location.
+
+  ``session_log_streams`` are active log files under the session log base that
+  the caller has already read and found to hold this session's rows. A v2
+  stream is named for its workload, not its sessions, so no file name finds it.
   """
   if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", session_id):
     raise ValueError("session_id must be a filename-safe session identifier")
@@ -128,9 +140,12 @@ def archive_session(
       argument="session_log_base", env_names="AGENT_SESSION_LOG_BASE_DIR",
     )
   )
-  # The writer persists autonomous runs only when a root is configured; absent
-  # root means there are no autonomous records to find, not a place to guess.
-  auto_dir = Path(autonomous_log_dir).expanduser() if autonomous_log_dir is not None else configured_autonomous_log_dir()
+  # Explicit path, else the records root's own store, else the directory
+  # AutonomousRegistry writes (its default included); a records root never reads
+  # the archiving machine's cache.
+  auto_dir = Path(autonomous_log_dir).expanduser() if autonomous_log_dir is not None else (
+    records / "control/application-logs/autonomous" if records else autonomous_registry_dir()
+  )
   surface_env = os.environ.get("GATEWAY_SURFACE_CONTENT_PATH", "").strip()
   surface_path = Path(surface_content_path).expanduser() if surface_content_path is not None else (
     Path(surface_env).expanduser() if surface_env else None
@@ -201,6 +216,7 @@ def archive_session(
   except OSError as exc:
     warnings.append(f"Cannot enumerate session logs in {session_base}: {exc}")
     streams = set()
+  streams.update(Path(stream) for stream in session_log_streams)
   if not streams:
     warnings.append(f"No v1 session logs for {session_id} in {session_base}; interactive v2 logs have no session-id index and cannot be resolved by guessing a digest")
   if not isinstance(user_id, str) or not user_id:
@@ -216,29 +232,62 @@ def archive_session(
   for active in sorted(streams):
     copy_stream(active, Path("session") / active.parent.relative_to(session_base))
 
+  # The run records are rows in the registry's store: the records root's own
+  # (or the explicit directory's) store file, else the one the gateway's
+  # environment names. The store's one reader copies the main file when the
+  # store holds no WAL frame and reads in place otherwise. A manifest
+  # file still in the directory is one the store's import did not turn into a
+  # row: undecided so far, or refused by its content, which stays for good
+  # (nothing reads a manifest file's content after the import); it is named,
+  # not archived, whether or not the store reads. A directory that is absent holds
+  # none; one that exists and cannot be listed is named, with the OS error.
+  store_path = autonomous_run_store_path(
+    auto_dir, environ={} if records is not None or autonomous_log_dir is not None else None,
+  )
+  tasks: list[StoredRun] = []
   try:
-    tasks = sorted(auto_dir.glob("bg_*.task.json")) if auto_dir is not None else []
+    tasks = read_stored_runs(store_path).rows
+  except AutonomousRunStoreAbsentError:
+    pass
+  except AutonomousRunStoreError as exc:
+    warnings.append(f"Cannot read autonomous run records in {store_path}: {exc}")
+  unimported: list[str] = []
+  try:
+    # Path.glob swallows a directory's listing error and yields nothing, so the
+    # directory is listed directly.
+    unimported = sorted(path.name for path in auto_dir.iterdir() if fnmatchcase(path.name, "bg_*.task.json"))
+  except FileNotFoundError:
+    pass
   except OSError as exc:
-    warnings.append(f"Cannot enumerate autonomous records in {auto_dir}: {exc}")
-    tasks = []
+    warnings.append(f"Cannot list autonomous run directory {auto_dir}: {exc}")
+  if unimported:
+    # The count is the fact; a directory that predates the store holds hundreds.
+    warnings.append(
+      f"Autonomous manifest files in {auto_dir} are not in the run store ({len(unimported)}, first: {', '.join(unimported[:5])}); not archived"
+    )
   child_owners: dict[str, set[str]] = {}
-  for task_path in tasks:
-    task = _json_object(task_path, warnings)
+  for stored in tasks:
+    task = stored.payload
     context = task.get("admitted_context")
     lineage = context.get("lineage") if isinstance(context, dict) else None
     parent = lineage.get("parent_job_id") if isinstance(lineage, dict) else None
     orphan = not parent
+    run_id = stored.task_id
     if orphan:
-      warnings.append(f"Unknown parent for autonomous run {task_path.name}")
+      warnings.append(f"Unknown parent for autonomous run {run_id}")
     if parent != session_id and not (orphan and include_orphans):
       continue
-    run_id = task_path.name[:-len(".task.json")]
     prefix = Path("autonomous") / ("unknown-parent" if orphan else run_id)
     # Lineage is the durable join. User/time guesses would silently attach
     # unrelated sessions, so null-lineage records remain explicitly unassigned.
-    for suffix in ("task.json", "events.jsonl", "log", "operator-messages.jsonl"):
-      member = task_path.with_name(f"{run_id}.{suffix}")
-      if member.is_file() or suffix == "task.json":
+    write_payload(
+      (prefix / f"{run_id}.task.json").as_posix(),
+      store_path,
+      (json.dumps(task, sort_keys=True) + "\n").encode("utf-8"),
+    )
+    for suffix in ("events.jsonl", "log", "operator-messages.jsonl"):
+      member = auto_dir / f"{run_id}.{suffix}"
+      if member.is_file():
         copy_file(member, (prefix / member.name).as_posix(), events=suffix == "events.jsonl")
     owner = task.get("owner_user_id") or task.get("user_id")
     if isinstance(owner, str) and owner.strip():

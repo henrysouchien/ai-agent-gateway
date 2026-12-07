@@ -16,7 +16,6 @@ from .runs_chat_helpers import _require_control_session
 from .runs_helpers import (
   _chat_session_has_run_activity,
   _normalize_channel,
-  _record_owner_user_id,
   _require_bearer_session,
   _run_channel_matches,
   _session_matches_owner,
@@ -235,8 +234,8 @@ def _autonomous_event_sources(
       task_id=str(record.task_id),
       events=list(record.event_lines or []),
     )
-    for record in autonomous_registry._tasks.values()
-    if _record_owner_user_id(record) == owner_user_id and _run_channel_matches(record.channel, channel)
+    for record in autonomous_registry.runs_for_owner(owner_user_id)
+    if _run_channel_matches(record.channel, channel)
   ]
 
 

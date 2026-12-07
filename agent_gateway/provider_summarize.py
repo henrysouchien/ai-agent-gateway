@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -8,6 +9,7 @@ from typing import Any
 
 from model_authority.binding import validate_reported_identity
 from hank_model_transport.capability_execution import BoundCapabilityExecution
+from .context_capture import request_hashes
 from .runner_hooks_lifecycle import prepare_session_id, rebind_refreshed_credential
 from model_authority.thinking import parse_effort
 from .runner_stream_turn import STREAM_PROGRESS_LOG_INTERVAL
@@ -20,6 +22,8 @@ from .runner_streaming import _stream_with_stall_timeout
 from hank_model_transport.spend_metering import ProviderCallMeter
 from .transport_runtime import GATEWAY_SEND_PROMPT_RUNTIME
 
+LOGGER = logging.getLogger(__name__)
+
 
 DEFAULT_SUMMARY_SYSTEM_PROMPT = "You write cumulative narrative summaries of autonomous analyst sessions."
 
@@ -29,10 +33,12 @@ class ProviderSummarizeResult:
   text: str
   usage: dict[str, Any]
   saw_tool_use: bool = False
-  # Reasoning the model streamed while it produced `text`. A reasoning model
-  # can spend the whole output budget here and stop before it writes a summary;
-  # the consumer decides whether that reasoning is salvageable.
-  thinking_text: str = ""
+  # How the reply ended and what it spent, for a consumer that judges a reply
+  # cut off at ``max_tokens`` (the output limit this request carried): a
+  # reasoning model can spend that whole limit thinking before it writes text.
+  stop_reason: str | None = None
+  saw_reasoning: bool = False
+  max_tokens: int = 0
 
 
 def _empty_usage() -> dict[str, Any]:
@@ -96,12 +102,17 @@ def _add_usage_from_event(usage: dict[str, Any], event: Any) -> None:
 
 def _resolve_attempt(
   capability_execution: BoundCapabilityExecution,
-  requested_effort: Any,
   max_tokens: int,
-) -> tuple[dict[str, Any], Any, int, Any]:
-  """Run config, model info, output limit and preserved effort for one bind."""
+) -> tuple[dict[str, Any], Any, int, Any, Any]:
+  """Run config, model info, output limit, requested effort and resolution for one bind."""
   provider = capability_execution.provider
   model = capability_execution.bind.upstream_model
+  requested_effort = parse_effort(
+    capability_execution.bind.effort,
+    field_name="capability_execution.effort",
+  )
+  if requested_effort is None:
+    raise ValueError("provider summarize requires an explicitly bound effort")
   run_config = dict(capability_execution.auth_config)
   run_config["auth_mode"] = str(run_config.get("auth_mode", "api")).strip().lower() or "api"
   if not provider.has_active_credential(run_config):
@@ -133,7 +144,7 @@ def _resolve_attempt(
         f"with max_tokens={token_limit}"
       )
     )
-  return run_config, model_info, token_limit, effort_resolution
+  return run_config, model_info, token_limit, requested_effort, effort_resolution
 
 
 async def provider_summarize(
@@ -154,20 +165,13 @@ async def provider_summarize(
     )
   capability_execution.validate()
   provider = capability_execution.provider
-  requested_effort = parse_effort(
-    capability_execution.bind.effort,
-    field_name="capability_execution.effort",
-  )
-  if requested_effort is None:
-    raise ValueError("provider summarize requires an explicitly bound effort")
   if int(max_tokens) <= 0:
     raise ValueError("provider summarize max_tokens must be positive")
+  run_config, model_info, token_limit, requested_effort, effort_resolution = _resolve_attempt(
+    capability_execution, int(max_tokens),
+  )
 
   capability_execution.revalidate()
-
-  run_config, model_info, token_limit, effort_resolution = _resolve_attempt(
-    capability_execution, requested_effort, int(max_tokens),
-  )
   model = capability_execution.bind.upstream_model
   prepared = await provider.prepare_credential(
     run_config,
@@ -194,7 +198,7 @@ async def provider_summarize(
         config=run_config,
         call_site=call_site,
         session_id=session_id,
-        attrs={"capability_id": bind.capability_id},
+        attrs={"capability_id": bind.capability_id, **capability_execution.answer_attribution},
       )
       meter.enforce()
       client = provider.create_client(run_config)
@@ -221,13 +225,28 @@ async def provider_summarize(
 
       pieces: list[str] = []
       fallback_blocks: list[str] = []
-      thinking_pieces: list[str] = []
-      thinking_blocks: list[str] = []
       usage = _empty_usage()
       usage.update({
         "capability_bind": bind.to_json(),
+        **capability_execution.answer_attribution,
       })
+      try:
+        # Observability, read from the summary event's ``usage``: what this
+        # request sent, as hashes. Never a reason to skip the request.
+        usage["request_hashes"] = request_hashes(
+          params,
+          system=system_prompt,
+          tools=list(tools or []),
+          messages=messages,
+        )
+      except Exception as exc:
+        LOGGER.warning(
+          "summary request hashes suppressed | exception_type=%s",
+          type(exc).__name__,
+        )
       saw_tool_use = False
+      saw_reasoning = False
+      stop_reason: str | None = None
       stream_started_at = time.monotonic()
       next_heartbeat_at = stream_started_at + STREAM_PROGRESS_LOG_INTERVAL
       stream_events = 0
@@ -273,18 +292,12 @@ async def provider_summarize(
             block_text = str(event.raw_block.get("text") or "").strip()
             if block_text:
               fallback_blocks.append(block_text)
-          elif event_type == "thinking_delta":
-            thinking = str(getattr(event, "thinking_text", "") or "")
-            if thinking:
-              thinking_pieces.append(thinking)
-          elif event_type == "thinking_end" and isinstance(getattr(event, "raw_block", None), dict):
-            thinking_block = str(event.raw_block.get("thinking") or "").strip()
-            if thinking_block:
-              thinking_blocks.append(thinking_block)
           elif event_type in {"tool_use_start", "tool_use_end"}:
             saw_tool_use = True
-      except asyncio.CancelledError:
-        raise
+          elif event_type in {"thinking_delta", "thinking_end"}:
+            saw_reasoning = True
+          elif event_type == "message_end":
+            stop_reason = getattr(event, "stop_reason", None) or None
       except Exception as exc:
         rotated = await asyncio.to_thread(
           rotated_execution, capability_execution, exc, attempted_credentials,
@@ -296,8 +309,8 @@ async def provider_summarize(
         capability_execution = rotated
         provider = rotated.provider
         model = rotated.bind.upstream_model
-        run_config, model_info, token_limit, effort_resolution = _resolve_attempt(
-          rotated, requested_effort, int(max_tokens),
+        run_config, model_info, token_limit, requested_effort, effort_resolution = _resolve_attempt(
+          rotated, int(max_tokens),
         )
         continue
       break
@@ -307,11 +320,13 @@ async def provider_summarize(
       summary_text = "\n".join(fallback_blocks).strip()
     # An empty summary is the provider's answer, not a failure of the turn: each
     # consumer decides (portable compaction records it as summary_too_short).
-    thinking_text = "".join(thinking_pieces).strip()
-    if not thinking_text:
-      thinking_text = "\n".join(thinking_blocks).strip()
     return ProviderSummarizeResult(
-      text=summary_text, usage=usage, saw_tool_use=saw_tool_use, thinking_text=thinking_text
+      text=summary_text,
+      usage=usage,
+      saw_tool_use=saw_tool_use,
+      stop_reason=stop_reason,
+      saw_reasoning=saw_reasoning or int(usage.get("reasoning_tokens_observed", 0) or 0) > 0,
+      max_tokens=token_limit,
     )
   finally:
     await provider.close_client(client, timeout=5.0)

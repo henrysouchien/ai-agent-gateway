@@ -11,10 +11,12 @@ from datetime import datetime
 from typing import Any, Callable, Literal
 
 from .approval_policy import (
+  ApprovalPolicySetting,
   ApprovalRequest,
   ApprovalVote,
   PersistentGrant,
   ToolClass,
+  TradeRecord,
   canonical_json,
   decision_latency_ms,
   revalidate_approval_request,
@@ -41,6 +43,8 @@ AuditEventType = Literal[
   "tool_executed_success",
   "tool_executed_error",
   "tool_cancelled",
+  "approval_policy_set",
+  "trade_decision_recorded",
 ]
 
 RetentionClass = Literal["dev", "operational", "compliance"]
@@ -73,7 +77,8 @@ class ApprovalAuditEntry:
   event_type: AuditEventType
   user_id: str
   profile: str
-  channel: str
+  # None only for a setting written from a session with no channel.
+  channel: str | None
   session_id: str | None
   run_id: str | None
   skill: str | None
@@ -91,6 +96,7 @@ class ApprovalAuditEntry:
   policy_id: str
   policy_version: str
   policy_bundle_hash: str
+  decider_caller_kind: Literal["human", "agent"] | None = None
   approval_constraint: str = "legacy_unknown"
   required_owner_user_id: str | None = None
   identity_source: str | None = None
@@ -102,6 +108,10 @@ class ApprovalAuditEntry:
   execution_semantics_digest: str | None = None
   tenant_id: str | None = None
   kept_paths: list[str] | None = None
+  # On `request_created` for a money call, and on `trade_decision_recorded`: the
+  # act, and the id and digest of each instruction Risk issued (not bearers).
+  trade_act: str | None = None
+  trade_instructions: list[dict[str, str]] | None = None
   dropped_paths: list[str] | None = None
   retention_class: RetentionClass = "operational"
   legal_hold: bool = False
@@ -112,6 +122,10 @@ class ApprovalAuditEntry:
       payload.pop("kept_paths")
     if self.dropped_paths is None:
       payload.pop("dropped_paths")
+    if self.trade_act is None:
+      payload.pop("trade_act")
+    if self.trade_instructions is None:
+      payload.pop("trade_instructions")
     payload["ts"] = self.ts.isoformat()
     return payload
 
@@ -291,6 +305,7 @@ def build_audit_entry(
     args_hash_version=args_hash_version,
     decider_id=(vote.decider_id if vote is not None else request.decider_id),
     decider_role=(vote.decider_role if vote is not None else request.decider_role),
+    decider_caller_kind=(vote.caller_kind if vote is not None else request.decider_caller_kind),
     decision_reason=(vote.decision_reason if vote is not None else request.decision_reason),
     decision_latency_ms=decision_latency_ms(request),
     outcome=outcome,
@@ -309,9 +324,127 @@ def build_audit_entry(
     execution_semantics_digest=request.execution_semantics_digest,
     tenant_id=request.tenant_id,
     kept_paths=copy.deepcopy(kept_paths),
+    trade_act=request.trade_act if event_type == "request_created" else None,
+    trade_instructions=(
+      [
+        {
+          "instruction_id": item.instruction_id,
+          "instruction_sha256": item.instruction_sha256,
+        }
+        for item in request.trade_instructions
+      ]
+      if event_type == "request_created" and request.trade_instructions is not None
+      else None
+    ),
     dropped_paths=copy.deepcopy(dropped_paths),
     retention_class=retention_class,
     legal_hold=legal_hold,
+  )
+
+
+def build_approval_policy_audit_entry(
+  *, tenant_storage_id: str, setting: ApprovalPolicySetting,
+) -> ApprovalAuditEntry:
+  """A change of a tenant's ``approval_policy``: who, when, from which channel, to what.
+
+  The setting has no request, call or tool; the entry names the row's version
+  where a vote names its approval, and carries the new value and the setter's
+  caller kind as its arguments. The channel is the one the row records, absent
+  when the setter's session had none.
+  """
+  if setting.is_default or setting.set_at is None:
+    raise ValueError("an approval_policy audit entry needs a stored setting")
+  record_id = f"approval-policy-setting:v{setting.version}"
+  return ApprovalAuditEntry(
+    entry_id=str(uuid.uuid4()),
+    approval_id=record_id,
+    request_id=record_id,
+    tool_call_id="",
+    parent_approval_id=None,
+    approval_chain_id=record_id,
+    pending_tools_nonce=None,
+    ts=setting.set_at,
+    event_type="approval_policy_set",
+    user_id=tenant_storage_id,
+    profile="",
+    channel=setting.set_from_channel,
+    session_id=None,
+    run_id=None,
+    skill=None,
+    tool_name="approval_policy",
+    tool_class="state_write",
+    tool_args_redacted={
+      "approval_policy": setting.approval_policy,
+      "set_by_caller_kind": setting.set_by_caller_kind,
+      "version": setting.version,
+    },
+    args_hash="",
+    args_hash_version="",
+    decider_id=setting.set_by,
+    decider_role=None,
+    decision_reason=None,
+    decision_latency_ms=None,
+    outcome=None,
+    error_summary=None,
+    policy_id="",
+    policy_version="",
+    policy_bundle_hash="",
+    tenant_id=tenant_storage_id,
+  )
+
+
+def build_trade_decision_audit_entry(
+  *,
+  reference: str,
+  tenant_storage_id: str,
+  user_id: str,
+  decider_id: str,
+  channel: str | None,
+  decided_at: datetime,
+  confirmation_id: str,
+  record: TradeRecord,
+) -> ApprovalAuditEntry:
+  """A person's recorded trade decision: its reference, act, instruction ids and digests.
+
+  No bearer and no session token is an input here, so none can be written.
+  """
+  return ApprovalAuditEntry(
+    entry_id=str(uuid.uuid4()),
+    approval_id=reference,
+    request_id=reference,
+    tool_call_id="",
+    parent_approval_id=None,
+    approval_chain_id=reference,
+    pending_tools_nonce=None,
+    ts=decided_at,
+    event_type="trade_decision_recorded",
+    user_id=user_id,
+    profile="",
+    channel=channel,
+    session_id=None,
+    run_id=None,
+    skill=None,
+    tool_name="trade_decision",
+    tool_class="state_write",
+    tool_args_redacted={"confirmation_id": confirmation_id},
+    args_hash="",
+    args_hash_version="",
+    decider_id=decider_id,
+    decider_role=None,
+    decider_caller_kind="human",
+    decision_reason=None,
+    decision_latency_ms=None,
+    outcome=None,
+    error_summary=None,
+    policy_id="",
+    policy_version="",
+    policy_bundle_hash="",
+    tenant_id=tenant_storage_id,
+    trade_act=record.act,
+    trade_instructions=[
+      {"instruction_id": item.instruction_id, "instruction_sha256": item.instruction_sha256}
+      for item in sorted(record.instructions, key=lambda item: item.instruction_id)
+    ],
   )
 
 
@@ -407,6 +540,42 @@ class ApprovalAuditEmitter:
       request=request,
       raw_tool_args={},
       grant=grant,
+    )
+
+  async def emit_approval_policy_set(
+    self, *, tenant_storage_id: str, setting: ApprovalPolicySetting,
+  ) -> None:
+    """Written after the row commits, under the rule a vote's record follows.
+
+    The entry is a ``state_write`` record before any execution, so a failed
+    write raises to the setter as a failed ``state_write`` vote record does;
+    the committed row stands, as the vote's row does.
+    """
+    await self._write(
+      build_approval_policy_audit_entry(tenant_storage_id=tenant_storage_id, setting=setting),
+      pre_execution=True,
+    )
+
+  async def emit_trade_decision_recorded(
+    self,
+    *,
+    reference: str,
+    tenant_storage_id: str,
+    user_id: str,
+    decider_id: str,
+    channel: str | None,
+    decided_at: datetime,
+    confirmation_id: str,
+    record: TradeRecord,
+  ) -> None:
+    """Written after the row commits, as a vote's and a setting's record are."""
+    await self._write(
+      build_trade_decision_audit_entry(
+        reference=reference, tenant_storage_id=tenant_storage_id, user_id=user_id,
+        decider_id=decider_id, channel=channel, decided_at=decided_at,
+        confirmation_id=confirmation_id, record=record,
+      ),
+      pre_execution=True,
     )
 
   async def _write(

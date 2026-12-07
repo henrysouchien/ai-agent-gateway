@@ -62,7 +62,6 @@ metadata:
   compatible_modes: [must-not-win]
   tier_availability: [paid, paid, ' enterprise ']
 semantic_metadata:
-  allowed_profiles: [advisor, ' analyst ', advisor]
   allowed_effects: [read, state_write, external_write]
   approval_constraints:
     - runtime_policy
@@ -81,7 +80,7 @@ semantic_metadata:
 """
 
 
-def test_directory_catalog_projects_complete_25_field_external_table(
+def test_directory_catalog_projects_complete_26_field_external_table(
   tmp_path: Path,
 ) -> None:
   root = tmp_path / "external-skills"
@@ -102,7 +101,7 @@ def test_directory_catalog_projects_complete_25_field_external_table(
   assert len(listing) == 1
   summary = listing[0]
   assert type(summary) is ControlSkillSummary
-  assert len(fields(summary)) == 25
+  assert len(fields(summary)) == 26
   assert summary.name == "rich-alias"
   assert summary.label == "Rich Alias"
   assert summary.description == "Rich description."
@@ -116,7 +115,7 @@ def test_directory_catalog_projects_complete_25_field_external_table(
   assert summary.persist_state is True
   assert summary.typed_contract == "platform:external-result@7"
   assert summary.catalog is True
-  assert summary.profiles == ("advisor", "analyst")
+  assert summary.profiles is None
   assert summary.modes == ()
   assert summary.outputs == (
     "ai:analysis-result@2",
@@ -131,6 +130,7 @@ def test_directory_catalog_projects_complete_25_field_external_table(
   )
   assert summary.schedule_eligible is True
   assert summary.can_launch is True
+  assert summary.launch_refusal is None
   assert summary.can_schedule is True
   assert summary.blocked_reason is None
   assert summary.path == (root / "filename-alias.md").as_posix()
@@ -177,7 +177,7 @@ def test_missing_semantic_containers_use_shallow_defaults(tmp_path: Path) -> Non
   _write_skill(root, "minimal-skill", frontmatter="name: minimal-skill")
 
   summary = DirectoryControlSkillCatalog(root).list_skills()[0]
-  assert summary.profiles == ()
+  assert summary.profiles is None
   assert summary.outputs == ()
   assert summary.credential_requirements == ()
   assert summary.action_class == "read_only"
@@ -240,6 +240,7 @@ def test_hidden_skill_skips_the_listing_loader_but_still_resolves(
   )
   catalog = DirectoryControlSkillCatalog(root)
   assert catalog.list_skills() == ()
+  assert catalog.list_unlisted_skill_names() == ("hidden-skill",)
   with pytest.raises(ControlSkillUnavailableError) as absent:
     catalog.resolve_skill("absent-skill")
   assert absent.value.code == "unknown"

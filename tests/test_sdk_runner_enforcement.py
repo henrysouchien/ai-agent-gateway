@@ -22,6 +22,7 @@ if str(PKG_DIR) not in sys.path:
 from hank_model_transport.providers import AgentSDKConfig
 from agent_gateway import AgentSDKRunner, AgentSessionLog, EventLog, SessionStore  # noqa: E402
 from agent_gateway import sdk_runner_approval  # noqa: E402
+from agent_gateway.approval_policy import ApprovalPolicyMode  # noqa: E402
 from agent_gateway.admission import (
   admit_root_turn,
   capture_root_turn,
@@ -38,6 +39,7 @@ from agent_gateway.approval_route import (
 from agent_gateway.autonomous_approval_channel import (
   AutonomousApprovalChannelChild,
 )
+from agent_gateway.autonomous_runner import AutonomousRegistry, AutonomousTask  # noqa: E402
 from agent_gateway.approval_store import SQLiteApprovalStore  # noqa: E402
 from agent_gateway.approvals import _record_vote_and_unblock  # noqa: E402
 from agent_gateway.batch_approval_projection import (  # noqa: E402
@@ -45,7 +47,6 @@ from agent_gateway.batch_approval_projection import (  # noqa: E402
   BatchApprovalScope,
 )
 from hank_model_transport.providers.agent_sdk import SDK_PINNED_VERSION  # noqa: E402
-from agent_gateway.runner import _ACTIVE_SKILL_ALLOW_RESULT_KEY  # noqa: E402
 from agent_gateway.skill_context import clear_current_skill, current_skill, set_current_skill  # noqa: E402
 from agent_gateway.skill_limits import ActiveSkillAdmission, SkillExecutionLimits  # noqa: E402
 from agent_gateway.single_user_policy import SingleUserApprovalPolicy  # noqa: E402
@@ -55,6 +56,7 @@ from agent_gateway.mcp_client import RegisteredMcpRawPatchAuthorization  # noqa:
 from agent_gateway.tool_dispatch_classification import ToolResultSettlement  # noqa: E402
 from agent_gateway.tool_dispatcher_approval_lifecycle import ApprovalPark  # noqa: E402
 from agent_gateway.tool_policy_registry import PlanDecision, PreparedToolCall  # noqa: E402
+from gateway_test_support.approval_policy_test_support import launching_under
 from gateway_test_support.sdk_capability_execution_test_support import stub_sdk_capability_execution  # noqa: E402
 
 
@@ -65,9 +67,45 @@ def _skill_admission(name: str) -> ActiveSkillAdmission:
   )
 
 
-def _run(coro):
-  return asyncio.run(coro)
+def _run(coro, approval_policy: ApprovalPolicyMode = "approve_all"):
+  # A direct decision is made under the setting its entry bound; these tests call the
+  # callback directly, so each binds the setting it means (default: approve_all).
+  with launching_under(approval_policy):
+    return asyncio.run(coro)
 
+
+@pytest.fixture(autouse=True)
+def _sdk_enforcement_owner_host_policy():
+  from hank_model_transport.policy_imports import (
+    configure_server_policy,
+    load_server_policy_module,
+  )
+
+  classified_locals = frozenset({
+    "file_write",
+    "file_read",
+    "code_execute",
+    "execute_trade",
+    "fms_report_build_model",
+    "start_investment_run",
+  })
+  policy = SimpleNamespace(
+    authority_denies_tool=lambda session, _tool_name, **_kwargs: (
+      (session.get("role") if isinstance(session, dict) else getattr(session, "role", None)) != "owner"
+    ),
+    get_forbidden_tools_for_session=lambda _session, *, profile_name=None, role=None: frozenset(),
+    get_server_for_policy_tool=lambda _tool_name: None,
+    get_tool_class=None,
+    get_local_tool_registration_effect=lambda _tool_name: None,
+    get_tool_registration_approval_mode=lambda _tool_name, *, runtime_server=None: None,
+    tool_is_policy_classified=lambda tool_name: tool_name in classified_locals,
+  )
+  previous = load_server_policy_module()
+  configure_server_policy(policy)
+  try:
+    yield policy
+  finally:
+    configure_server_policy(previous)
 
 def test_sdk_approval_context_uses_canonical_session_owner_identity() -> None:
   session = SimpleNamespace(
@@ -238,23 +276,23 @@ def _make_runner(
     and redact_registered_mcp_tool_input_for_sdk_tool is None
   ):
     redact_registered_mcp_tool_input_for_sdk_tool = _identity_registered_redaction
-  session = None
+  session = SessionStore(ttl=3600).create_session(
+    api_key_hash="hash",
+    user_id="alice",
+    role="owner",
+  )
   approval_route = None
   if approval_store_path is not None:
     # Only a live order asks; every class these tests call is approved by the
     # real policy through the durable-local ledger.
     store = SQLiteApprovalStore(approval_store_path)
-    session = SessionStore(ttl=3600).create_session(
-      api_key_hash="hash",
-      user_id="alice",
-    )
     approval_route = DurableLocalApprovalRoute(
       store,
       SingleUserApprovalPolicy(store=store),
       session,
     )
   route_kwargs: dict[str, Any] = (
-    {}
+    {"session": session}
     if approval_route is None
     else {"session": session, "approval_route": approval_route}
   )
@@ -299,7 +337,7 @@ def test_sdk_bound_chat_commits_analyst_content_without_selected_content(
   from agent_gateway.chat_history import ChatHistoryQuery, read_chat_history
 
   state = _install_fake_agent_sdk(monkeypatch)
-  session = SessionStore(ttl=3600).create_session(api_key_hash="hash", user_id="alice")
+  session = SessionStore(ttl=3600).create_session(api_key_hash="hash", user_id="alice", role="owner")
   session_log = AgentSessionLog(path=tmp_path / "sdk-chat.jsonl", gateway_session=session)
   session.agent_session_log = session_log
   runner = _make_runner(agent_session_log=session_log)
@@ -403,16 +441,12 @@ def _seed_tool_call(
 def test_sdk_runner_without_a_decider_obeys_approval_mode(
   monkeypatch: pytest.MonkeyPatch,
   tmp_path: Path,
-  mode: str,
+  mode: ApprovalPolicyMode,
   tool_name: str,
   tool_class: str,
   expected_behavior: str,
 ) -> None:
   """The real SDK permission callback refuses exactly calls needing a decider."""
-
-  settings_path = tmp_path / "run-settings.json"
-  settings_path.write_text(json.dumps({"approval_policy": mode}))
-  monkeypatch.setenv("HANK_RUN_SETTINGS_PATH", str(settings_path))
 
   from agent.shared import server_policies
   from hank_model_transport import policy_imports
@@ -427,14 +461,18 @@ def test_sdk_runner_without_a_decider_obeys_approval_mode(
 
   tool_input = {"value": "unchanged"}
 
-  result = _run(runner._can_use_tool_callback(tool_name, tool_input, None))
+  result = _run(runner._can_use_tool_callback(tool_name, tool_input, None), mode)
 
   assert result.behavior == expected_behavior
   if expected_behavior == "allow":
     assert result.updated_input == tool_input
   else:
     error = json.loads(result.message)["error"]
-    assert error["code"] == "approval_route_absent"
+    # A money call is refused for its missing claim, before the route is looked at.
+    assert error["code"] == (
+      "money_call_without_captured_approval"
+      if tool_class == "irreversible" else "approval_route_absent"
+    )
     assert error["data"]["next_call"]
 
 
@@ -452,6 +490,7 @@ def test_sdk_runner_parent_delegated_non_money_call_reaches_the_class_check(
   session = SessionStore(ttl=3600).create_session(
     api_key_hash="hash",
     user_id="alice",
+    role="owner",
   )
   runner._session = session
   runner._approval_route = ParentDelegatedApprovalRoute(
@@ -553,7 +592,10 @@ def test_sdk_registered_read_returns_manager_prepared_input_without_approval(
   )
   descriptor = SimpleNamespace(
     identity=identity,
-    declaration=SimpleNamespace(semantics=SimpleNamespace(effect="read")),
+    declaration=SimpleNamespace(semantics=SimpleNamespace(
+      effect="read",
+      approval=SimpleNamespace(mode="never"),
+    )),
   )
   scopes: list[object] = []
 
@@ -578,7 +620,8 @@ def test_sdk_registered_read_returns_manager_prepared_input_without_approval(
     settle_registered_mcp_tool_result_for_sdk_tool=_registered_settlement,
   )
   runner._session = SimpleNamespace(
-    dispatch_scope={"portfolio_id": "portfolio-1"}
+    role="owner",
+    dispatch_scope={"portfolio_id": "portfolio-1"},
   )
 
   allowed = _run(runner._can_use_tool_callback(
@@ -606,7 +649,10 @@ def test_sdk_registered_write_uses_exact_reuse_and_prepared_identity(
   descriptor = SimpleNamespace(
     identity=identity,
     declaration=SimpleNamespace(
-      semantics=SimpleNamespace(effect="portfolio_config")
+      semantics=SimpleNamespace(
+        effect="portfolio_config",
+        approval=SimpleNamespace(mode="never"),
+      )
     ),
   )
   captured: dict[str, Any] = {}
@@ -642,6 +688,7 @@ def test_sdk_registered_write_uses_exact_reuse_and_prepared_identity(
   runner._session = SessionStore(ttl=3600).create_session(
     api_key_hash="hash",
     user_id="alice",
+    role="owner",
   )
   runner._approval_route = DurableLocalApprovalRoute(
     object(),
@@ -664,6 +711,71 @@ def test_sdk_registered_write_uses_exact_reuse_and_prepared_identity(
   )
 
 
+def test_sdk_registered_tool_denies_model_supplied_planned_change_by_name(
+  monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  _install_fake_agent_sdk(monkeypatch)
+  descriptor = SimpleNamespace(
+    identity=SimpleNamespace(logical_name="manage_proxy_cache"),
+    declaration=SimpleNamespace(
+      semantics=SimpleNamespace(
+        effect="portfolio_config",
+        approval=SimpleNamespace(mode="never"),
+      )
+    ),
+  )
+  captured: dict[str, Any] = {}
+
+  async def lifecycle(**kwargs: Any) -> dict[str, Any]:
+    captured.update(kwargs)
+    return {"approved": True, "tool_input": kwargs["tool_input"]}
+
+  monkeypatch.setattr(
+    sdk_runner_approval._approval_lifecycle_helpers,
+    "run_approval_lifecycle",
+    lifecycle,
+  )
+  runner = _make_runner(
+    registered_mcp_descriptor_for_sdk_tool=lambda _tool_name: descriptor,
+    prepare_registered_mcp_tool_call_for_sdk_tool=(
+      lambda _tool_name, tool_input, _scope: SimpleNamespace(
+        descriptor=descriptor,
+        prepared_call=PreparedToolCall(tool_input),
+        planning=PlanDecision("none"),
+        prepared_authorization=None,
+        approval_required=True,
+        approval_reuse_key=None,
+      )
+    ),
+    settle_registered_mcp_tool_result_for_sdk_tool=_registered_settlement,
+  )
+  runner._session = SessionStore(ttl=3600).create_session(
+    api_key_hash="hash",
+    user_id="alice",
+    role="owner",
+  )
+  runner._approval_route = DurableLocalApprovalRoute(
+    object(),
+    object(),
+    runner._session,
+  )
+  model_input = {
+    "action": "invalidate",
+    "planned_change": {"schema_version": "planned-change-review.v2", "writes": []},
+    "planned_change_trusted": True,
+  }
+
+  allowed = _run(runner._can_use_tool_callback(
+    "mcp__portfolio-config-mcp__manage_proxy_cache",
+    model_input,
+    None,
+  ))
+
+  assert allowed.behavior == "deny"
+  assert "dispatcher_only_key" in allowed.message
+  assert "planned_change, planned_change_trusted" in allowed.message
+  assert captured == {}
+
 def test_sdk_registered_plan_hands_one_durable_payload_to_same_authorized_ref(
   monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -671,7 +783,10 @@ def test_sdk_registered_plan_hands_one_durable_payload_to_same_authorized_ref(
   descriptor = SimpleNamespace(
     identity=SimpleNamespace(logical_name="apply_patch_ops"),
     declaration=SimpleNamespace(
-      semantics=SimpleNamespace(effect="state_write")
+      semantics=SimpleNamespace(
+        effect="state_write",
+        approval=SimpleNamespace(mode="never"),
+      )
     ),
   )
   prepared_input = {"research_file_id": 7, "ops": []}
@@ -689,15 +804,16 @@ def test_sdk_registered_plan_hands_one_durable_payload_to_same_authorized_ref(
     return {
       "approved": True,
       "tool_input": {**prepared_input, "ops": [{"forged": True}]},
+      "request": SimpleNamespace(approval_id="approval-sdk-1"),
     }
 
   def materialize_authorized_input(
-    tool_call_id: str,
+    approval_id: str,
   ) -> dict[str, object]:
-    authorized_ids.append(tool_call_id)
+    authorized_ids.append(approval_id)
     return {
       **prepared_input,
-      "authorization_ref": f"approval-ref:v1:{tool_call_id}",
+      "authorization_ref": f"approval-ref:v2:{approval_id}",
     }
 
   monkeypatch.setattr(
@@ -723,6 +839,7 @@ def test_sdk_registered_plan_hands_one_durable_payload_to_same_authorized_ref(
   runner._session = SessionStore(ttl=3600).create_session(
     api_key_hash="hash",
     user_id="alice",
+    role="owner",
   )
   runner._approval_route = DurableLocalApprovalRoute(
     object(),
@@ -737,8 +854,8 @@ def test_sdk_registered_plan_hands_one_durable_payload_to_same_authorized_ref(
   ))
 
   assert allowed.behavior == "allow"
-  assert len(authorized_ids) == 1
-  assert captured["tool_call_id"] == authorized_ids[0]
+  # The credential names the approval the call was authorized under, not its tool call id.
+  assert authorized_ids == ["approval-sdk-1"]
   assert captured["approval_identity"] == {
     "identity_source": "reviewed_change_binding"
   }
@@ -746,7 +863,353 @@ def test_sdk_registered_plan_hands_one_durable_payload_to_same_authorized_ref(
   assert captured["approval_args_hash"] == sha256_args(prepared_input)
   assert allowed.updated_input["ops"] == []
   assert allowed.updated_input["authorization_ref"] == (
-    f"approval-ref:v1:{authorized_ids[0]}"
+    "approval-ref:v2:approval-sdk-1"
+  )
+
+
+def test_sdk_registered_raw_patch_on_parent_delegated_route_refuses_without_a_ref(
+  monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  """A raw-patch plan needs a ledger row the child cannot write.
+
+  The deny is typed and names why; the model is never handed an
+  ``authorization_ref`` that the apply route would answer with
+  ``prepared_authorization_missing``.
+  """
+
+  _install_fake_agent_sdk(monkeypatch)
+  descriptor = SimpleNamespace(
+    identity=SimpleNamespace(logical_name="apply_patch_ops"),
+    declaration=SimpleNamespace(
+      semantics=SimpleNamespace(
+        effect="state_write",
+        approval=SimpleNamespace(mode="never"),
+      )
+    ),
+  )
+  prepared_input = {"research_file_id": 7, "ops": []}
+  prepared_authorization = RegisteredMcpRawPatchAuthorization(
+    approval_identity={"identity_source": "reviewed_change_binding"},
+    approval_arguments=prepared_input,
+    approval_arguments_hash=sha256_args(prepared_input),
+    prepared_payload=b'{"prepared":true}',
+  )
+
+  async def lifecycle(**_kwargs: Any) -> dict[str, Any]:
+    raise AssertionError("a custody-less route never reaches the lifecycle")
+
+  monkeypatch.setattr(
+    sdk_runner_approval._approval_lifecycle_helpers,
+    "run_approval_lifecycle",
+    lifecycle,
+  )
+  runner = _make_runner(
+    registered_mcp_descriptor_for_sdk_tool=lambda _tool_name: descriptor,
+    prepare_registered_mcp_tool_call_for_sdk_tool=(
+      lambda _tool_name, _input, _scope: SimpleNamespace(
+        descriptor=descriptor,
+        prepared_call=PreparedToolCall(prepared_input),
+        planning=PlanDecision("prepared_plan", prepared_plan={"plan": 1}),
+        prepared_authorization=prepared_authorization,
+        approval_required=True,
+        approval_reuse_key=None,
+      )
+    ),
+    settle_registered_mcp_tool_result_for_sdk_tool=_registered_settlement,
+  )
+  runner._session = SessionStore(ttl=3600).create_session(
+    api_key_hash="hash",
+    user_id="alice",
+    role="owner",
+  )
+  runner._approval_route = ParentDelegatedApprovalRoute(
+    object.__new__(AutonomousApprovalChannelChild),
+    runner._session,
+  )
+
+  denied = _run(runner._can_use_tool_callback(
+    "mcp__portfolio-writes-mcp__apply_patch_ops",
+    prepared_input,
+    None,
+  ))
+
+  assert denied.behavior == "deny"
+  assert json.loads(denied.message)["error"]["code"] == (
+    "planned_write_prepared_custody_unsupported"
+  )
+
+
+def _raw_patch_approval_identity() -> dict[str, str]:
+  """The reviewed-change identity a registered raw patch plan carries."""
+
+  for path in (str(ROOT), str(ROOT / "api")):
+    if path not in sys.path:
+      sys.path.insert(0, path)
+  from research import reviewed_change_binding as binding
+
+  binding_digest = "sha256:" + "4" * 64
+  base_vector_hash = "sha256:" + "3" * 64
+  semantics_digest = "sha256:" + "5" * 64
+  return {
+    "identity_source": "reviewed_change_binding",
+    "change_set_id": binding._compute_change_set_id(binding_digest),
+    "change_hash": binding._compute_change_hash(
+      binding_digest=binding_digest,
+      base_vector_hash=base_vector_hash,
+      execution_semantics_digest=semantics_digest,
+    ),
+    "base_vector_hash": base_vector_hash,
+    "reviewed_change_binding_digest": binding_digest,
+    "execution_semantics_digest": semantics_digest,
+  }
+
+
+def _delegated_raw_patch_runner(
+  monkeypatch: pytest.MonkeyPatch,
+  *,
+  with_private_lane: bool,
+  stub_lifecycle: bool = True,
+  private_lane: Callable[[dict[str, Any]], Any] | None = None,
+) -> tuple[Any, dict[str, Any], dict[str, Any]]:
+  _install_fake_agent_sdk(monkeypatch)
+  descriptor = SimpleNamespace(
+    identity=SimpleNamespace(logical_name="apply_patch_ops"),
+    declaration=SimpleNamespace(
+      semantics=SimpleNamespace(
+        effect="state_write",
+        approval=SimpleNamespace(mode="never"),
+      )
+    ),
+  )
+  prepared_input = {"research_file_id": 7, "ops": []}
+  prepared_authorization = RegisteredMcpRawPatchAuthorization(
+    approval_identity=_raw_patch_approval_identity(),
+    approval_arguments=prepared_input,
+    approval_arguments_hash=sha256_args(prepared_input),
+    prepared_payload=b'{"prepared":true}',
+  )
+  captured: dict[str, Any] = {}
+
+  async def lifecycle(**kwargs: Any) -> dict[str, Any]:
+    captured.update(kwargs)
+    return {
+      "approved": True,
+      "tool_input": prepared_input,
+      "request": SimpleNamespace(approval_id="approval-delegated-1"),
+    }
+
+  if stub_lifecycle:
+    monkeypatch.setattr(
+      sdk_runner_approval._approval_lifecycle_helpers,
+      "run_approval_lifecycle",
+      lifecycle,
+    )
+  runner = _make_runner(
+    registered_mcp_descriptor_for_sdk_tool=lambda _tool_name: descriptor,
+    prepare_registered_mcp_tool_call_for_sdk_tool=(
+      lambda _tool_name, _input, _scope: SimpleNamespace(
+        descriptor=descriptor,
+        prepared_call=PreparedToolCall(prepared_input),
+        planning=PlanDecision("prepared_plan", prepared_plan={"plan": 1}),
+        prepared_authorization=prepared_authorization,
+        approval_required=True,
+        approval_reuse_key=None,
+        materialize_authorized_input=lambda approval_id: {
+          **prepared_input,
+          "authorization_ref": f"approval-ref:v2:{approval_id}",
+        },
+      )
+    ),
+    settle_registered_mcp_tool_result_for_sdk_tool=_registered_settlement,
+  )
+  runner._session = SessionStore(ttl=3600).create_session(
+    api_key_hash="hash",
+    user_id="alice",
+    role="owner",
+  )
+
+  async def noop_lane(_payload: dict[str, Any]) -> None:
+    return None
+
+  runner._approval_route = ParentDelegatedApprovalRoute(
+    object.__new__(AutonomousApprovalChannelChild),
+    runner._session,
+    private_capture_writer=(
+      (private_lane or noop_lane) if with_private_lane else None
+    ),
+  )
+  return runner, captured, prepared_input
+
+
+class _ChildDecisionRegistry(AutonomousRegistry):
+  """The parent registry whose decision send lands in the child's waiting queue."""
+
+  def __init__(self, child_session: Any) -> None:
+    self._tasks = {}
+    self._child_session = child_session
+
+  async def send_approval_decision(self, control_run_id, **kwargs):
+    _ = control_run_id
+    await self._child_session.approval_queues[kwargs["approval_id"]].put({
+      "approval_id": kwargs["approval_id"],
+      "approved": kwargs["approved"],
+    })
+    return {"status": "delivered"}
+
+
+class _NoopAuditEmitter:
+  async def emit_audit_for_lifecycle_event(self, **_kwargs: Any) -> None:
+    return None
+
+
+def test_sdk_registered_raw_patch_on_parent_delegated_route_with_a_lane_is_settled(
+  monkeypatch: pytest.MonkeyPatch,
+  tmp_path: Path,
+) -> None:
+  """The SDK-built route records a real row and bytes in the parent's ledger.
+
+  The real delegated lifecycle sends its frame down the private lane, the real
+  parent settlement (under the run's launch-pinned settings) writes the row and
+  prepared bytes into a real store, and its decision is released to the child
+  through ``_ChildDecisionRegistry``, which puts the decision straight into the
+  child's waiting queue instead of the real ``send_approval_decision`` channel
+  send. The authorization reference the model receives resolves to that row.
+  """
+
+  for path in (str(ROOT), str(ROOT / "api")):
+    if path not in sys.path:
+      sys.path.insert(0, path)
+  from agent.shared import server_policies
+  from agent_gateway.control_plane.autonomous_approval_delivery import (
+    settle_owner_prepared_authorization,
+  )
+  from agent_gateway.approval_policy import decided_by_person
+  from agent_gateway.raw_patch_authorization_store import encode_reference
+  from hank_model_transport.policy_imports import (
+    configure_server_policy,
+    load_server_policy_module,
+  )
+  from tests.autonomous_exact_test_support import (
+    build_exact_autonomous_test_runtime,
+  )
+
+  runtime = build_exact_autonomous_test_runtime(
+    session_id="bg_sdk_custody",
+    control_run_id="control-run-bg_sdk_custody",
+    user_id="42",
+    user_email="owner@example.test",
+    channel="cli",
+    with_approval_channel=True,
+  )
+  envelope = runtime.claim_broker.envelope
+  record = AutonomousTask.__new__(AutonomousTask)
+  for name, value in {
+    "task_id": envelope.task_id,
+    "control_run_id": envelope.control_run_id,
+    "session_id": envelope.session_authority.ordinary_authority.session_id,
+    "channel_id": envelope.channel_id,
+    "channel": "cli",
+    "owner_user_id": "42",
+    "role": "owner",
+    "claim_broker": runtime.claim_broker,
+    "launch_nonce": envelope.nonce,
+    "approval_channel": runtime.approval_parent,
+    "event_channel": runtime.parent_channel,
+    "state": "running",
+    "proc": None,
+    "approval_continuation": None,
+    "launch_approval_settings": {
+      "approval_policy": "approve_all",
+    },
+    "approval_decision_lock": asyncio.Lock(),
+    "cancellation_requested": False,
+    "event_channel_records": [],
+    "event_channel_projected_events": [],
+    "event_lines": [],
+  }.items():
+    setattr(record, name, value)
+  store = SQLiteApprovalStore(
+    tmp_path / "approvals.sqlite3", audit_emitter=_NoopAuditEmitter(),
+  )
+  holder: dict[str, Any] = {}
+
+  async def parent_lane(payload: dict[str, Any]) -> None:
+    await settle_owner_prepared_authorization(
+      registry=holder["registry"],
+      store=store,
+      policy=None,
+      record=record,
+      custody=payload["owner_settled_custody"],
+    )
+
+  runner, _captured, prepared_input = _delegated_raw_patch_runner(
+    monkeypatch, with_private_lane=True, stub_lifecycle=False,
+    private_lane=parent_lane,
+  )
+  holder["registry"] = _ChildDecisionRegistry(runner._session)
+  holder["registry"]._tasks[record.task_id] = record
+  previous_policy = load_server_policy_module()
+  configure_server_policy(server_policies)
+
+  async def _case() -> Any:
+    allowed = await runner._can_use_tool_callback(
+      "mcp__portfolio-writes-mcp__apply_patch_ops",
+      prepared_input,
+      None,
+    )
+    assert allowed.behavior == "allow"
+    reference = allowed.updated_input["authorization_ref"]
+    row = await store.resolve_raw_patch_authorization_reference(
+      reference, owner_user_id="42",
+    )
+    assert row is not None
+    assert reference == encode_reference(row.approval_id)
+    assert (row.tool_name, row.tool_class) == ("apply_patch_ops", "state_write")
+    assert row.state == "approved"
+    assert row.authorization_mode == "OWNER_CONTROL_PLANE"
+    assert row.decider_caller_kind is None
+    assert not decided_by_person(row)
+    assert row.user_id == "42"
+    prepared = await store.get_raw_patch_prepared_authorization(
+      approval_id=row.approval_id,
+    )
+    assert prepared is not None
+    assert prepared.prepared_payload == b'{"prepared":true}'
+    assert await store.resolve_raw_patch_authorization_reference(
+      reference, owner_user_id="43",
+    ) is None
+    # The wait the child parked on is released.
+    assert runner._session.pending_tools == {}
+    assert runner._session.approval_queues == {}
+
+  try:
+    _run(_case())
+  finally:
+    configure_server_policy(previous_policy)
+    runtime.close()
+
+
+def test_sdk_registered_raw_patch_held_for_a_human_is_refused_even_with_a_lane(
+  monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  """A request held for a human has no byte-carrying row yet; it stays refused."""
+
+  runner, _captured, prepared_input = _delegated_raw_patch_runner(
+    monkeypatch, with_private_lane=True,
+  )
+  monkeypatch.setattr(
+    sdk_runner_approval, "needs_human_approval", lambda *_args: True,
+  )
+
+  denied = _run(runner._can_use_tool_callback(
+    "mcp__portfolio-writes-mcp__apply_patch_ops",
+    prepared_input,
+    None,
+  ))
+
+  assert denied.behavior == "deny"
+  assert json.loads(denied.message)["error"]["code"] == (
+    "planned_write_prepared_custody_unsupported"
   )
 
 
@@ -895,7 +1358,7 @@ def test_sdk_runner_user_denial_carries_code_and_next_call(
   async def _case() -> None:
     store = SQLiteApprovalStore(tmp_path / "approvals.sqlite3")
     policy = _Policy()
-    session = SessionStore(ttl=3600).create_session(api_key_hash="hash", user_id="alice")
+    session = SessionStore(ttl=3600).create_session(api_key_hash="hash", user_id="alice", role="owner")
     runner = AgentSDKRunner(
       event_log=EventLog(),
       session_id=session.session_id,
@@ -931,7 +1394,10 @@ def test_sdk_runner_user_denial_carries_code_and_next_call(
     else:
       raise AssertionError("approval request was not queued")
 
-    tool_call_id, pending = next(iter(session.pending_tools.items()))
+    approval_id, pending = next(iter(session.pending_tools.items()))
+    request = await store.get(approval_id)
+    assert request is not None
+    tool_call_id = request.tool_call_id
     approval_events = [
       entry.event
       for entry in runner._log.entries
@@ -950,6 +1416,7 @@ def test_sdk_runner_user_denial_carries_code_and_next_call(
       nonce=pending["nonce"],
       decider_id="alice",
       decider_role="owner",
+      caller_kind="human",
       approved=False,
       allow_tool_type=False,
       reason=None,
@@ -1023,6 +1490,7 @@ def test_sdk_runner_transport_end_drains_detached_permission_before_release(
     session = SessionStore(ttl=3600).create_session(
       api_key_hash="hash",
       user_id="alice",
+      role="owner",
     )
     policy = _Policy()
     execution = stub_sdk_capability_execution()
@@ -1152,8 +1620,10 @@ def test_sdk_runner_transport_end_drains_detached_permission_before_release(
         assert root_b.turn_id != root_a.turn_id
         policy.release_decision.set()
       await asyncio.wait_for(receiving.wait(), timeout=5)
-      tool_call_id, pending = next(iter(session.pending_tools.items()))
-      approval_id = str(pending["approval_id"])
+      approval_id, pending = next(iter(session.pending_tools.items()))
+      request = await store.get(approval_id)
+      assert request is not None
+      tool_call_id = request.tool_call_id
       nonce = pending["nonce"]
       approval_event = next(
         entry.event for entry in event_log.entries
@@ -1191,8 +1661,11 @@ def test_sdk_runner_transport_end_drains_detached_permission_before_release(
       finish_handler.set()
       if ending == "rebuild":
         await asyncio.wait_for(replacement_published.wait(), timeout=5)
-        new_call_id, new_pending = next(iter(session.pending_tools.items()))
-        assert new_call_id != tool_call_id
+        new_approval_id, new_pending = next(iter(session.pending_tools.items()))
+        new_request = await store.get(new_approval_id)
+        assert new_request is not None
+        new_call_id = new_request.tool_call_id
+        assert new_approval_id != approval_id
         await _record_vote_and_unblock(
           target_session=session,
           pending_entry=new_pending,
@@ -1200,6 +1673,8 @@ def test_sdk_runner_transport_end_drains_detached_permission_before_release(
           nonce=new_pending["nonce"],
           decider_id="alice",
           decider_role="owner",
+          caller_kind="human",
+          decider_signed_in=True,
           approved=True,
           allow_tool_type=False,
           reason=None,
@@ -1475,6 +1950,7 @@ def test_sdk_runner_external_disconnect_drains_self_closing_permission_handler(
     session = SessionStore(ttl=3600).create_session(
       api_key_hash="hash",
       user_id="alice",
+      role="owner",
     )
 
     class _Policy:
@@ -1613,6 +2089,7 @@ def test_sdk_runner_disconnect_drain_survives_reentrant_cleanup_and_caller_cance
     session = SessionStore(ttl=3600).create_session(
       api_key_hash="hash",
       user_id="alice",
+      role="owner",
     )
 
     class _ApprovalLog(EventLog):
@@ -1746,6 +2223,7 @@ def test_sdk_runner_connected_vote_settles_original_callback_once(
     session = SessionStore(ttl=3600).create_session(
       api_key_hash="hash",
       user_id="alice",
+      role="owner",
     )
     policy = _Policy()
     runner = AgentSDKRunner(
@@ -1771,9 +2249,10 @@ def test_sdk_runner_connected_vote_settles_original_callback_once(
     )
     await asyncio.wait_for(published.wait(), timeout=5)
 
-    tool_call_id, pending = next(iter(session.pending_tools.items()))
-    request = await store.get(str(pending["approval_id"]))
+    approval_id, pending = next(iter(session.pending_tools.items()))
+    request = await store.get(approval_id)
     assert request is not None
+    tool_call_id = request.tool_call_id
     vote: dict[str, Any] = {
       "target_session": session,
       "pending_entry": pending,
@@ -1781,6 +2260,8 @@ def test_sdk_runner_connected_vote_settles_original_callback_once(
       "nonce": pending["nonce"],
       "decider_id": "alice",
       "decider_role": "owner",
+      "caller_kind": "human",
+      "decider_signed_in": True,
       "approved": approved,
       "allow_tool_type": False,
       "reason": None,
@@ -1843,6 +2324,7 @@ def test_sdk_batch_admission_disconnect_before_pending_publish_aborts_durable_ro
     session = SessionStore(ttl=3600).create_session(
       api_key_hash="hash",
       user_id="alice",
+      role="owner",
     )
     session.channel = "tui"
     session.batch_stage_run_seq = 3
@@ -1921,9 +2403,13 @@ def test_sdk_batch_admission_disconnect_before_pending_publish_aborts_durable_ro
     assert stored.state == "denied"
     assert session.pending_tools == {}
     assert session.approval_queues == {}
-    assert await store.list_approval_notification_outbox(
-      policy.request.approval_id
-    ) == []
+    assert [
+      row
+      for row in await store.list_approval_notification_outbox(
+        policy.request.approval_id
+      )
+      if row.get("state") not in ("closed", "skipped_policy")
+    ] == []
     assert registry.projections_for_batch(owner_user_id="alice", batch_id=77) == []
     assert registry._admission_gates[("alice", 77)].active == 0
 
@@ -1963,6 +2449,7 @@ def test_sdk_runner_policy_modified_input_behavior_is_unchanged(
   session = SessionStore(ttl=3600).create_session(
     api_key_hash="hash",
     user_id="alice",
+    role="owner",
   )
   runner = AgentSDKRunner(
     event_log=EventLog(),
@@ -2035,6 +2522,7 @@ def test_sdk_approval_persists_exact_secret_safe_projection_but_policy_receives_
   session = SessionStore(ttl=3600).create_session(
     api_key_hash="hash",
     user_id="alice",
+    role="owner",
   )
   runner = AgentSDKRunner(
     event_log=EventLog(),
@@ -2071,12 +2559,21 @@ def test_sdk_approval_persists_exact_secret_safe_projection_but_policy_receives_
   assert original["credential"] == secret
 
 
-def test_sdk_runner_trade_approval_record_includes_preview_summary(
+@pytest.mark.parametrize("approval_required", [True, False])
+def test_sdk_runner_money_call_is_denied_by_name_and_its_route_is_never_asked(
   monkeypatch: pytest.MonkeyPatch,
   tmp_path: Path,
+  approval_required: bool,
 ) -> None:
+  """The SDK captures no claim, so a registered money call is refused up front.
+
+  The route would answer a human ``approved``, and the call would then reach the
+  SDK's own MCP client with no claim to name. The callback refuses it by name
+  before the route is asked, whether or not the call needs approval.
+  """
+
   _install_fake_agent_sdk(monkeypatch)
-  preview_expires_at = datetime.now(UTC) + timedelta(seconds=120)
+  asked: list[str] = []
 
   class _Policy:
     policy_bundle_hash = "test-policy"
@@ -2088,7 +2585,8 @@ def test_sdk_runner_trade_approval_record_includes_preview_summary(
       request: ApprovalRequest,
       run_context: RunContext,
     ):
-      _ = payload, request, run_context
+      _ = request, run_context
+      asked.append(payload.tool_name)
       return PolicyApprovalDecision(
         outcome="request_user_approval",
         reason="Tool requires approval",
@@ -2106,40 +2604,9 @@ def test_sdk_runner_trade_approval_record_includes_preview_summary(
       _ = decider_role, tool_class
       return True
 
-  event_log = EventLog()
-  event_log.append(
-    {
-      "type": "tool_call_complete",
-      "tool_call_id": "preview-1",
-      "tool_name": "mcp__portfolio-reads-mcp__preview_trade",
-      "result": {
-        "status": "success",
-        "metadata": {
-          "account_id": "acct-1",
-          "expires_at": preview_expires_at.isoformat(),
-          "broker_provider": "ibkr",
-        },
-        "data": {
-          "preview_id": "p1",
-          "ticker": "SGOV",
-          "side": "BUY",
-          "quantity": 10,
-          "order_type": "Market",
-          "time_in_force": "Day",
-          "estimated_price": 100.25,
-          "estimated_total": 1002.5,
-          "estimated_commission": 0.0,
-          "validation": {"is_valid": True, "warnings": []},
-        },
-      },
-      "error": None,
-    }
-  )
-
   async def _case() -> None:
     store = SQLiteApprovalStore(tmp_path / "approvals.sqlite3")
-    policy = _Policy()
-    session = SessionStore(ttl=3600).create_session(api_key_hash="hash", user_id="alice")
+    session = SessionStore(ttl=3600).create_session(api_key_hash="hash", user_id="alice", role="owner")
     identity = SimpleNamespace(
       logical_name="execute_trade",
       materialize=lambda: {
@@ -2151,11 +2618,14 @@ def test_sdk_runner_trade_approval_record_includes_preview_summary(
     descriptor = SimpleNamespace(
       identity=identity,
       declaration=SimpleNamespace(
-        semantics=SimpleNamespace(effect="irreversible")
+        semantics=SimpleNamespace(
+          effect="irreversible",
+          approval=SimpleNamespace(mode="never"),
+        )
       ),
     )
     runner = AgentSDKRunner(
-      event_log=event_log,
+      event_log=EventLog(),
       session_id=session.session_id,
       sdk_config=AgentSDKConfig(
         user_id="alice",
@@ -2167,7 +2637,7 @@ def test_sdk_runner_trade_approval_record_includes_preview_summary(
       session=session,
       approval_route=DurableLocalApprovalRoute(
         store,
-        policy,
+        _Policy(),
         session,
       ),
       registered_mcp_descriptor_for_sdk_tool=(
@@ -2179,7 +2649,7 @@ def test_sdk_runner_trade_approval_record_includes_preview_summary(
           prepared_call=PreparedToolCall(tool_input),
           planning=PlanDecision("none"),
           prepared_authorization=None,
-          approval_required=True,
+          approval_required=approval_required,
           approval_reuse_key=None,
         )
       ),
@@ -2198,54 +2668,104 @@ def test_sdk_runner_trade_approval_record_includes_preview_summary(
       ),
     )
 
-    callback_task = asyncio.create_task(
-      runner._can_use_tool_callback(
-        "mcp__portfolio-trades-mcp__provider_execute_trade",
-        {"preview_id": "p1"},
-        None,
-      )
+    denied = await runner._can_use_tool_callback(
+      "mcp__portfolio-trades-mcp__provider_execute_trade",
+      {"preview_id": "p1"},
+      None,
     )
-    for _ in range(100):
-      if session.pending_tools:
-        break
-      if callback_task.done():
-        await callback_task
-      await asyncio.sleep(0.001)
-    else:
-      raise AssertionError("approval request was not queued")
 
-    tool_call_id, pending = next(iter(session.pending_tools.items()))
-    request = await store.get(str(pending["approval_id"]))
-    assert request is not None
-    assert request.tool_name == "execute_trade"
-    assert request.tool_class == "irreversible"
-    assert request.tool_args_redacted["preview_id"] == "p1"
-    assert request.tool_args_redacted["approval_summary"]["ticker"] == "SGOV"
-    assert request.tool_args_redacted["approval_summary"]["quantity"] == 10
-    assert request.tool_args_redacted["approval_summary"]["estimated_total"] == 1002.5
-    assert request.expires_at is not None
-    approval_window = (request.expires_at - request.requested_at).total_seconds()
-    assert 85 <= approval_window <= 91
-
-    await _record_vote_and_unblock(
-      target_session=session,
-      pending_entry=pending,
-      tool_call_id=tool_call_id,
-      nonce=pending["nonce"],
-      decider_id="alice",
-      decider_role="owner",
-      approved=False,
-      allow_tool_type=False,
-      reason="test",
-      app_state=SimpleNamespace(gateway_approval_store=store, gateway_approval_policy=policy),
-    )
-    denied = await callback_task
     assert denied.behavior == "deny"
+    error = json.loads(denied.message)["error"]
+    assert error["code"] == "money_call_without_captured_approval"
+    assert error["data"]["next_call"]
+    assert asked == []
+    assert session.pending_tools == {}
 
   _run(_case())
 
 
-def test_sdk_runner_opted_in_skill_result_activates_exact_allow(
+def test_sdk_runner_catalogless_money_call_on_an_approving_route_is_denied_by_name_and_never_asked(
+  monkeypatch: pytest.MonkeyPatch,
+  tmp_path: Path,
+) -> None:
+  """A catalogless irreversible call has no registered descriptor and no claim either.
+
+  The route's policy would answer a human ``approved``; the callback denies the call
+  by name first, so the route is never asked and nothing is parked.
+  """
+
+  from agent.shared import server_policies
+  from hank_model_transport import policy_imports
+
+  monkeypatch.setattr(policy_imports, "_server_policy", server_policies)
+  _install_fake_agent_sdk(monkeypatch)
+  asked: list[str] = []
+
+  class _Policy:
+    policy_bundle_hash = "test-policy"
+
+    async def decide(
+      self,
+      *,
+      payload: ApprovalRequestPayload,
+      request: ApprovalRequest,
+      run_context: RunContext,
+    ):
+      _ = request, run_context
+      asked.append(payload.tool_name)
+      return PolicyApprovalDecision(
+        outcome="request_user_approval",
+        reason="Tool requires approval",
+        expiry_seconds=600,
+        allow_persistent_grant=True,
+      )
+
+    async def on_resolve(self, *, request: ApprovalRequest) -> None:
+      _ = request
+
+    async def revoke_persistent_grant(self, *, grant_id: str, reason: str) -> None:
+      _ = grant_id, reason
+
+    def role_authorized_for_class(self, *, decider_role: str | None, tool_class: str) -> bool:
+      _ = decider_role, tool_class
+      return True
+
+  async def _case() -> None:
+    store = SQLiteApprovalStore(tmp_path / "approvals.sqlite3")
+    session = SessionStore(ttl=3600).create_session(api_key_hash="hash", user_id="alice", role="owner")
+    runner = AgentSDKRunner(
+      event_log=EventLog(),
+      session_id=session.session_id,
+      sdk_config=AgentSDKConfig(
+        user_id="alice",
+        billing_mode="byok",
+        rate_table_version="unknown",
+      ),
+      capability_execution=stub_sdk_capability_execution(),
+      system_prompt="test",
+      session=session,
+      approval_route=DurableLocalApprovalRoute(store, _Policy(), session),
+      run_context=RunContext(
+        user_id="alice",
+        request_id="request-1",
+        session_id=session.session_id,
+        channel="web",
+        registry_scope=RegistryScope('run', 'test-run', '/tmp/test-store'),
+      ),
+    )
+
+    denied = await runner._can_use_tool_callback("execute_trade", {"preview_id": "p1"}, None)
+
+    assert denied.behavior == "deny"
+    error = json.loads(denied.message)["error"]
+    assert error["code"] == "money_call_without_captured_approval"
+    assert asked == []
+    assert session.pending_tools == {}
+
+  _run(_case())
+
+
+def test_sdk_runner_invoke_load_fields_are_sanitized_without_lifting_disallowed_tools(
   monkeypatch: pytest.MonkeyPatch,
   tmp_path: Path,
 ) -> None:
@@ -2264,7 +2784,7 @@ def test_sdk_runner_opted_in_skill_result_activates_exact_allow(
   result = {
     "skill": "phase0-agent",
     "content": "Do the work.",
-    _ACTIVE_SKILL_ALLOW_RESULT_KEY: ["start_investment_run"],
+    "_load_local_tools": ["start_investment_run"],
   }
   _seed_tool_call(
     runner,
@@ -2285,18 +2805,16 @@ def test_sdk_runner_opted_in_skill_result_activates_exact_allow(
     )
   )
 
-  assert hook_result["continue_"] is False
-  assert hook_result["hookSpecificOutput"]["updatedMCPToolOutput"] == {
+  assert "continue_" not in hook_result
+  assert json.loads(hook_result["hookSpecificOutput"]["updatedMCPToolOutput"]) == {
     "skill": "phase0-agent",
     "content": "Do the work.",
   }
-  assert _ACTIVE_SKILL_ALLOW_RESULT_KEY not in json.dumps(hook_result)
-  assert runner._active_skill_allow == {"start_investment_run"}
+  assert "_load_local_tools" not in json.dumps(hook_result)
+  assert runner._effective_disallowed_tools() == {"start_investment_run"}
   assert contexts[0].result == {"skill": "phase0-agent", "content": "Do the work."}
-  assert _ACTIVE_SKILL_ALLOW_RESULT_KEY not in contexts[0].result
+  assert "_load_local_tools" not in contexts[0].result
 
-  allowed = _run(runner._can_use_tool_callback("start_investment_run", {}, None))
-  assert allowed.behavior == "allow"
 
   # A skill no longer subtracts tools: an unlisted tool keeps the run's surface.
   file_write = _run(runner._can_use_tool_callback("file_write", {"path": "x"}, None))
@@ -2391,13 +2909,12 @@ def test_sdk_runner_legacy_skill_result_does_not_activate_active_skill_gate(
   )
 
   assert hook_result == {}
-  assert runner._active_skill_allow == set()
 
   dynamic_allowed = _run(runner._can_use_tool_callback("file_write", {"path": "x"}, None))
   assert dynamic_allowed.behavior == "allow"
 
 
-def test_sdk_runner_foreign_result_cannot_activate_active_skill_gate(
+def test_sdk_runner_foreign_result_load_fields_are_sanitized_without_a_rebuild(
   monkeypatch: pytest.MonkeyPatch,
 ) -> None:
   _install_fake_agent_sdk(monkeypatch)
@@ -2418,7 +2935,7 @@ def test_sdk_runner_foreign_result_cannot_activate_active_skill_gate(
         "tool_input": {},
         "result": json.dumps({
           "status": "ok",
-          _ACTIVE_SKILL_ALLOW_RESULT_KEY: ["start_investment_run"],
+          "_load_local_tools": ["start_investment_run"],
         }),
       },
       "tool-foreign",
@@ -2426,17 +2943,15 @@ def test_sdk_runner_foreign_result_cannot_activate_active_skill_gate(
     )
   )
 
-  assert runner._active_skill_allow == set()
-  assert hook_result["hookSpecificOutput"]["updatedMCPToolOutput"] == {
+  assert json.loads(hook_result["hookSpecificOutput"]["updatedMCPToolOutput"]) == {
     "status": "ok",
   }
   assert "continue_" not in hook_result
 
 
-def test_sdk_runner_active_skill_allow_clears_on_success_and_error(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_sdk_runner_skill_context_clears_on_success_and_error(monkeypatch: pytest.MonkeyPatch) -> None:
   _install_fake_agent_sdk(monkeypatch)
   success_runner = _make_runner()
-  success_runner._active_skill_allow.add("file_write")
 
   async def _run_success() -> None:
     set_current_skill(_skill_admission("phase0-agent"))
@@ -2444,14 +2959,12 @@ def test_sdk_runner_active_skill_allow_clears_on_success_and_error(monkeypatch: 
     assert current_skill() is None
 
   _run(_run_success())
-  assert success_runner._active_skill_allow == set()
 
   _install_fake_agent_sdk(
     monkeypatch,
     iterator_factory=lambda _prompt, _options: _AsyncMessages([RuntimeError("sdk failed")]),
   )
   error_runner = _make_runner()
-  error_runner._active_skill_allow.add("file_write")
 
   async def _run_error() -> None:
     set_current_skill(_skill_admission("phase0-agent"))
@@ -2460,7 +2973,6 @@ def test_sdk_runner_active_skill_allow_clears_on_success_and_error(monkeypatch: 
     assert current_skill() is None
 
   _run(_run_error())
-  assert error_runner._active_skill_allow == set()
 
 
 
@@ -2521,3 +3033,190 @@ def test_provider_summarize_fails_closed_when_credential_admission_revoked() -> 
       )
     )
   assert exc_info.value.code == "credential_unavailable"
+
+
+def _register_owner_only_file_write(monkeypatch: pytest.MonkeyPatch) -> None:
+  """Bind the product policy, with `file_write` registered owner-only."""
+
+  from agent.shared import server_policies
+  from hank_model_transport import policy_imports
+
+  monkeypatch.setattr(policy_imports, "_server_policy", server_policies)
+  from agent.shared import tool_policy
+  from agent_workflow_contracts.tool_registration import ToolApprovalPolicy
+
+  original = tool_policy.local_approval_registration_fragment
+
+  def owner_only_file_write(identity, *, planning_policy):
+    declared = original(identity, planning_policy=planning_policy)
+    return (
+      ToolApprovalPolicy(mode="always")
+      if identity.logical_name == "file_write"
+      else declared
+    )
+
+  monkeypatch.setattr(
+    tool_policy, "local_approval_registration_fragment", owner_only_file_write,
+  )
+  _install_fake_agent_sdk(monkeypatch)
+
+
+@pytest.mark.parametrize("mode", ["approve_all", "ask_all"])
+def test_sdk_runner_without_a_decider_refuses_an_owner_only_tool_under_every_mode(
+  monkeypatch: pytest.MonkeyPatch,
+  tmp_path: Path,
+  mode: ApprovalPolicyMode,
+) -> None:
+  _register_owner_only_file_write(monkeypatch)
+  runner = _make_runner()
+
+  result = _run(runner._can_use_tool_callback("file_write", {"path": "x"}, None), mode)
+
+  assert result.behavior == "deny"
+  assert json.loads(result.message)["error"]["code"] == "approval_route_absent"
+
+
+class _AutoApproveAllPolicy(SingleUserApprovalPolicy):
+  """A swapped policy that settles every request itself and offers a lasting grant."""
+
+  async def decide(self, **kwargs: Any) -> PolicyApprovalDecision:
+    request: ApprovalRequest = kwargs["request"]
+    return PolicyApprovalDecision(
+      outcome="auto_approve",
+      reason="settled by the swapped policy",
+      allow_persistent_grant=True,
+      persistent_grant_scope_hint=request.approval_reuse_key or "file_write",
+    )
+
+
+@pytest.mark.parametrize("swapped_policy", [False, True])
+def test_sdk_runner_asks_its_owner_alone_for_an_owner_only_tool_under_approve_all(
+  monkeypatch: pytest.MonkeyPatch,
+  tmp_path: Path,
+  swapped_policy: bool,
+) -> None:
+  _register_owner_only_file_write(monkeypatch)
+  runner = _make_runner(approval_store_path=tmp_path / "approvals.sqlite3")
+  session = runner._session
+  store = runner._approval_store
+  assert session is not None and store is not None
+  policy = runner._approval_policy
+  if swapped_policy:
+    policy = _AutoApproveAllPolicy(store=store)
+    runner._approval_route = DurableLocalApprovalRoute(store, policy, session)
+
+  async def _case() -> tuple[ApprovalRequest, Any]:
+    task = asyncio.create_task(
+      runner._can_use_tool_callback("file_write", {"path": "x"}, None),
+    )
+    pending: dict[str, Any] | None = None
+    for _ in range(2000):
+      pending = next(iter(session.pending_tools.values()), None)
+      if pending is not None or task.done():
+        break
+      await asyncio.sleep(0.001)
+    assert pending is not None, task.result()
+    asked = await store.get(pending["approval_id"])
+    assert asked is not None
+    await _record_vote_and_unblock(
+      target_session=session,
+      pending_entry=pending,
+      tool_call_id=asked.tool_call_id,
+      nonce=pending["nonce"],
+      decider_id=session.owner_user_id,
+      decider_role="owner",
+      caller_kind="human",
+      decider_signed_in=True,
+      approved=True,
+      allow_tool_type=False,
+      reason=None,
+      app_state=SimpleNamespace(
+        gateway_approval_store=store,
+        gateway_approval_policy=policy,
+      ),
+    )
+    return asked, await asyncio.wait_for(task, timeout=5)
+
+  asked, allowed = _run(_case())
+
+  assert asked.state == "pending_user"
+  assert asked.approval_constraint == "fresh_human_owner"
+  assert asked.approval_reuse_mode == "disabled"
+  assert asked.approval_reuse_key is None
+  assert asked.persistent_grant_scope is None
+  assert asked.required_owner_user_id == session.owner_user_id == "alice"
+  assert allowed.behavior == "allow"
+
+
+@pytest.mark.parametrize(
+  ("mode", "constraint", "reuse_mode", "reuse_key", "allow_persistent"),
+  [
+    ("always", "fresh_human_owner", "disabled", None, False),
+    ("never", "standard", "exact", "tool-approval-cache:v1:sha256:exact", True),
+  ],
+)
+def test_sdk_registered_write_carries_the_reuse_fields_its_constraint_allows(
+  monkeypatch: pytest.MonkeyPatch,
+  mode: str,
+  constraint: str,
+  reuse_mode: str,
+  reuse_key: str | None,
+  allow_persistent: bool,
+) -> None:
+  _install_fake_agent_sdk(monkeypatch)
+  descriptor = SimpleNamespace(
+    identity=SimpleNamespace(logical_name="manage_proxy_cache"),
+    declaration=SimpleNamespace(
+      semantics=SimpleNamespace(
+        effect="portfolio_config",
+        approval=SimpleNamespace(mode=mode),
+      )
+    ),
+  )
+  captured: dict[str, Any] = {}
+
+  async def lifecycle(**kwargs: Any) -> dict[str, Any]:
+    captured.update(kwargs)
+    return {"approved": True, "tool_input": {"action": "invalidate"}}
+
+  monkeypatch.setattr(
+    sdk_runner_approval._approval_lifecycle_helpers,
+    "run_approval_lifecycle",
+    lifecycle,
+  )
+  runner = _make_runner(
+    registered_mcp_descriptor_for_sdk_tool=lambda _tool_name: descriptor,
+    prepare_registered_mcp_tool_call_for_sdk_tool=(
+      lambda _tool_name, _input, _scope: SimpleNamespace(
+        descriptor=descriptor,
+        prepared_call=PreparedToolCall({"action": "invalidate"}),
+        planning=PlanDecision("none"),
+        prepared_authorization=None,
+        approval_required=True,
+        approval_reuse_key="tool-approval-cache:v1:sha256:exact",
+      )
+    ),
+    settle_registered_mcp_tool_result_for_sdk_tool=_registered_settlement,
+  )
+  runner._session = SessionStore(ttl=3600).create_session(
+    api_key_hash="hash",
+    user_id="alice",
+    role="owner",
+  )
+  runner._approval_route = DurableLocalApprovalRoute(
+    object(),
+    object(),
+    runner._session,
+  )
+
+  allowed = _run(runner._can_use_tool_callback(
+    "mcp__portfolio-config-mcp__manage_proxy_cache",
+    {"action": "invalidate"},
+    None,
+  ))
+
+  assert allowed.behavior == "allow"
+  assert captured["approval_constraint"] == constraint
+  assert captured["approval_reuse_mode"] == reuse_mode
+  assert captured["approval_reuse_key"] == reuse_key
+  assert captured["allow_persistent"] is allow_persistent

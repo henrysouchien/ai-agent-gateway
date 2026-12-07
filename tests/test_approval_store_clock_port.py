@@ -233,6 +233,7 @@ def test_executable_binding_expiry_uses_clock(tmp_path: Path, delta: int) -> Non
     }
     await store.record_executable_binding(**binding)
     await store.link_root_turn_executable_binding(
+      approval_id=original.approval_id,
       job_id="job-clock", turn_id="turn-clock", tool_call_id=original.tool_call_id,
       nonce="nonce-clock", tenant_storage_id="owner",
     )
@@ -245,6 +246,7 @@ def test_executable_binding_expiry_uses_clock(tmp_path: Path, delta: int) -> Non
     assert await store.park_executable_binding(**{
       **binding, "approval_id": successor.approval_id, "nonce": "nonce-successor",
       "policy_generation_ref": new.generation_ref,
+      "supersedes_approval_id": original.approval_id,
     }) == "nonce-successor"
     expired = await store.get(original.approval_id)
     assert expired is not None and expired.state == "expired"

@@ -497,7 +497,7 @@ def test_connect_passes_filtered_env_to_stdio_server_parameters(monkeypatch) -> 
   _run(manager._close_contexts(state.exit_contexts))
 
 
-_INVESTMENT_DESK_SERVERS = ("idea-workbench-mcp", "macro-mcp", "positioning-mcp")
+_INVESTMENT_DESK_SERVERS = ("idea-workbench-mcp", "macro-mcp", "options-mcp", "positioning-mcp")
 
 
 def _local_template_child_env(server_name: str, deployment_environ: dict[str, str]) -> dict[str, str]:

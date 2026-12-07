@@ -9,7 +9,8 @@ import pytest
 
 from agent_gateway.runtime_tunnel import (
   MAX_FRAME_CHARS, MAX_FRAMES_PER_SECOND, RESP_MAX_BODY_BYTES,
-  TunnelEndpoint, TunnelFrameError, TunnelRequest, TunnelResponse,
+  TunnelClosed, TunnelEndpoint, TunnelFrameError, TunnelNotSent, TunnelRequest, TunnelResponse,
+  attach_hello_frame, attach_proof_frame, parse_attach_hello, parse_attach_proof,
 )
 
 def test_large_bodies_and_many_chunks_cross_within_frame_limits() -> None:
@@ -341,4 +342,90 @@ def test_exact_frames_still_decode_and_unknown_frame_kinds_stay_ignored() -> Non
       await endpoint.feed(_frame(t="resp", id=404, status=200, headers=[], b64=""))
     finally:
       endpoint.close()
+  asyncio.run(scenario())
+
+
+_HEX = "ab" * 32
+
+
+def test_attach_frames_round_trip_and_accept_bytes() -> None:
+  assert parse_attach_hello(attach_hello_frame(_HEX)) == _HEX
+  assert parse_attach_hello(attach_hello_frame(None)) is None
+  assert parse_attach_proof(attach_proof_frame(_HEX)) == _HEX
+  assert parse_attach_hello(attach_hello_frame(_HEX).encode()) == _HEX
+  assert parse_attach_proof(attach_proof_frame(_HEX).encode()) == _HEX
+
+
+@pytest.mark.parametrize("text", [
+  "not json", "[]", "null", '"x"',
+  json.dumps({"attach_hello": 2, "nonce": None}),
+  json.dumps({"attach_hello": True, "nonce": None}),
+  json.dumps({"attach_hello": 1}),
+  json.dumps({"nonce": None}),
+  json.dumps({"attach_hello": 1, "nonce": None, "extra": 1}),
+  json.dumps({"attach_hello": 1, "nonce": "ab" * 31}),
+  json.dumps({"attach_hello": 1, "nonce": "AB" * 32}),
+  json.dumps({"attach_hello": 1, "nonce": "zz" * 32}),
+  json.dumps({"attach_hello": 1, "nonce": 5}),
+  json.dumps({"attach_proof": 1, "proof": _HEX}),
+])
+def test_malformed_attach_hello_is_refused(text: str) -> None:
+  with pytest.raises(TunnelFrameError):
+    parse_attach_hello(text)
+
+
+@pytest.mark.parametrize("text", [
+  "not json", "[]", "null",
+  json.dumps({"attach_proof": 2, "proof": _HEX}),
+  json.dumps({"attach_proof": 1}),
+  json.dumps({"proof": _HEX}),
+  json.dumps({"attach_proof": 1, "proof": _HEX, "extra": 1}),
+  json.dumps({"attach_proof": 1, "proof": None}),
+  json.dumps({"attach_proof": 1, "proof": "ab" * 31}),
+  json.dumps({"attach_proof": 1, "proof": "AB" * 32}),
+  json.dumps({"attach_proof": 1, "proof": "zz" * 32}),
+  json.dumps({"attach_hello": 1, "nonce": _HEX}),
+])
+def test_malformed_attach_proof_is_refused(text: str) -> None:
+  with pytest.raises(TunnelFrameError):
+    parse_attach_proof(text)
+
+
+def test_a_request_on_a_closed_tunnel_is_refused_as_not_sent_and_writes_nothing() -> None:
+  async def scenario() -> None:
+    written: list[str] = []
+
+    async def send(text: str) -> None:
+      written.append(text)
+
+    async def handler(request: TunnelRequest) -> TunnelResponse:
+      raise AssertionError("never reached")
+
+    endpoint = TunnelEndpoint(send=send, handler=handler, odd_ids=False)
+    endpoint.close()
+    with pytest.raises(TunnelNotSent) as refused:
+      await endpoint.request("POST", "/api/ibkr/execute", [], b"{}")
+    # Still a TunnelClosed, for every caller that catches the socket's end.
+    assert isinstance(refused.value, TunnelClosed)
+    assert written == []
+
+  asyncio.run(scenario())
+
+
+def test_closing_with_a_not_sent_reason_fails_an_in_flight_request_as_plain_closed() -> None:
+  async def scenario() -> None:
+    sent: list[str] = []
+
+    async def send(text: str) -> None:
+      sent.append(text)
+
+    endpoint = TunnelEndpoint(send=send, handler=None, odd_ids=False)
+    request = asyncio.ensure_future(endpoint.request("POST", "/api/ibkr/execute", [], b"{}"))
+    while not sent:
+      await asyncio.sleep(0)
+    endpoint.close(TunnelNotSent("reason reused"))
+    with pytest.raises(TunnelClosed, match="reason reused") as failed:
+      await request
+    assert not isinstance(failed.value, TunnelNotSent)
+
   asyncio.run(scenario())

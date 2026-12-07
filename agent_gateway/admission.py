@@ -19,6 +19,8 @@ their original grant and lineage without applying a fresh-spawn bound.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+
 import logging
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
@@ -32,6 +34,7 @@ from agent_workflow_contracts.models import (
   AdmittedLineage,
   AdmittedResearchBinding,
   AdmittedTenant,
+  DeclaredToolNotHeld,
   SelectionPresetLayer,
   SelectionPresetProvenance,
   SelectionProvenance,
@@ -56,10 +59,11 @@ from .approval_route import (
 )
 from .child_environment import AUTONOMOUS_CHILD_ENVIRONMENT, CHILD_ENVIRONMENT_ALLOWLISTS
 from .containment_settings import ContainmentSettings
-from hank_model_transport.policy_imports import require_inherited_role, role_denied_tools_for_session
+from hank_model_transport.policy_imports import require_inherited_role
 from .role_validation import require_exact_role
 from .session import session_owner_user_id
 from .sub_agent_helpers import RUN_AGENT_TOOL_NAME
+from .tool_availability import SkillDeclaration, ToolAnswer, ToolRulesDocument, tool_answer_record
 from .approval_store import SQLiteApprovalStore
 from hank_model_transport.providers.anthropic_oauth import is_anthropic_generation_ref
 
@@ -101,6 +105,8 @@ class SpawnRequest:
   role: str | None = None
   # A published preset name that starts a new subtree scope (design §6.4).
   model_preset: str | None = None
+  # Context names this spawn already holds (batch producer handles, portfolio).
+  supplied_context_keys: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -136,8 +142,11 @@ class ParentContext:
 
   The root is minted from the turn's session by :func:`root_context`; at the
   root ``children`` and ``tool_ids`` are ``None``: the session may start any
-  operation its catalog resolves, and its tool surface is everything it does
-  not withhold.
+  operation its catalog resolves. What a child of the root has is the
+  tool-availability owner's answer, bounded by the user's settings and the
+  authority view. ``tool_answer`` is this context's own answer when it was
+  admitted in this process: a child's owner question takes it as its
+  ``parent_answer``.
   """
 
   tenant: AdmittedTenant | None
@@ -153,6 +162,7 @@ class ParentContext:
   selection_snapshot: SelectionSnapshot | None = None
   # Provenance of this context's own bind; descendants inherit its preset.
   selection_provenance: SelectionProvenance | None = None
+  tool_answer: ToolAnswer | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -255,6 +265,7 @@ class RootParkStore(Protocol):
   async def link_root_turn_executable_binding(
     self,
     *,
+    approval_id: str,
     job_id: str,
     turn_id: str,
     tool_call_id: str,
@@ -267,6 +278,7 @@ async def link_root_park(
   store: RootParkStore,
   admission: RootTurnAdmission,
   *,
+  approval_id: str,
   tool_call_id: str,
   nonce: str,
 ) -> None:
@@ -275,6 +287,7 @@ async def link_root_park(
   if admission.job_id is None or admission.tenant is None:
     return
   await store.link_root_turn_executable_binding(
+    approval_id=approval_id,
     job_id=admission.job_id,
     turn_id=admission.turn_id,
     tool_call_id=tool_call_id,
@@ -317,10 +330,14 @@ def root_context(
   remaining_usd: float | None = None,
   selection_snapshot: SelectionSnapshot | None = None,
   selection_provenance: SelectionProvenance | None,
+  job_id: str | None = None,
+  tool_answer: ToolAnswer | None = None,
 ) -> ParentContext:
   """Capture a root turn with its owner's provenance; never re-root a child.
 
   Explicit ``None`` records an unavailable original selection source.
+  ``job_id`` names the job this root executes as (a job-launched run, or the
+  job an approval continuation parked under); ``None`` roots the session's own.
   """
 
   admitted: ParentContext | None = getattr(session, "admitted_job_context", None)
@@ -338,7 +355,7 @@ def root_context(
   )
   context = root_context_from_identity(
     tenant=tenant,
-    job_id=getattr(session, "session_id", None),
+    job_id=getattr(session, "session_id", None) if job_id is None else job_id,
     tool_ids=None,
     withheld_tools=withheld_tools,
     research_binding=AdmittedResearchBinding(
@@ -349,6 +366,7 @@ def root_context(
     remaining_usd=remaining_usd,
     selection_snapshot=selection_snapshot,
     selection_provenance=selection_provenance,
+    tool_answer=tool_answer,
   )
   if session is not None:
     capture_job_context(session, context)
@@ -366,6 +384,7 @@ def root_context_from_identity(
   remaining_usd: float | None = None,
   selection_snapshot: SelectionSnapshot | None = None,
   selection_provenance: SelectionProvenance | None,
+  tool_answer: ToolAnswer | None = None,
 ) -> ParentContext:
   """Mint from an authenticated edge's identity, live roster and control owner.
 
@@ -388,6 +407,7 @@ def root_context_from_identity(
     approval_route=approval_route,
     selection_snapshot=selection_snapshot,
     selection_provenance=selection_provenance,
+    tool_answer=tool_answer,
   )
 
 
@@ -410,12 +430,17 @@ def current_parent_context(session: Any) -> ParentContext:
 class OperationRegistration:
   """The operation catalog's facts for one resolved operation.
 
-  ``route_ceiling`` is the operation's exact declared tool ceiling (canonical
-  route ids; the caller projects them onto live dispatcher names).
-  ``operation_routes`` are the routes the operation brings itself (its private
-  MCP routes and artifact doors): they may extend the parent's visible surface,
-  but remain narrowed by its withheld set. ``route_tool_names`` maps a canonical
-  route id to the tool name the role policy reads; an absent id is its own name.
+  ``route_ceiling`` is what the child may be granted (canonical route ids; the
+  caller projects them onto live dispatcher names): the tool-availability
+  owner's *available* set when ``tool_answer`` is given, else the operation's
+  declared ceiling. ``operation_routes`` are the routes the operation brings
+  itself (its private MCP routes and artifact doors): they may extend the
+  parent's visible surface, but remain narrowed by its withheld set.
+  ``route_tool_names`` maps a canonical route id to the tool name the parent's
+  withheld set reads; an absent id is its own name. ``declared_tool_ids`` are
+  the ids of ``route_ceiling`` the operation declares: a declared one with no
+  live route is named on the wire. ``on_demand`` are the granted tools the
+  child has on demand, in the grant's id form; its tools array is the rest.
   ``role`` and ``effort`` are the operation's declared model role and exact
   effort (``AgentOperationSnapshot``); a spawn's own value wins, and an absent
   one leaves the authority's slot default in force.
@@ -429,6 +454,73 @@ class OperationRegistration:
   children: tuple[str, ...] = ()
   role: str | None = None
   effort: str | None = None
+  # Declared tools the child does not get, each with the layer or owner that
+  # withheld it. ``admit`` copies them onto the wire so the run record has them.
+  declared_tools_not_held: tuple[DeclaredToolNotHeld, ...] = ()
+  declared_tool_ids: frozenset[str] = frozenset()
+  on_demand: frozenset[str] = frozenset()
+  # The owner's answer ``route_ceiling`` was read from. Present: the answer
+  # already bounds the child by its parent's answer (or, at a root, by the
+  # user's settings and the authority view), so ``admit`` does not read
+  # ``parent.tool_ids`` again. The answer rides the admitted context as the
+  # run's admission record; it is not on the signed wire.
+  tool_answer: ToolAnswer | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ToolQuestion:
+  """What an admission or a run's start asks the tool-availability owner, in the gateway's facts.
+
+  The package cannot read the product's defaults, registration or authority,
+  so a ``ToolAnswerer`` the product supplies builds the owner's inputs from
+  these facts and calls ``answer_tools``. Tool ids are canonical
+  (``mcp__<server>__<tool>`` for an MCP tool). ``skills`` are the skills in
+  play, each with what it declares (none for an unattended run, one for a
+  child operation or a direct skill, several for a pack). ``placement_servers``
+  are the MCP servers with a live route for this run; ``local_routes`` the
+  local tools it has a route for. ``authority_session`` is the session (or
+  the launch's subject facts) the authority view is built from.
+  ``parent_answer`` is the parent's own answer: ``None`` at a root, whose bound
+  is the user's settings (``user_rules``) and the authority view.
+  """
+
+  run_kind: Literal["skill_run", "unattended_run", "operation_child"]
+  agent_type: str
+  authority_session: Any
+  tenant: str | None
+  skills: tuple[SkillDeclaration, ...] = ()
+  placement_servers: frozenset[str] = frozenset()
+  local_routes: frozenset[str] = frozenset()
+  parent_answer: ToolAnswer | None = None
+  user_rules: ToolRulesDocument | None = None
+  launch_rules: ToolRulesDocument | None = None
+  # The launch's jobs-store identity, never ParentContext.job_id's session fallback.
+  job_id: str | None = None
+
+
+ToolAnswerer = Callable[[ToolQuestion], ToolAnswer]
+"""The product's answer for one child admission (``agent.autonomous.launch_admission``)."""
+
+
+class ToolAnswererRequired(ValueError):
+  """An operation-enabled entry has no application tool authority."""
+
+  def __init__(self) -> None:
+    super().__init__(
+      "run_agent construction requires a ToolAnswerer; supply tool_answerer= "
+      "with your application's callable from ToolQuestion to ToolAnswer "
+      "(built with answer_tools, ProductDefaults and AuthorityView)."
+    )
+
+
+class AgentTypeRequired(ValueError):
+  """An operation-enabled entry has no explicit agent type."""
+
+  def __init__(self) -> None:
+    super().__init__(
+      "run_agent construction requires an explicit agent type; "
+      "supply agent_type= with the name used by your tool-availability defaults."
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -452,12 +544,15 @@ class AdmittedChildIdentity:
 
 @dataclass(frozen=True, slots=True)
 class AdmissionOwners:
-  """The owner objects ``admit`` reads; nothing here is written."""
+  """The owner objects ``admit`` reads; nothing here is written.
+
+  No session is read here: what a session may use at all is the authority
+  view, an input to the tool-availability owner's answer the operation
+  registration carries, and the child's dispatcher enforces it at the call.
+  """
 
   operation: OperationRegistration
   capability_execution_resolver: CapabilityExecutionResolver
-  # The parent session the role policy reads; ``None`` outside a gateway turn.
-  session: Any | None
   # The route registry: whether a declared route id has a registered route.
   route_registered: Callable[[str], bool]
   resolve_tool_authority: Callable[
@@ -472,8 +567,6 @@ class AdmissionOwners:
   # The launch edge's user facts for an autonomous child (``None``: the child
   # runs inside its parent's session identity).
   identity: AdmittedChildIdentity | None = None
-  # The run's profile name, so the role policy scopes denials to it.
-  profile_name: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -510,12 +603,59 @@ _AuthorityT = TypeVar("_AuthorityT", ResolvedAuthority, AdmittedTask)
 
 @dataclass(frozen=True, slots=True)
 class AdmittedContext(Generic[_AuthorityT]):
-  """Wire facts plus the exact fresh or durable authority execution consumes."""
+  """Wire facts plus the exact fresh or durable authority execution consumes.
+
+  ``tool_answer`` is the tool-availability owner's answer the grant was read
+  from: the run's admission record (what it was shown, what it has on demand,
+  and every tool asked for and not given, with its reason). It is not signed.
+  """
 
   wire: AdmittedContextWire
   tool_authority: _AuthorityT
   approval_route: ApprovalRoute[object, object]
   identity: AdmittedChildIdentity | None = None
+  tool_answer: ToolAnswer | None = None
+
+
+_NOT_HERE_OWNER: Mapping[str, str] = MappingProxyType({
+  "surface": "surface",
+  "posture": "containment",
+  "placement": "placement",
+  "prerequisite": "prerequisite",
+  "parent": "parent",
+  "authority": "authority",
+  "unregistered": "registration",
+  "unknown_group": "settings",
+})
+
+
+def declared_not_here_entries(
+  answer: ToolAnswer | None,
+  declared: frozenset[str],
+) -> tuple[DeclaredToolNotHeld, ...]:
+  """The declared tools an answer did not give, each with its layer or owner.
+
+  ``denied_by`` names the layer that switched a tool off (``settings.product``,
+  ``settings.user``, ``settings.launch``) or the owner of the fact or rule that
+  withheld it; ``code`` is the answer's reason.
+  """
+
+  if answer is None:
+    return ()
+  return tuple(
+    DeclaredToolNotHeld(
+      tool=entry.tool,
+      denied_by=(
+        f"settings.{entry.layer or 'product'}"
+        if entry.reason == "setting"
+        else _NOT_HERE_OWNER.get(entry.reason, entry.reason)
+      ),
+      code=entry.reason,
+      reason=entry.detail[:512],
+    )
+    for entry in answer.not_here
+    if entry.tool in declared
+  )
 
 
 def context_for_child(
@@ -543,6 +683,7 @@ def context_for_child(
       else None
     ),
     selection_provenance=wire.selection_provenance,
+    tool_answer=admitted.tool_answer,
   )
 
 
@@ -659,10 +800,14 @@ def _admit_spawn(
 
   registration = owners.operation
   if parent.children is not None and request.operation not in parent.children:
+    allowed = ", ".join(sorted(parent.children)) if parent.children else "(none)"
     return Refusal(
       reason="grant_exceeds_parent",
       owner="admission tool_grant",
-      detail=f"operation {request.operation!r} is not among the parent's children",
+      detail=(
+        f"operation {request.operation!r} is not among the parent's children "
+        f"(allowed: {allowed})"
+      ),
     )
   ungranted_handles = sorted(
     set(request.handles) - parent.handle_grants - owners.outputs
@@ -719,6 +864,11 @@ def _admit_spawn(
         requested_binding.ticker
         if requested_binding.ticker is not None
         else parent_binding.ticker
+      ),
+      binding_scope=(
+        requested_binding.binding_scope
+        if requested_binding.binding_scope is not None
+        else parent_binding.binding_scope
       ),
     )
 
@@ -789,33 +939,59 @@ def _admit_spawn(
     )
 
   children = registration.children
-  role_denied = role_denied_tools_for_session(
-    owners.session,
-    role=parent.tenant.role if parent.tenant is not None else "invite",
-    profile_name=owners.profile_name,
+  # The owner's answer bounds the child by its parent's answer, or at a root
+  # (no parent tool ids) by the user's settings and the authority view (TA9).
+  # A parent whose answer is not in hand (a continued parent) is still read
+  # by its tool ids here.
+  owner_answered = registration.tool_answer is not None
+  owner_bounded = owner_answered and (
+    parent.tool_ids is None or parent.tool_answer is not None
   )
   granted: list[str] = []
+  unrouted: list[str] = []
+  not_held = list(registration.declared_tools_not_held)
   for tool_id in sorted(registration.route_ceiling):
+    # An entry the owner does not answer names only declared routes.
+    declared = not owner_answered or tool_id in registration.declared_tool_ids
     if not owners.route_registered(tool_id):
+      if not declared:
+        unrouted.append(tool_id)
+        continue
       log.warning(
         "route_unregistered: %s declares %s, which has no live route; "
         "admitted without it",
         registration.name,
         tool_id,
       )
+      if owner_answered:
+        not_held.append(DeclaredToolNotHeld(
+          tool=tool_id,
+          denied_by="placement",
+          code="route_unregistered",
+          reason="no live route to it at admission",
+        ))
       continue
     policy_name = registration.route_tool_names.get(tool_id, tool_id)
+    # An entry the owner does not answer still reads "no parent tool ids" as
+    # "the parent holds everything it does not withhold".
     parent_holds = (
-      tool_id in registration.operation_routes
+      owner_bounded
+      or tool_id in registration.operation_routes
       or parent.tool_ids is None
       or tool_id in parent.tool_ids
     )
-    if (
-      not parent_holds
-      or tool_id in parent.withheld
-      or policy_name in parent.withheld
-      or policy_name in role_denied
-    ):
+    withheld = tool_id in parent.withheld or policy_name in parent.withheld
+    if not parent_holds or withheld:
+      if declared and owner_answered:
+        not_held.append(DeclaredToolNotHeld(
+          tool=tool_id,
+          denied_by="parent",
+          code="withheld_by_parent" if withheld else "not_held_by_parent",
+          reason=(
+            "the parent withholds it" if withheld
+            else "the parent does not hold it"
+          ),
+        ))
       continue
     if tool_id == RUN_AGENT_TOOL_NAME and (
       not children
@@ -824,10 +1000,19 @@ def _admit_spawn(
       continue
     granted.append(tool_id)
 
+  if unrouted:
+    log.info(
+      "route_unregistered: %s has %d available tool(s) with no live route, "
+      "not granted: %s",
+      registration.name,
+      len(unrouted),
+      ", ".join(unrouted),
+    )
   tool_authority = owners.resolve_tool_authority(frozenset(granted))
   if isinstance(tool_authority, OperationUnavailable):
     return tool_authority
 
+  grant_ids = tuple(entry.tool_id for entry in tool_authority.grant.tools)
   approval_route = child_approval_route(parent.approval_route)
   context = AdmittedContextWire(
     tenant=parent.tenant,
@@ -841,8 +1026,12 @@ def _admit_spawn(
     selection_provenance=selection_provenance,
     selection_lane=selection_lane,
     children=children,
-    tool_grant=tuple(entry.tool_id for entry in tool_authority.grant.tools),
+    tool_grant=grant_ids,
+    on_demand_tool_ids=tuple(
+      tool_id for tool_id in grant_ids if tool_id in registration.on_demand
+    ),
     withheld_tools=tuple(sorted(parent.withheld)),
+    declared_tools_not_held=tuple(sorted(not_held, key=lambda entry: entry.tool)),
     budget_share=parent.remaining_usd,
     env_projection=env_projection,
     approval_route=_approval_route_name(approval_route),
@@ -851,11 +1040,15 @@ def _admit_spawn(
     lineage=AdmittedLineage(parent_job_id=parent.job_id, depth=child_depth),
   )
   log.info(
-    "admitted %s: %s",
+    "admitted %s: %s; tool answer: %s",
     registration.name,
     context.model_dump_json(),
+    tool_answer_record(registration.tool_answer) if registration.tool_answer is not None else None,
   )
-  return AdmittedContext(context, tool_authority, approval_route, identity)
+  return AdmittedContext(
+    context, tool_authority, approval_route, identity,
+    tool_answer=registration.tool_answer,
+  )
 
 
 def _admit_continuation(
@@ -1069,6 +1262,49 @@ def _environment_projection(
   return tuple(projection)
 
 
+_TEAM_WRITE_TOOL_PREFIXES: dict[str, tuple[str, ...]] = {
+  "fms_staging": ("fms_stage_", "fms_draft_", "fms_mutate_working_"),
+  "fms_commit": ("fms_", "model_persist_", "model_commit_"),
+  "thesis_write": ("thesis_write", "thesis_update", "research_file_write", "update_thesis"),
+  "excel_write": ("excel_write", "excel_set_", "workbook_write"),
+}
+_ALL_TEAM_WRITE_PREFIXES: tuple[str, ...] = tuple(
+  prefix for prefixes in _TEAM_WRITE_TOOL_PREFIXES.values() for prefix in prefixes
+)
+_TEAM_MONEY_BOUNDARY_PREFIXES: tuple[str, ...] = (
+  "execute_trade",
+  "place_order",
+  "cancel_order",
+  "submit_order",
+)
+
+
+def narrow_tools_for_write_scope(
+  candidate_tools: Iterable[str],
+  *,
+  write_scope: str,
+  mode: str,
+) -> tuple[str, ...]:
+  """Intersect a team member's candidate tools with its admitted write_scope (TEAM-INV-1/2).
+
+  Never widens ActiveSkillToolAuthority or admits money-boundary tools without ApprovalPark.
+  """
+  allowed_write_prefixes: tuple[str, ...] = ()
+  if mode != "analyst_readonly" and write_scope != "none":
+    allowed_write_prefixes = _TEAM_WRITE_TOOL_PREFIXES.get(write_scope, ())
+  admitted: list[str] = []
+  for tool in candidate_tools:
+    if any(tool.startswith(p) for p in _TEAM_MONEY_BOUNDARY_PREFIXES):
+      continue
+    is_write_tool = any(tool.startswith(p) for p in _ALL_TEAM_WRITE_PREFIXES)
+    if is_write_tool:
+      if allowed_write_prefixes and any(tool.startswith(p) for p in allowed_write_prefixes):
+        admitted.append(tool)
+      continue
+    admitted.append(tool)
+  return tuple(dict.fromkeys(admitted))
+
+
 __all__ = [
   "AdmittedChildIdentity",
   "AdmittedContext",
@@ -1084,6 +1320,10 @@ __all__ = [
   "Refusal",
   "RootTurnAdmission",
   "SpawnRequest",
+  "ToolAnswerer",
+  "ToolAnswererRequired",
+  "AgentTypeRequired",
+  "ToolQuestion",
   "admit",
   "admit_root_turn",
   "capture_job_context",
@@ -1091,7 +1331,9 @@ __all__ = [
   "context_for_child",
   "current_parent_context",
   "current_root_turn",
+  "declared_not_here_entries",
   "link_root_park",
+  "narrow_tools_for_write_scope",
   "record_root_turn_admission",
   "root_context",
   "root_context_from_identity",

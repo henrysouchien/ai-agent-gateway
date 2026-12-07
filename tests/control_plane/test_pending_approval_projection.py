@@ -19,9 +19,10 @@ def test_pending_approval_projects_trusted_change_without_agent_judgment() -> No
     expires_at=4_000_000_000,
     user_id="alice",
     pending_tools={
-      "call-1": {
+      "approval-1": {
         "status": "approval_pending",
         "approval_id": "approval-1",
+        "tool_call_id": "call-1",
         "tool_name": "fms_persist_business_model",
         "planned_change": planned_change,
         "resolved_qualifier": "qual-1",

@@ -398,7 +398,10 @@ def test_resume_refuses_in_use_while_the_prior_session_is_answering(
 
     portal = client.portal
     assert portal is not None
-    prior_session.active_turn = portal.call(_start_turn)
+    from agent_gateway.session import SlotReservedOutcome
+    reserve = prior_session.reserve_turn("chat")
+    assert isinstance(reserve, SlotReservedOutcome)
+    prior_session.attach_turn(reserve.claim, portal.call(_start_turn))
     before = _tree(tmp_path)
     response = _post_init(client, resume_session_id=prior["session_id"])
     still_live = store.get_session(prior["session_id"])
@@ -535,7 +538,10 @@ def test_fork_is_not_refused_while_the_source_session_is_answering(
     store = app.state.auth.session_store
     original_session = store.get_session(original["session_id"])
     resolver.outcomes[original["session_id"]] = _log_path(logs_dir, original_session)
-    original_session.active_turn = _answering_turn(client)
+    from agent_gateway.session import SlotReservedOutcome
+    reserve = original_session.reserve_turn("chat")
+    assert isinstance(reserve, SlotReservedOutcome)
+    original_session.attach_turn(reserve.claim, _answering_turn(client))
 
     response = _post_init(client, fork_from_session_id=original["session_id"])
     still_live = store.get_session(original["session_id"])
@@ -592,3 +598,83 @@ def test_fork_refusal_is_the_resume_refusal_and_both_ids_are_rejected(
     "sess_ambiguous",
   ]
   assert live_sessions == ()
+
+
+def test_concurrent_resumes_of_one_log_serialize_across_expiry_hook_wait(
+  tmp_path: Path,
+) -> None:
+  """S1: two concurrent POST /api/chat/init resumes for one conversation log must
+  serialize across prior_session.await_expiry_hooks_done() so two live sessions
+  can never both bind to the same log."""
+  import httpx
+
+  async def _case() -> None:
+    logs_dir = tmp_path / "logs"
+    resolver = _ResumeResolver()
+    app = _make_app(logs_dir, _ReplayProvider([]), resolver)
+    store = app.state.auth.session_store
+
+    hook_entered = asyncio.Event()
+    release_hook = asyncio.Event()
+    hook_calls: list[str] = []
+
+    async def slow_expiry_hook(session) -> None:
+      hook_calls.append(session.session_id)
+      if len(hook_calls) == 1:
+        hook_entered.set()
+        await release_hook.wait()
+
+    store.add_on_expiry(slow_expiry_hook)
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+      init_resp = await client.post(
+        "/api/chat/init",
+        json={"api_key": "test-key", "user_id": "owner-1", "context": {"channel": "excel"}},
+      )
+      assert init_resp.status_code == 200, init_resp.text
+      original_id = init_resp.json()["session_id"]
+      original_session = store.get_session(original_id)
+      assert original_session is not None
+      log_path = _log_path(logs_dir, original_session)
+      log_path.parent.mkdir(parents=True, exist_ok=True)
+      log_path.write_text("", encoding="utf-8")
+      original_session.resume_log_path = log_path
+      resolver.outcomes[original_id] = log_path
+
+      async def do_resume() -> httpx.Response:
+        return await client.post(
+          "/api/chat/init",
+          json={
+            "api_key": "test-key",
+            "user_id": "owner-1",
+            "context": {"channel": "excel"},
+            "resume_session_id": original_id,
+          },
+        )
+
+      first = asyncio.create_task(do_resume())
+      await asyncio.wait_for(hook_entered.wait(), timeout=2.0)
+      second = asyncio.create_task(do_resume())
+      # Let the second request reach the per-log resume lock while the first is
+      # still awaiting prior_session.await_expiry_hooks_done().
+      await asyncio.sleep(0.05)
+      assert not second.done()
+      release_hook.set()
+      resp_1, resp_2 = await asyncio.gather(first, second)
+
+      assert resp_1.status_code == 200, resp_1.text
+      assert resp_2.status_code == 200, resp_2.text
+      id_1 = resp_1.json()["session_id"]
+      id_2 = resp_2.json()["session_id"]
+      assert id_1 != id_2
+      live_bound = [
+        s.session_id
+        for s in store.visible_sessions_snapshot()
+        if s.resume_log_path == log_path
+      ]
+      assert len(live_bound) == 1, f"expected 1 live session on log, got {live_bound}"
+      assert live_bound[0] in {id_1, id_2}
+      assert store._resume_log_locks == {}
+
+  asyncio.run(_case())

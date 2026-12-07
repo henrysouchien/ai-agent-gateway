@@ -51,6 +51,9 @@ from .sub_agent_narrative_result import (
   task_result_from_execution,
 )
 from .sub_agent_skill_state import (
+  declared_context_doors,
+  declared_terminal_doors,
+  latest_declared_door_refusal,
   latest_successful_declared_terminal_tool_result,
   terminal_result_doors,
 )
@@ -61,9 +64,9 @@ from .task_registry import (
   TaskRegistry,
   make_progress_tracker,
 )
-from .tool_result_spill import job_spill_sink
+from .tool_result_spill import SpillSink, job_spill_sink
 from .tool_dispatcher import ToolDispatcher
-from .tool_dispatcher_approval_lifecycle import ApprovalPark
+from .tool_dispatcher_approval_lifecycle import ApprovalPark, approved_call_executor
 
 if TYPE_CHECKING:
   from pathlib import Path
@@ -75,7 +78,6 @@ if TYPE_CHECKING:
   from .mcp_client import McpClientManager
   from hank_model_transport.multi_user.billing import SessionUsageSummary, UsageEvent, _UsageAggregator
   from .runner_state import SubAgentConfig, ToolResultContext
-  from .tool_result_spill import SpillSink
 
 log = logging.getLogger("agent_gateway.runner")
 _MISSING_SUB_AGENT_ID = object()
@@ -84,7 +86,13 @@ _MISSING_SUB_AGENT_ID = object()
 # and session_recap reports them from the parent's log) and its model
 # fallback hops, which the user sees on every path (design §6.5 R9). The
 # parent's append is these events' one delivery.
-_PARENT_LOG_EVENT_TYPES = frozenset({"tool_approval_request", "interceptor_measurement", "model_fallback"})
+_PARENT_LOG_EVENT_TYPES = frozenset({
+  "tool_approval_request",
+  "interceptor_measurement",
+  "model_fallback",
+  "soft_budget_steer",
+  "soft_budget_final",
+})
 
 
 class _ChildActivity:
@@ -332,6 +340,7 @@ class RunnerSubAgentMixin:
     system_prompt: str | None = None,
     dispatcher: ToolDispatcher,
     sub_session: Any | None = None,
+    mcp_activation_fold: McpActivationFold | None = None,
     excluded_tools: Set[str] | None = None,
     call_index: int = 0,
     parent_turn_id: str | None = None,
@@ -339,8 +348,10 @@ class RunnerSubAgentMixin:
     cost_observation_threshold_usd: float | None = None,
     on_sub_event: Optional[Callable[[Dict[str, Any], str], None]] = None,
     skill_run_id: str | None = None,
+    job_id: str | None = None,
     admitted_task: AdmittedTask | None = None,
     bind_job_runner: Callable[[Any], None],
+    turn_budget_override: int | None = None,
   ) -> Tuple[Optional[TaskResult], Optional[Dict[str, Any]]]:
     """Run a focused sub-agent task and return its canonical result.
 
@@ -422,6 +433,18 @@ class RunnerSubAgentMixin:
       dispatcher=dispatcher,
       excluded_tools=excluded_tools,
     )
+    child_containment = self._containment
+    if isinstance(turn_budget_override, int) and turn_budget_override >= 1:
+      from .containment_settings import ContainmentSettings
+      base_settings = dict(self._containment._settings().to_dict())
+      base_budget = base_settings.get("child_soft_turn_budget")
+      clamped_budget = (
+        min(int(base_budget), turn_budget_override)
+        if isinstance(base_budget, int) and not isinstance(base_budget, bool)
+        else turn_budget_override
+      )
+      base_settings["child_soft_turn_budget"] = max(1, clamped_budget)
+      child_containment = ContainmentSettings(**base_settings)
     sub_runner = runner_cls(
       event_log=sub_log,
       dispatcher=dispatcher,
@@ -435,7 +458,9 @@ class RunnerSubAgentMixin:
       capability_execution=capability_execution,
       stream_stall_timeout=self._stream_stall_timeout,
       mcp_client=self._mcp_client,
-      mcp_activation_fold=self._mcp_activation_fold,
+      mcp_activation_fold=(
+        mcp_activation_fold if mcp_activation_fold is not None else self._mcp_activation_fold
+      ),
       excluded_tools=excluded_tools or set(),
       get_tool_definitions=child_get_tool_definitions,
       on_tool_result=self._on_tool_result,
@@ -461,7 +486,7 @@ class RunnerSubAgentMixin:
       tool_call_timeout=self._tool_call_timeout,
       _cost_accumulator=child_cost_accumulator,
       _usage_parent=self._aggregator,
-      containment=self._containment,
+      containment=child_containment,
       result_requirement=result_requirement,
       agent_session_log=self._agent_session_log,
       message_inbox=task_entry.message_inbox if task_entry else None,
@@ -469,12 +494,14 @@ class RunnerSubAgentMixin:
       code_execution_spill_dir_provider=child_spill_sink,
       commercial_usage_producer=getattr(self, "_commercial_usage_producer", None),
       skill_run_id=skill_run_id or self._skill_run_id,
+      job_id=job_id or getattr(self, "_job_id", None),
       workspace_dir=self._workspace_dir,
       batch_id=getattr(self, "_batch_id", None),
       context_surfaces=self._context_surfaces_provider or self._context_surfaces_static,
       terminal_tool_result_ids=set(terminal_result_doors(resolved_admitted_task)),
     )
     _bind_child_cost_stage(sub_runner, attempt=attempt, parent_aggregator=self._aggregator)
+    _bind_child_call_row_reporter(sub_runner, self)
     _bind_child_registry(
       sub_runner,
       parent_registry=self._task_registry,
@@ -491,7 +518,7 @@ class RunnerSubAgentMixin:
     cleanup_warnings: list[str] = []
     user_turn_message = _runner_attr(self, "_user_turn_message", _user_turn_message)
     coro = sub_runner.run(
-      messages=[user_turn_message(task)],
+      messages=[user_turn_message(task, origin="client")],
       system_prompt=system_prompt,
     )
     try:
@@ -556,6 +583,8 @@ class RunnerSubAgentMixin:
       and runtime_exception_detail is None
       and not stalled
     ):
+      if task_entry is not None:
+        setattr(task_entry, "_approval_park", approval_park)
       evidence = collect_sub_agent_result_evidence(sub_log.entries, durable=False)
       return terminal_task_result(
         cast(AdmittedTask, resolved_admitted_task),
@@ -572,6 +601,16 @@ class RunnerSubAgentMixin:
       sub_log.entries,
       declared_terminal_doors=terminal_result_doors(resolved_admitted_task),
     )
+    if (
+      terminal_tool_result is not None
+      and resolved_admitted_task is not None
+      and latest_declared_door_refusal(
+        declared_terminal_doors(resolved_admitted_task)
+        | declared_context_doors(resolved_admitted_task),
+        sub_log.entries,
+      ) is not None
+    ):
+      terminal_tool_result = None
     final_narrative = None
     if (
       terminal_tool_result is None
@@ -608,6 +647,7 @@ class RunnerSubAgentMixin:
       ),
       # B-3: the authority frozen at admission, never the ambient catalog.
       admitted_task=resolved_admitted_task,
+      spill_sink=self._spill_dir_provider,
     )
     if cancelled_error is not None and terminal_tool_result is None:
       if task_entry is not None:
@@ -632,6 +672,7 @@ class RunnerSubAgentMixin:
     system_prompt: str | None = None,
     dispatcher: ToolDispatcher,
     sub_session: Any | None = None,
+    mcp_activation_fold: McpActivationFold | None = None,
     excluded_tools: Set[str] | None = None,
     call_index: int = 0,
     parent_turn_id: str | None = None,
@@ -639,6 +680,7 @@ class RunnerSubAgentMixin:
     cost_observation_threshold_usd: float | None = None,
     on_sub_event: Optional[Callable[[Dict[str, Any], str], None]] = None,
     skill_run_id: str | None = None,
+    job_id: str | None = None,
     admitted_task: AdmittedTask | None = None,
     prior_terminal_tool_result: Mapping[str, Any] | None = None,
     bind_job_runner: Callable[[Any], None],
@@ -647,6 +689,7 @@ class RunnerSubAgentMixin:
     bind_research_file_activity_lease_func: (
       Callable[[Any], None] | None
     ) = None,
+    turn_budget_override: int | None = None,
   ) -> Tuple[Optional[TaskResult], Optional[Dict[str, Any]]]:
     if not isinstance(capability_execution, BoundCapabilityExecution):
       raise TypeError(
@@ -685,6 +728,7 @@ class RunnerSubAgentMixin:
     )
 
     if prior_terminal_tool_result is not None:
+      raw_sink = getattr(self, "_spill_dir_provider", None)
       return task_result_from_execution(
         (),
         logical_task=logical_task,
@@ -696,8 +740,8 @@ class RunnerSubAgentMixin:
         prior_evidence=prior_evidence,
         admitted_task=resolved_admitted_task,
         prior_terminal_tool_result=prior_terminal_tool_result,
+        spill_sink=raw_sink if isinstance(raw_sink, SpillSink) else None,
       ), None
-
     if task_entry is not None:
       task_entry.delivered_messages.update(message.message_id for message in parent_messages)
       task_entry.accepted_parent_messages.update({
@@ -741,6 +785,18 @@ class RunnerSubAgentMixin:
       dispatcher=dispatcher,
       excluded_tools=excluded_tools,
     )
+    child_containment = self._containment
+    if isinstance(turn_budget_override, int) and turn_budget_override >= 1:
+      from .containment_settings import ContainmentSettings
+      base_settings = dict(self._containment._settings().to_dict())
+      base_budget = base_settings.get("child_soft_turn_budget")
+      clamped_budget = (
+        min(int(base_budget), turn_budget_override)
+        if isinstance(base_budget, int) and not isinstance(base_budget, bool)
+        else turn_budget_override
+      )
+      base_settings["child_soft_turn_budget"] = max(1, clamped_budget)
+      child_containment = ContainmentSettings(**base_settings)
     sub_runner = runner_cls(
       event_log=sub_log,
       dispatcher=dispatcher,
@@ -754,7 +810,9 @@ class RunnerSubAgentMixin:
       capability_execution=capability_execution,
       stream_stall_timeout=self._stream_stall_timeout,
       mcp_client=self._mcp_client,
-      mcp_activation_fold=self._mcp_activation_fold,
+      mcp_activation_fold=(
+        mcp_activation_fold if mcp_activation_fold is not None else self._mcp_activation_fold
+      ),
       excluded_tools=excluded_tools or set(),
       get_tool_definitions=child_get_tool_definitions,
       on_tool_result=self._on_tool_result,
@@ -783,7 +841,7 @@ class RunnerSubAgentMixin:
       _cost_accumulator=child_cost_accumulator,
       _parent_aggregator=None if delegated_child else usage_aggregator,
       _usage_parent=self._aggregator if delegated_child else None,
-      containment=self._containment,
+      containment=child_containment,
       result_requirement=result_requirement,
       agent_session_log=self._agent_session_log,
       message_inbox=task_entry.message_inbox if task_entry else None,
@@ -791,12 +849,14 @@ class RunnerSubAgentMixin:
       code_execution_spill_dir_provider=child_spill_sink,
       commercial_usage_producer=getattr(self, "_commercial_usage_producer", None),
       skill_run_id=skill_run_id or self._skill_run_id,
+      job_id=job_id or getattr(self, "_job_id", None),
       workspace_dir=self._workspace_dir,
       batch_id=getattr(self, "_batch_id", None),
       context_surfaces=self._context_surfaces_provider or self._context_surfaces_static,
       terminal_tool_result_ids=set(terminal_result_doors(resolved_admitted_task)),
     )
     _bind_child_cost_stage(sub_runner, attempt=attempt, parent_aggregator=self._aggregator)
+    _bind_child_call_row_reporter(sub_runner, self)
     if (
       resolved_admitted_task is not None
       and resolved_admitted_task.operation.execution_class == "node.fork"
@@ -833,7 +893,7 @@ class RunnerSubAgentMixin:
     )
     if approved_call is not None:
       sub_runner.bind_resume_approved_call(
-        approved_call, dispatcher,
+        approved_call, approved_call_executor(dispatcher, approved_call),
       )
     if bind_research_file_activity_lease_func is not None:
       bind_research_file_activity_lease_func(sub_runner)
@@ -845,7 +905,7 @@ class RunnerSubAgentMixin:
     cleanup_warnings: list[str] = []
     user_turn_message = _runner_attr(self, "_user_turn_message", _user_turn_message)
     coro = sub_runner.run(
-      messages=reconstructed_messages[-1:] or [user_turn_message("")],
+      messages=reconstructed_messages[-1:] or [user_turn_message("", origin="client")],
       system_prompt=system_prompt,
       resume_initial_messages=reconstructed_messages,
     )
@@ -911,6 +971,8 @@ class RunnerSubAgentMixin:
       and runtime_exception_detail is None
       and not stalled
     ):
+      if task_entry is not None:
+        setattr(task_entry, "_approval_park", approval_park)
       evidence = merge_sub_agent_result_evidence(
         prior_evidence,
         collect_sub_agent_result_evidence(sub_log.entries, durable=False),
@@ -930,6 +992,16 @@ class RunnerSubAgentMixin:
       sub_log.entries,
       declared_terminal_doors=terminal_result_doors(resolved_admitted_task),
     )
+    if (
+      terminal_tool_result is not None
+      and resolved_admitted_task is not None
+      and latest_declared_door_refusal(
+        declared_terminal_doors(resolved_admitted_task)
+        | declared_context_doors(resolved_admitted_task),
+        sub_log.entries,
+      ) is not None
+    ):
+      terminal_tool_result = None
     final_narrative = None
     if (
       terminal_tool_result is None
@@ -967,6 +1039,7 @@ class RunnerSubAgentMixin:
       prior_evidence=prior_evidence,
       # B-3: the authority frozen at admission, never the ambient catalog.
       admitted_task=resolved_admitted_task,
+      spill_sink=self._spill_dir_provider,
     )
     if cancelled_error is not None and terminal_tool_result is None:
       if task_entry is not None:
@@ -1000,6 +1073,18 @@ def _bind_child_cost_stage(
   bind = getattr(aggregator, "bind_cost_stage_id", None)
   if callable(bind):
     bind(attempt.attempt_id)
+
+
+def _bind_child_call_row_reporter(sub_runner: Any, parent: Any) -> None:
+  """Hand the child runner its parent's call-row reporter, when it has one.
+
+  The reporter rides on the runner, not the approval route: a child's route
+  drops the private lane, and ``run_agent`` is itself classed read-only.
+  """
+
+  reporter = parent._call_row_reporter
+  if reporter is not None:
+    sub_runner.bind_call_row_reporter(reporter)
 
 
 def _child_spill_sink(

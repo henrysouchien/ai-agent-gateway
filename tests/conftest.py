@@ -1,4 +1,5 @@
 import os
+import pwd
 import sys
 import tempfile
 from pathlib import Path
@@ -19,16 +20,20 @@ from gateway_test_support.production_runtime import (  # noqa: E402, F401
 )
 
 
+def _login_home() -> Path:
+  """The person's real home from the account database; the pytest session HOME is empty."""
+  return Path(pwd.getpwuid(os.getuid()).pw_dir)
+
 
 @pytest.fixture(autouse=True)
 def _isolated_gateway_state(monkeypatch, tmp_path_factory):
   state = tmp_path_factory.mktemp("package-state")
   (state / "gateway").mkdir(parents=True, mode=0o700)
   (state / "spend").mkdir(parents=True, mode=0o700)
-  host_home = Path.home()
+  host_home = _login_home()
   if not os.environ.get("DOCKER_HOST") and not os.environ.get("DOCKER_CONFIG"):
     monkeypatch.setenv("DOCKER_CONFIG", str(host_home / ".docker"))
-  # Docker tests bind-mount below Path.home(); an OS-temp HOME is not shared by
+  # Docker tests bind-mount below the login home; an OS-temp HOME is not shared by
   # Colima. Keep each fresh credential home under the host-visible Hank root.
   host_root = host_home / ".local" / "state" / "hank" / "pytest-homes"
   host_root.mkdir(parents=True, exist_ok=True)

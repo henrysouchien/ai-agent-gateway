@@ -5,6 +5,7 @@ import time
 from collections import deque
 from copy import deepcopy
 from dataclasses import dataclass, field
+from enum import Enum
 from typing import (
   Any,
   AsyncIterator,
@@ -83,6 +84,10 @@ class EventLog:
     self._prepare_event = prepare_event
     self._session_id = session_id
     self._raw_tool_inputs: Dict[str, Dict[str, Any]] = {}
+
+  @property
+  def first_seq(self) -> int:
+    return self._first_seq
 
   def append(self, event: Dict[str, Any]) -> Optional[LogEntry]:
     if self._closed:
@@ -256,6 +261,160 @@ def _copy_bus_event(entry: _BusEvent) -> _BusEvent:
   )
 
 
+@dataclass(frozen=True)
+class TurnRef:
+  """Identity linking session life, turn slot, and event run."""
+
+  session_id: str
+  incarnation: int
+  turn_no: int
+
+
+class RunPhase(str, Enum):
+  """Recorded lifecycle phase of one event run on UserEventBus."""
+
+  OPEN = "OPEN"
+  IDLE = "IDLE"
+  FINAL = "FINAL"
+
+
+class CursorAheadOfRunError(ValueError):
+  """Raised when a projected subscription asks for after_seq past the run's last issued seq."""
+
+  def __init__(self, control_run_id: str, after_seq: int, last_seq: int) -> None:
+    self.control_run_id = control_run_id
+    self.after_seq = after_seq
+    self.last_seq = last_seq
+    super().__init__(
+      f"cursor_ahead_of_run: after_seq={after_seq} exceeds last_seq={last_seq} for {control_run_id}"
+    )
+
+
+@dataclass
+class RunRecord:
+  """Single recorded state for one `(user_id, control_run_id)` run on UserEventBus."""
+
+  phase: RunPhase
+  ref: TurnRef | None
+  incarnation: int | None
+  next_seq: int
+  buffer: Deque[_BusEvent]
+  buffer_evicted: bool = False
+  version: int = 0
+  eviction_handle: asyncio.TimerHandle | None = None
+
+
+RunEvent = Literal["open_turn", "close_turn", "finalize", "publish", "evict"]
+
+
+def _ref_order(ref: TurnRef) -> tuple[int, int]:
+  return (ref.incarnation, ref.turn_no)
+
+
+def step_event_run(
+  phase: RunPhase | None,
+  current_ref: TurnRef | None,
+  current_incarnation: int | None,
+  event: RunEvent,
+  *,
+  ref: TurnRef | None = None,
+  incarnation: int | None = None,
+  scope: TurnRef | int | None = None,
+  version_matches: bool = True,
+  has_reader: bool = False,
+) -> tuple[RunPhase | None, TurnRef | None, int | None, str]:
+  """Pure transition table for a run's lifecycle (absent -> OPEN <-> IDLE -> FINAL -> absent)."""
+
+  if phase is None:
+    if event == "open_turn":
+      if ref is None:
+        return None, None, None, "refused"
+      return RunPhase.OPEN, ref, ref.incarnation, "opened"
+    if event == "close_turn":
+      return None, None, None, "lost"
+    if event == "finalize":
+      return None, None, None, "absent"
+    if event == "publish":
+      if scope is None:
+        return RunPhase.OPEN, None, None, "append"
+      return None, None, None, "stale"
+    return None, None, None, "lost"
+
+  if phase is RunPhase.OPEN:
+    if event == "open_turn":
+      if ref is not None and (current_ref is None or _ref_order(ref) > _ref_order(current_ref)):
+        return RunPhase.OPEN, ref, ref.incarnation, "opened"
+      return phase, current_ref, current_incarnation, "stale"
+    if event == "close_turn":
+      if ref is not None and current_ref is not None and ref == current_ref:
+        return RunPhase.IDLE, current_ref, current_incarnation, "closed"
+      return phase, current_ref, current_incarnation, "lost"
+    if event == "finalize":
+      if incarnation is None or current_incarnation is None or incarnation >= current_incarnation:
+        next_inc = incarnation if incarnation is not None else current_incarnation
+        return RunPhase.FINAL, current_ref, next_inc, "finalized"
+      return phase, current_ref, current_incarnation, "lost"
+    if event == "publish":
+      if scope is None:
+        return phase, current_ref, current_incarnation, "append"
+      if isinstance(scope, TurnRef):
+        if current_ref is not None and scope == current_ref:
+          return phase, current_ref, current_incarnation, "append"
+        return phase, current_ref, current_incarnation, "stale"
+      # scope is int (incarnation)
+      if current_incarnation is not None and scope == current_incarnation:
+        return phase, current_ref, current_incarnation, "append"
+      return phase, current_ref, current_incarnation, "stale"
+    if event == "evict":
+      return phase, current_ref, current_incarnation, "lost"
+    return phase, current_ref, current_incarnation, "refused"
+
+  if phase is RunPhase.IDLE:
+    if event == "open_turn":
+      if ref is not None and (current_ref is None or _ref_order(ref) > _ref_order(current_ref)):
+        return RunPhase.OPEN, ref, ref.incarnation, "opened"
+      return phase, current_ref, current_incarnation, "stale"
+    if event == "close_turn":
+      return phase, current_ref, current_incarnation, "lost"
+    if event == "finalize":
+      if incarnation is None or current_incarnation is None or incarnation >= current_incarnation:
+        next_inc = incarnation if incarnation is not None else current_incarnation
+        return RunPhase.FINAL, current_ref, next_inc, "finalized"
+      return phase, current_ref, current_incarnation, "lost"
+    if event == "publish":
+      if scope is None:
+        return phase, current_ref, current_incarnation, "append"
+      if isinstance(scope, TurnRef):
+        return phase, current_ref, current_incarnation, "stale"
+      if current_incarnation is not None and scope == current_incarnation:
+        return phase, current_ref, current_incarnation, "append"
+      return phase, current_ref, current_incarnation, "stale"
+    if event == "evict":
+      if version_matches and not has_reader:
+        return RunPhase.IDLE, current_ref, current_incarnation, "buffer_dropped"
+      return phase, current_ref, current_incarnation, "lost"
+    return phase, current_ref, current_incarnation, "refused"
+
+  # RunPhase.FINAL
+  if event == "open_turn":
+    if ref is not None and (current_incarnation is None or ref.incarnation > current_incarnation):
+      return RunPhase.OPEN, ref, ref.incarnation, "opened"
+    return phase, current_ref, current_incarnation, "refused:final"
+  if event == "close_turn":
+    return phase, current_ref, current_incarnation, "lost"
+  if event == "finalize":
+    return phase, current_ref, current_incarnation, "lost"
+  if event == "publish":
+    if scope is None:
+      return phase, current_ref, current_incarnation, "append"
+    return phase, current_ref, current_incarnation, "refused:final"
+  if event == "evict":
+    if version_matches and not has_reader:
+      return None, None, None, "evicted"
+    return phase, current_ref, current_incarnation, "lost"
+  return phase, current_ref, current_incarnation, "refused"
+
+
 @dataclass(eq=False)
 class _Subscriber:
   user_id: str
@@ -265,7 +424,6 @@ class _Subscriber:
   updated: asyncio.Event
   after_seq_floor: int = 0
   stop_at_terminal: bool = False
-  stream_terminated: bool = False
   dropped_count: int = 0
   oldest_dropped_ts: float | None = None
   dropped_through_seq: int | None = None
@@ -392,20 +550,137 @@ class UserEventBus:
     self._backpressure_wait_seconds = backpressure_wait_seconds
     self._replay_buffer_max = replay_buffer_max
     self._cleanup_delay_seconds = 60.0
-    self._lock = asyncio.Lock()
     self._subscribers: Dict[str, Set[_Subscriber]] = {}
-    self._replay_buffers: Dict[Tuple[str, str], Deque[_BusEvent]] = {}
-    self._next_seq_by_run: Dict[Tuple[str, str], int] = {}
-    self._cleanup_tasks: Dict[Tuple[str, str], asyncio.Task[None]] = {}
-    self._terminated_runs: Set[Tuple[str, str]] = set()
+    self._runs: Dict[Tuple[str, str], RunRecord] = {}
     self._shutdown = False
 
-  async def publish(self, user_id: str, control_run_id: str, event: dict) -> None:
-    """Publish an event tagged with user_id + control_run_id."""
+  def open_turn(self, user_id: str, control_run_id: str, ref: TurnRef) -> str:
+    """Synchronously open a chat turn on this run (absent/IDLE/OPEN -> OPEN)."""
+
+    if self._shutdown:
+      return "shutdown"
+    key = (str(user_id), str(control_run_id))
+    record = self._runs.get(key)
+    next_phase, next_ref, next_inc, outcome = step_event_run(
+      record.phase if record is not None else None,
+      record.ref if record is not None else None,
+      record.incarnation if record is not None else None,
+      "open_turn",
+      ref=ref,
+    )
+    if outcome != "opened" or next_phase is None:
+      return outcome
+    if record is None:
+      self._runs[key] = RunRecord(
+        phase=next_phase,
+        ref=next_ref,
+        incarnation=next_inc,
+        next_seq=1,
+        buffer=deque(maxlen=self._replay_buffer_max),
+      )
+    else:
+      self._cancel_eviction(record)
+      record.phase = next_phase
+      record.ref = next_ref
+      record.incarnation = next_inc
+      record.version += 1
+    return outcome
+
+  def close_turn(self, user_id: str, control_run_id: str, ref: TurnRef) -> str:
+    """Synchronously close the active chat turn (OPEN -> IDLE) and schedule buffer eviction."""
+
+    if self._shutdown:
+      return "shutdown"
+    key = (str(user_id), str(control_run_id))
+    record = self._runs.get(key)
+    if record is None:
+      return "lost"
+    next_phase, next_ref, next_inc, outcome = step_event_run(
+      record.phase,
+      record.ref,
+      record.incarnation,
+      "close_turn",
+      ref=ref,
+    )
+    if outcome != "closed" or next_phase is None:
+      return outcome
+    record.phase = next_phase
+    record.ref = next_ref
+    record.incarnation = next_inc
+    record.version += 1
+    self._schedule_eviction(key, record)
+    return outcome
+
+  def finalize(
+    self,
+    user_id: str,
+    control_run_id: str,
+    *,
+    incarnation: int | None = None,
+  ) -> str:
+    """Synchronously transition a run to FINAL, wake stop_at_terminal followers, and schedule eviction."""
+
+    if self._shutdown:
+      return "shutdown"
+    normalized_user_id = str(user_id)
+    normalized_run_id = str(control_run_id)
+    key = (normalized_user_id, normalized_run_id)
+    record = self._runs.get(key)
+    if record is None:
+      return "absent"
+    next_phase, next_ref, next_inc, outcome = step_event_run(
+      record.phase,
+      record.ref,
+      record.incarnation,
+      "finalize",
+      incarnation=incarnation,
+    )
+    if outcome != "finalized" or next_phase is None:
+      return outcome
+    record.phase = next_phase
+    record.ref = next_ref
+    record.incarnation = next_inc
+    record.version += 1
+    self._schedule_eviction(key, record)
+    for subscriber in list(self._subscribers.get(normalized_user_id, ())):
+      if subscriber.matches(normalized_user_id, normalized_run_id):
+        subscriber.updated.set()
+    return outcome
+
+  def run_phase(self, user_id: str, control_run_id: str) -> RunPhase | None:
+    record = self._runs.get((str(user_id), str(control_run_id)))
+    return record.phase if record is not None else None
+
+  async def publish(
+    self,
+    user_id: str,
+    control_run_id: str,
+    event: dict,
+  ) -> None:
+    """Publish an unscoped event tagged with user_id + control_run_id."""
+
     await self._publish(
       user_id,
       control_run_id,
       event,
+      scope=None,
+    )
+
+  async def publish_scoped(
+    self,
+    user_id: str,
+    control_run_id: str,
+    event: dict,
+    *,
+    scope: TurnRef | int,
+  ) -> str:
+    """Publish a chat event scoped to a TurnRef or session incarnation."""
+
+    return await self._publish(
+      user_id,
+      control_run_id,
+      event,
+      scope=scope,
     )
 
   async def publish_terminal_if_absent(
@@ -414,92 +689,113 @@ class UserEventBus:
     control_run_id: str,
     event: dict,
   ) -> bool:
-    """Publish and terminalize one run atomically, or report it already terminal."""
+    """Publish and terminalize one unscoped run atomically, or report it already FINAL."""
 
+    if self._shutdown:
+      raise RuntimeError("required event bus is closed")
     normalized_user_id = str(user_id)
     normalized_run_id = str(control_run_id)
     key = (normalized_user_id, normalized_run_id)
     event_copy = deepcopy(dict(event))
 
-    async with self._lock:
-      if self._shutdown:
-        raise RuntimeError("required event bus is closed")
-      if key in self._terminated_runs:
-        return False
-      seq = self._next_seq_by_run.get(key, 1)
-      self._next_seq_by_run[key] = seq + 1
-      entry = _BusEvent(
-        event=event_copy,
-        timestamp=time.time(),
-        seq=seq,
-        control_run_id=normalized_run_id,
-        terminal=True,
+    record = self._runs.get(key)
+    if record is not None and record.phase is RunPhase.FINAL:
+      return False
+    if record is None:
+      record = RunRecord(
+        phase=RunPhase.OPEN,
+        ref=None,
+        incarnation=None,
+        next_seq=1,
+        buffer=deque(maxlen=self._replay_buffer_max),
       )
-      replay_buffer = self._replay_buffers.get(key)
-      if replay_buffer is None:
-        replay_buffer = deque(maxlen=self._replay_buffer_max)
-        self._replay_buffers[key] = replay_buffer
-      replay_buffer.append(entry)
-      self._terminated_runs.add(key)
-      self._schedule_cleanup_locked(key)
+      self._runs[key] = record
+    seq = record.next_seq
+    record.next_seq = seq + 1
+    entry = _BusEvent(
+      event=event_copy,
+      timestamp=time.time(),
+      seq=seq,
+      control_run_id=normalized_run_id,
+      terminal=True,
+    )
+    record.buffer.append(entry)
+    record.phase = RunPhase.FINAL
+    record.version += 1
+    self._schedule_eviction(key, record)
 
-      for subscriber in list(self._subscribers.get(normalized_user_id, ())):
-        if subscriber.matches(normalized_user_id, normalized_run_id):
-          self._enqueue_for_subscriber(subscriber, entry)
-      return True
+    for subscriber in list(self._subscribers.get(normalized_user_id, ())):
+      if subscriber.matches(normalized_user_id, normalized_run_id):
+        self._enqueue_for_subscriber(subscriber, entry)
+    return True
 
   async def _publish(
     self,
     user_id: str,
     control_run_id: str,
     event: dict,
-  ) -> None:
+    *,
+    scope: TurnRef | int | None = None,
+  ) -> str:
+    if self._shutdown:
+      return "shutdown"
     normalized_user_id = str(user_id)
     normalized_run_id = str(control_run_id)
     key = (normalized_user_id, normalized_run_id)
 
-    async with self._lock:
-      if self._shutdown:
-        return
-      seq = self._next_seq_by_run.get(key, 1)
-      self._next_seq_by_run[key] = seq + 1
-      entry = _BusEvent(
-        event=deepcopy(dict(event)),
-        timestamp=time.time(),
-        seq=seq,
-        control_run_id=normalized_run_id,
+    record = self._runs.get(key)
+    next_phase, next_ref, next_inc, outcome = step_event_run(
+      record.phase if record is not None else None,
+      record.ref if record is not None else None,
+      record.incarnation if record is not None else None,
+      "publish",
+      scope=scope,
+    )
+    if outcome != "append" or next_phase is None:
+      return outcome
+    if record is None:
+      record = RunRecord(
+        phase=next_phase,
+        ref=next_ref,
+        incarnation=next_inc,
+        next_seq=1,
+        buffer=deque(maxlen=self._replay_buffer_max),
       )
+      self._runs[key] = record
+    else:
+      if scope is None and record.phase is RunPhase.OPEN:
+        self._cancel_eviction(record)
+      record.phase = next_phase
+      record.ref = next_ref
+      record.incarnation = next_inc
+    seq = record.next_seq
+    record.next_seq = seq + 1
+    entry = _BusEvent(
+      event=deepcopy(dict(event)),
+      timestamp=time.time(),
+      seq=seq,
+      control_run_id=normalized_run_id,
+    )
+    record.buffer.append(entry)
 
-      replay_buffer = self._replay_buffers.get(key)
-      if replay_buffer is None:
-        replay_buffer = deque(maxlen=self._replay_buffer_max)
-        self._replay_buffers[key] = replay_buffer
-      replay_buffer.append(entry)
-
-      backlogged: list[_Subscriber] = []
-      for subscriber in list(self._subscribers.get(normalized_user_id, ())):
-        if not subscriber.matches(normalized_user_id, normalized_run_id):
-          continue
-        self._enqueue_for_subscriber(subscriber, entry)
-        if (
-          not subscriber.backpressure_spent
-          and len(subscriber.queue) * 2 >= self._subscriber_queue_bound(subscriber)
-        ):
-          subscriber.drained.clear()
-          backlogged.append(subscriber)
+    backlogged: list[_Subscriber] = []
+    for subscriber in list(self._subscribers.get(normalized_user_id, ())):
+      if not subscriber.matches(normalized_user_id, normalized_run_id):
+        continue
+      self._enqueue_for_subscriber(subscriber, entry)
+      if (
+        not subscriber.backpressure_spent
+        and len(subscriber.queue) * 2 >= self._subscriber_queue_bound(subscriber)
+      ):
+        subscriber.drained.clear()
+        backlogged.append(subscriber)
     for subscriber in backlogged:
-      # Backpressure: a live subscriber is behind by half its bound, so this
-      # producer waits (bounded) for it to drain below that mark instead of
-      # racing it to the cliff where drop-oldest discards the stream. The
-      # deadline ends the episode: until the consumer drains below the mark no
-      # producer waits on it again, and drop-oldest plus the sentinel apply as
-      # before. A watcher that stops reading costs the runs it watches one
-      # deadline per episode; reading half a bound again re-arms the wait.
       try:
         await asyncio.wait_for(subscriber.drained.wait(), self._backpressure_wait_seconds)
       except asyncio.TimeoutError:
         subscriber.backpressure_spent = True
         subscriber.reads_since_spent = 0
+    return "append"
 
   async def seed_replay_buffer(
     self,
@@ -509,60 +805,72 @@ class UserEventBus:
     *,
     terminated: bool = False,
   ) -> int:
-    """Backfill one run's replay buffer from a durable event source.
+    """Backfill one unscoped run's replay buffer from a durable event source."""
 
-    The bus assigns per-run sequence numbers, so durable events are stored with
-    synthetic seqs that match their position in the persisted stream. Future
-    live publishes then continue at ``len(events) + 1``.
-    """
+    if self._shutdown:
+      return 0
     normalized_user_id = str(user_id)
     normalized_run_id = str(control_run_id)
     key = (normalized_user_id, normalized_run_id)
-    seed_events = [deepcopy(event) for event in events if isinstance(event, dict)]
 
-    async with self._lock:
-      if self._shutdown:
-        return 0
-      if key in self._replay_buffers or key in self._next_seq_by_run:
-        if terminated:
-          replay_buffer = self._replay_buffers.get(key)
-          if replay_buffer:
-            last = replay_buffer.pop()
-            replay_buffer.append(
-              _BusEvent(
-                event=last.event,
-                timestamp=last.timestamp,
-                seq=last.seq,
-                control_run_id=last.control_run_id,
-                terminal=True,
-              )
-            )
-          self._terminated_runs.add(key)
-          self._schedule_cleanup_locked(key)
-        return 0
-
-      replay_buffer = deque(maxlen=self._replay_buffer_max)
-      total_events = len(seed_events)
-      tail = seed_events[-self._replay_buffer_max :]
-      first_seq = total_events - len(tail) + 1
-      now = time.time()
-      for index, event in enumerate(tail, start=first_seq):
-        replay_buffer.append(
-          _BusEvent(
-            event=event,
-            timestamp=now,
-            seq=index,
-            control_run_id=normalized_run_id,
-            terminal=terminated and index == total_events,
-          )
-        )
-
-      self._replay_buffers[key] = replay_buffer
-      self._next_seq_by_run[key] = total_events + 1
+    existing = self._runs.get(key)
+    if existing is not None:
       if terminated:
-        self._terminated_runs.add(key)
-        self._schedule_cleanup_locked(key)
-      return len(replay_buffer)
+        if existing.buffer:
+          last = existing.buffer.pop()
+          existing.buffer.append(
+            _BusEvent(
+              event=last.event,
+              timestamp=last.timestamp,
+              seq=last.seq,
+              control_run_id=last.control_run_id,
+              terminal=True,
+            )
+          )
+        existing.phase = RunPhase.FINAL
+        existing.version += 1
+        self._schedule_eviction(key, existing)
+        for subscriber in list(self._subscribers.get(normalized_user_id, ())):
+          if subscriber.matches(normalized_user_id, normalized_run_id):
+            subscriber.updated.set()
+      return 0
+
+    seed_events = [event for event in events if isinstance(event, dict)]
+    replay_buffer: Deque[_BusEvent] = deque(maxlen=self._replay_buffer_max)
+    total_events = len(seed_events)
+    tail = [
+      deepcopy(event) for event in seed_events[-self._replay_buffer_max :]
+    ]
+    first_seq = total_events - len(tail) + 1
+    now = time.time()
+    for index, event in enumerate(tail, start=first_seq):
+      replay_buffer.append(
+        _BusEvent(
+          event=event,
+          timestamp=now,
+          seq=index,
+          control_run_id=normalized_run_id,
+          terminal=terminated and index == total_events,
+        )
+      )
+
+    record = RunRecord(
+      phase=RunPhase.FINAL if terminated else RunPhase.OPEN,
+      ref=None,
+      incarnation=None,
+      next_seq=total_events + 1,
+      buffer=replay_buffer,
+    )
+    self._runs[key] = record
+    if terminated:
+      self._schedule_eviction(key, record)
+    return len(replay_buffer)
+
+  def holds_replay_buffer(self, user_id: str, control_run_id: str) -> bool:
+    """Whether this run is already held by the bus, so a seed would add no events."""
+
+    key = (str(user_id), str(control_run_id))
+    return key in self._runs
 
   def subscribe(
     self,
@@ -581,21 +889,16 @@ class UserEventBus:
         updated=asyncio.Event(),
       )
       replay_events: List[_BusEvent] = []
-      async with self._lock:
-        if self._shutdown:
-          return
-        self._register_subscriber_locked(subscriber)
-        if subscriber.control_run_id is None:
-          self._cancel_user_cleanup_locked(subscriber.user_id)
-        else:
-          self._cancel_cleanup_locked((subscriber.user_id, subscriber.control_run_id))
-          replay_events = [
-            _copy_bus_event(entry)
-            for entry in self._replay_buffers.get(
-              (subscriber.user_id, subscriber.control_run_id),
-              (),
-            )
-          ]
+      if self._shutdown:
+        return
+      self._register_subscriber(subscriber)
+      if subscriber.control_run_id is None:
+        self._cancel_user_evictions(subscriber.user_id)
+      else:
+        record = self._runs.get((subscriber.user_id, subscriber.control_run_id))
+        if record is not None:
+          self._cancel_eviction(record)
+          replay_events = [_copy_bus_event(entry) for entry in record.buffer]
 
       try:
         for entry in replay_events:
@@ -621,37 +924,40 @@ class UserEventBus:
   ) -> EventSubscription:
     """Atomically register and return an explicitly closeable subscription."""
 
+    normalized_user_id = str(user_id)
+    normalized_run_id = str(control_run_id) if control_run_id is not None else None
+    normalized_after_seq = max(int(after_seq), 0)
+
+    if not self._shutdown and normalized_run_id is not None and normalized_after_seq > 0:
+      record = self._runs.get((normalized_user_id, normalized_run_id))
+      last_seq = (record.next_seq - 1) if record is not None else 0
+      if normalized_after_seq > last_seq:
+        raise CursorAheadOfRunError(normalized_run_id, normalized_after_seq, last_seq)
+
     subscriber = _Subscriber(
-      user_id=str(user_id),
-      control_run_id=str(control_run_id) if control_run_id is not None else None,
+      user_id=normalized_user_id,
+      control_run_id=normalized_run_id,
       max_queue_size=self._subscriber_queue_max,
       queue=deque(),
       updated=asyncio.Event(),
-      stop_at_terminal=control_run_id is not None,
+      stop_at_terminal=normalized_run_id is not None,
     )
-    normalized_after_seq = max(int(after_seq), 0)
     if subscriber.control_run_id is not None:
       subscriber.after_seq_floor = normalized_after_seq
     replay_events: List[_BusEvent] = []
     truncation_event: _BusEvent | None = None
     registered = False
-    async with self._lock:
-      if not self._shutdown:
-        self._register_subscriber_locked(subscriber)
-        registered = True
-        if subscriber.control_run_id is None:
-          self._cancel_user_cleanup_locked(subscriber.user_id)
-        else:
-          key = (subscriber.user_id, subscriber.control_run_id)
-          self._cancel_cleanup_locked(key)
-          subscriber.stream_terminated = key in self._terminated_runs
-          replay_buffer = [
-            _copy_bus_event(entry)
-            for entry in self._replay_buffers.get(
-              (subscriber.user_id, subscriber.control_run_id),
-              (),
-            )
-          ]
+    if not self._shutdown:
+      self._register_subscriber(subscriber)
+      registered = True
+      if subscriber.control_run_id is None:
+        self._cancel_user_evictions(subscriber.user_id)
+      else:
+        key = (subscriber.user_id, subscriber.control_run_id)
+        record = self._runs.get(key)
+        if record is not None:
+          self._cancel_eviction(record)
+          replay_buffer = [_copy_bus_event(entry) for entry in record.buffer]
           if replay_buffer:
             head_seq = replay_buffer[0].seq
             if head_seq is not None and normalized_after_seq < head_seq - 1:
@@ -671,6 +977,18 @@ class UserEventBus:
               for entry in replay_buffer
               if entry.seq is not None and entry.seq > normalized_after_seq
             ]
+          elif record.buffer_evicted and normalized_after_seq < record.next_seq - 1:
+            truncation_event = _BusEvent(
+              event={
+                "type": "replay_truncated",
+                "run_id": subscriber.control_run_id,
+                "control_run_id": subscriber.control_run_id,
+                "dropped_before_seq": record.next_seq,
+              },
+              timestamp=time.time(),
+              seq=None,
+              control_run_id=subscriber.control_run_id,
+            )
     return EventSubscription(
       bus=self,
       subscriber=subscriber,
@@ -680,43 +998,27 @@ class UserEventBus:
       stop_at_terminal=subscriber.stop_at_terminal,
     )
 
-  async def cleanup_run(self, user_id: str, control_run_id: str) -> None:
-    """Schedule deferred per-run replay-buffer cleanup."""
-    key = (str(user_id), str(control_run_id))
-    async with self._lock:
-      if self._shutdown:
-        return
-      self._terminated_runs.add(key)
-      self._schedule_cleanup_locked(key)
-
   async def shutdown(self) -> None:
-    """Close subscribers and cancel deferred cleanup tasks."""
-    async with self._lock:
-      if self._shutdown:
-        return
-      self._shutdown = True
-      cleanup_tasks = list(self._cleanup_tasks.values())
-      self._cleanup_tasks.clear()
-      for task in cleanup_tasks:
-        task.cancel()
-      for subscribers in self._subscribers.values():
-        for subscriber in subscribers:
-          subscriber.closed = True
-          subscriber.drained.set()
-          subscriber.updated.set()
-      self._subscribers.clear()
-      self._terminated_runs.clear()
-      self._replay_buffers.clear()
-      self._next_seq_by_run.clear()
+    """Close subscribers and cancel deferred eviction handles."""
 
-    if cleanup_tasks:
-      await asyncio.gather(*cleanup_tasks, return_exceptions=True)
+    if self._shutdown:
+      return
+    self._shutdown = True
+    for record in list(self._runs.values()):
+      self._cancel_eviction(record)
+    for subscribers in self._subscribers.values():
+      for subscriber in subscribers:
+        subscriber.closed = True
+        subscriber.drained.set()
+        subscriber.updated.set()
+    self._subscribers.clear()
+    self._runs.clear()
 
-  def _register_subscriber_locked(self, subscriber: _Subscriber) -> None:
+  def _register_subscriber(self, subscriber: _Subscriber) -> None:
     subscribers = self._subscribers.setdefault(subscriber.user_id, set())
     subscribers.add(subscriber)
 
-  def _unregister_subscriber_locked(self, subscriber: _Subscriber) -> None:
+  def _unregister_subscriber(self, subscriber: _Subscriber) -> None:
     subscriber.closed = True
     subscriber.updated.set()
     subscriber.drained.set()  # a producer waiting on this subscriber is released
@@ -728,48 +1030,43 @@ class UserEventBus:
       self._subscribers.pop(subscriber.user_id, None)
 
   async def _unsubscribe(self, subscriber: _Subscriber) -> None:
-    async with self._lock:
-      self._unregister_subscriber_locked(subscriber)
-      if self._shutdown:
-        return
+    self._unregister_subscriber(subscriber)
+    if self._shutdown:
+      return
 
-      for key in list(self._terminated_runs):
-        if key[0] != subscriber.user_id:
-          continue
-        if subscriber.control_run_id is not None and key[1] != subscriber.control_run_id:
-          continue
-        self._schedule_cleanup_locked(key)
+    for key, record in list(self._runs.items()):
+      if key[0] != subscriber.user_id:
+        continue
+      if subscriber.control_run_id is not None and key[1] != subscriber.control_run_id:
+        continue
+      if record.phase in (RunPhase.IDLE, RunPhase.FINAL):
+        self._schedule_eviction(key, record)
 
   async def _next_event(self, subscriber: _Subscriber) -> dict:
     while True:
-      async with self._lock:
-        if subscriber.dropped_count:
-          sentinel = {
-            "type": "events_dropped",
-            "count": subscriber.dropped_count,
-            "oldest_ts": subscriber.oldest_dropped_ts,
-          }
-          subscriber.dropped_count = 0
-          subscriber.oldest_dropped_ts = None
-          subscriber.dropped_through_seq = None
-          self._note_drained_locked(subscriber)
-          return sentinel
-        if subscriber.queue:
-          popped = subscriber.queue.popleft()
-          self._note_drained_locked(subscriber)
-          return deepcopy(popped.event)
-        if subscriber.closed or self._shutdown:
-          raise _SubscriberClosed()
-        subscriber.updated.clear()
+      if subscriber.dropped_count:
+        sentinel = {
+          "type": "events_dropped",
+          "count": subscriber.dropped_count,
+          "oldest_ts": subscriber.oldest_dropped_ts,
+        }
+        subscriber.dropped_count = 0
+        subscriber.oldest_dropped_ts = None
+        subscriber.dropped_through_seq = None
+        self._note_drained(subscriber)
+        return sentinel
+      if subscriber.queue:
+        popped = subscriber.queue.popleft()
+        self._note_drained(subscriber)
+        return deepcopy(popped.event)
+      if subscriber.closed or self._shutdown:
+        raise _SubscriberClosed()
+      subscriber.updated.clear()
       await subscriber.updated.wait()
 
-  def _note_drained_locked(self, subscriber: _Subscriber) -> None:
+  def _note_drained(self, subscriber: _Subscriber) -> None:
     bound = self._subscriber_queue_bound(subscriber)
     if subscriber.backpressure_spent:
-      # A watcher that takes half a bound of deliveries (events or the
-      # events_dropped sentinel) after its deadline is live again: producers wait
-      # for it once more. A trickle reader stays spent, so it
-      # cannot throttle the runs it watches.
       subscriber.reads_since_spent += 1
       if subscriber.reads_since_spent * 2 >= bound:
         subscriber.backpressure_spent = False
@@ -781,55 +1078,48 @@ class UserEventBus:
 
   async def _next_entry(self, subscriber: _Subscriber) -> _BusEvent:
     while True:
-      async with self._lock:
-        if subscriber.dropped_count:
-          event = {
-            "type": "events_dropped",
-            "count": subscriber.dropped_count,
-            "oldest_ts": subscriber.oldest_dropped_ts,
-            "dropped_through_seq": subscriber.dropped_through_seq,
-          }
-          if subscriber.control_run_id is not None:
-            event["run_id"] = subscriber.control_run_id
-            event["control_run_id"] = subscriber.control_run_id
-          subscriber.dropped_count = 0
-          subscriber.oldest_dropped_ts = None
-          subscriber.dropped_through_seq = None
-          self._note_drained_locked(subscriber)
-          return _BusEvent(
-            event=event,
-            timestamp=time.time(),
-            seq=None,
-            control_run_id=subscriber.control_run_id,
-          )
-        if subscriber.queue:
-          popped = subscriber.queue.popleft()
-          self._note_drained_locked(subscriber)
-          return _copy_bus_event(popped)
-        if subscriber.closed or self._shutdown:
-          raise _SubscriberClosed()
-        if subscriber.stop_at_terminal and subscriber.stream_terminated:
+      if subscriber.dropped_count:
+        event = {
+          "type": "events_dropped",
+          "count": subscriber.dropped_count,
+          "oldest_ts": subscriber.oldest_dropped_ts,
+          "dropped_through_seq": subscriber.dropped_through_seq,
+        }
+        if subscriber.control_run_id is not None:
+          event["run_id"] = subscriber.control_run_id
+          event["control_run_id"] = subscriber.control_run_id
+        subscriber.dropped_count = 0
+        subscriber.oldest_dropped_ts = None
+        subscriber.dropped_through_seq = None
+        self._note_drained(subscriber)
+        return _BusEvent(
+          event=event,
+          timestamp=time.time(),
+          seq=None,
+          control_run_id=subscriber.control_run_id,
+        )
+      if subscriber.queue:
+        popped = subscriber.queue.popleft()
+        self._note_drained(subscriber)
+        return _copy_bus_event(popped)
+      if subscriber.closed or self._shutdown:
+        raise _SubscriberClosed()
+      if subscriber.stop_at_terminal and subscriber.control_run_id is not None:
+        record = self._runs.get((subscriber.user_id, subscriber.control_run_id))
+        if record is not None and record.phase is RunPhase.FINAL:
           raise _SubscriberTerminated()
-        subscriber.updated.clear()
+      subscriber.updated.clear()
       await subscriber.updated.wait()
 
   def _subscriber_queue_bound(self, subscriber: _Subscriber) -> int:
-    """A subscriber's queue holds `subscriber_queue_max` events per run it spans.
+    """A subscriber's queue holds `subscriber_queue_max` events per OPEN run it spans."""
 
-    A per-run subscriber spans one run. A global subscriber spans every live run
-    of its user, so its bound scales with that count: with the fixed bound a
-    global `control watch` over N streaming runs received N runs' deltas into
-    one run's worth of slots and drop-oldest discarded most of the stream
-    (R28 R10-04: 95 % of lines were `events_dropped` under one concurrent
-    watcher). The floor is the per-run bound, and the bound never shrinks
-    while the subscriber lives: when runs end, the events already queued for
-    them stay within the allotment instead of being evicted.
-    """
     if subscriber.control_run_id is not None:
       return subscriber.max_queue_size
     live_runs = sum(
-      1 for key in self._replay_buffers
-      if key[0] == subscriber.user_id and key not in self._terminated_runs
+      1
+      for key, record in self._runs.items()
+      if key[0] == subscriber.user_id and record.phase is RunPhase.OPEN
     )
     subscriber.bound_high = max(
       subscriber.bound_high,
@@ -838,14 +1128,11 @@ class UserEventBus:
     return subscriber.bound_high
 
   def _enqueue_for_subscriber(self, subscriber: _Subscriber, entry: _BusEvent) -> None:
-    terminal_transition = subscriber.stop_at_terminal and entry.terminal
-    if terminal_transition:
-      subscriber.stream_terminated = True
     if (
       entry.seq is not None
       and entry.seq <= subscriber.after_seq_floor
     ):
-      if terminal_transition:
+      if subscriber.stop_at_terminal and entry.terminal:
         subscriber.updated.set()
       return
     if len(subscriber.queue) >= self._subscriber_queue_bound(subscriber):
@@ -858,42 +1145,56 @@ class UserEventBus:
     subscriber.queue.append(_copy_bus_event(entry))
     subscriber.updated.set()
 
-  def _schedule_cleanup_locked(self, key: Tuple[str, str]) -> None:
-    if self._has_matching_subscriber_locked(key):
+  def _schedule_eviction(self, key: Tuple[str, str], record: RunRecord) -> None:
+    if self._has_matching_subscriber(key):
       return
-    task = self._cleanup_tasks.get(key)
-    if task is not None and not task.done():
-      return
-    self._cleanup_tasks[key] = asyncio.create_task(self._deferred_cleanup(key))
-
-  async def _deferred_cleanup(self, key: Tuple[str, str]) -> None:
+    self._cancel_eviction(record)
     try:
-      await asyncio.sleep(self._cleanup_delay_seconds)
-      async with self._lock:
-        if self._cleanup_tasks.get(key) is not asyncio.current_task():
-          return
-        if self._has_matching_subscriber_locked(key):
-          return
-        self._replay_buffers.pop(key, None)
-        self._next_seq_by_run.pop(key, None)
-        self._terminated_runs.discard(key)
-        self._cleanup_tasks.pop(key, None)
-    except asyncio.CancelledError:
-      raise
+      loop = asyncio.get_running_loop()
+    except RuntimeError:
+      return
+    version = record.version
+    record.eviction_handle = loop.call_later(
+      self._cleanup_delay_seconds,
+      self._evict_run,
+      key,
+      version,
+    )
 
-  def _has_matching_subscriber_locked(self, key: Tuple[str, str]) -> bool:
+  def _evict_run(self, key: Tuple[str, str], version: int) -> None:
+    record = self._runs.get(key)
+    if record is None:
+      return
+    record.eviction_handle = None
+    next_phase, _next_ref, _next_inc, outcome = step_event_run(
+      record.phase,
+      record.ref,
+      record.incarnation,
+      "evict",
+      version_matches=(record.version == version),
+      has_reader=self._has_matching_subscriber(key),
+    )
+    if outcome == "buffer_dropped":
+      record.buffer.clear()
+      record.buffer_evicted = True
+    elif outcome == "evicted" and next_phase is None:
+      self._runs.pop(key, None)
+
+  def _has_matching_subscriber(self, key: Tuple[str, str]) -> bool:
     user_id, control_run_id = key
     return any(
       subscriber.matches(user_id, control_run_id)
       for subscriber in self._subscribers.get(user_id, ())
     )
 
-  def _cancel_user_cleanup_locked(self, user_id: str) -> None:
-    for key in list(self._cleanup_tasks):
+  def _cancel_user_evictions(self, user_id: str) -> None:
+    for key, record in list(self._runs.items()):
       if key[0] == user_id:
-        self._cancel_cleanup_locked(key)
+        self._cancel_eviction(record)
 
-  def _cancel_cleanup_locked(self, key: Tuple[str, str]) -> None:
-    task = self._cleanup_tasks.pop(key, None)
-    if task is not None:
-      task.cancel()
+  @staticmethod
+  def _cancel_eviction(record: RunRecord) -> None:
+    handle = record.eviction_handle
+    if handle is not None:
+      handle.cancel()
+      record.eviction_handle = None

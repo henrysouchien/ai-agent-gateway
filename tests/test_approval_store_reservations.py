@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Iterator, Literal, TypedDict
@@ -14,7 +16,15 @@ from agent_gateway.approval_remote import (
   ApprovalRemoteReservationActive,
   AutonomousPublicationReservation,
 )
-from agent_gateway.approval_store import SQLiteApprovalStore
+from agent_gateway.approval_store import (
+  PreparedReconciliationConflict,
+  SQLiteApprovalStore,
+)
+from agent_gateway.approval_store_rows import row_to_request
+from agent_gateway.prepared_business_model_store import (
+  PreparedBusinessModelChange,
+  PreparedBusinessModelLifecycle,
+)
 
 
 # Recovered from 22616ffb9a6816e95a2131c119f07b78aafb4084, retaining
@@ -24,6 +34,9 @@ class RecordingAuditEmitter:
     self.calls: list[dict[str, Any]] = []
 
   async def emit_audit_for_lifecycle_event(self, **kwargs: Any) -> None:
+    self.calls.append(dict(kwargs))
+
+  async def emit_grant_event(self, **kwargs: Any) -> None:
     self.calls.append(dict(kwargs))
 
 
@@ -163,6 +176,10 @@ def _write(
     return asyncio.run(store.terminalize_pending_for_cancellation(
       approval_id, **_cancel_identity(suffix), decision_reason="cancelled",
     ))
+  if writer == "reconcile_cancelled_parked_approval_sync":
+    return store.reconcile_cancelled_parked_approval_sync(
+      approval_id, **_cancel_identity(suffix), run_cancelled=True,
+    )
   if writer == "acknowledge_autonomous_approval_delivery":
     return asyncio.run(store.acknowledge_autonomous_approval_delivery(
       **_acknowledgment(delivery),
@@ -253,6 +270,8 @@ def test_committed_reservation_does_not_block_writer(
     assert result["attempt_count"] == delivery["attempt_count"] + 1
   elif writer == "fence_persistent_grants_for_cancellation":
     assert result[1] is True
+  elif writer == "reconcile_cancelled_parked_approval_sync":
+    assert result.state == "approved"
   else:
     assert result[1:] == (False, True)
 
@@ -414,6 +433,15 @@ def test_migration_count_and_checkpoint_leave_ledger_ready_for_unchanged_move(
 
   with store._connection() as conn:
     conn.execute(
+      """
+      INSERT INTO approval_cancellations (
+        cancellation_id, approval_id, operation, outcome, request_digest,
+        found_state, ended_ask, execution, revoked_grant_ids_json,
+        effects_done_at, reason, requested_by, created_at
+      ) VALUES ('test-fence-wal', 'approval-pending', 'quarantine_ask', 'applied', '', 'pending_user', 0, NULL, '[]', '2026-10-29T00:00:00+00:00', 'test', NULL, '2026-10-29T00:00:00+00:00')
+      """
+    )
+    conn.execute(
       "INSERT INTO persistent_grant_cancellation_fences VALUES (?, ?)",
       ("approval-pending", "2026-10-29T00:00:00+00:00"),
     )
@@ -427,3 +455,215 @@ def test_migration_count_and_checkpoint_leave_ledger_ready_for_unchanged_move(
   assert moved.pending_approval_count() == 1
   assert asyncio.run(moved.get("approval-pending")) == pending
   assert _get_delivery(moved, "decided") == delivery
+
+
+def _seed_legacy_grant(store: SQLiteApprovalStore, suffix: str) -> None:
+  # Reproduce a pre-cutover ledger with an unrevoked grant on a pending ask.
+  with store._connection() as conn:
+    conn.execute(
+      """
+      INSERT INTO persistent_grants (
+        grant_id, user_id, tool_name, scope_hint, args_predicate,
+        granted_at, expires_at, revoked_at, granted_via_approval_id, policy_id
+      ) VALUES (?, 'owner', 'memory_write', 'state_write:memory_write', NULL,
+        '2026-01-01T00:00:00+00:00', NULL, NULL, ?, 'single-user')
+      """,
+      (f"grant-{suffix}", f"approval-{suffix}"),
+    )
+
+
+def test_startup_cancellation_reservation_leaves_pending_ask_and_grant_unchanged(
+  tmp_path: Path,
+) -> None:
+  emitter = RecordingAuditEmitter()
+  store = SQLiteApprovalStore(tmp_path / "approvals.sqlite3", audit_emitter=emitter)
+  request = _request("startup")
+  asyncio.run(store.create(request))
+  _seed_legacy_grant(store, "startup")
+  _reserve(store, "startup")
+  audits_before = list(emitter.calls)
+
+  with pytest.raises(ApprovalRemoteReservationActive) as caught:
+    store.reconcile_cancelled_parked_approval_sync(
+      request.approval_id, **_cancel_identity("startup"), run_cancelled=True,
+    )
+
+  assert caught.value.status == 429
+  assert asyncio.run(store.get(request.approval_id)) == request
+  assert emitter.calls == audits_before
+  with store._connection() as conn:
+    assert conn.execute(
+      "SELECT revoked_at FROM persistent_grants WHERE grant_id = 'grant-startup'"
+    ).fetchone()[0] is None
+    assert conn.execute(
+      "SELECT COUNT(*) FROM persistent_grant_cancellation_fences"
+    ).fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("writer", ["terminalize", "startup"])
+@pytest.mark.parametrize("running_loop", [False, True])
+def test_cancellation_denies_fences_revokes_and_audits(
+  tmp_path: Path, writer: str, running_loop: bool,
+) -> None:
+  emitter = RecordingAuditEmitter()
+  store = SQLiteApprovalStore(tmp_path / "approvals.sqlite3", audit_emitter=emitter)
+  request = _request("grants")
+  asyncio.run(store.create(request))
+  _seed_legacy_grant(store, "grants")
+  emitter.calls.clear()
+
+  async def cancel() -> None:
+    if writer == "terminalize":
+      denied, transitioned, matched = await store.terminalize_pending_for_cancellation(
+        request.approval_id, **_cancel_identity("grants"), decision_reason="run_cancelled",
+      )
+      assert (denied.state, transitioned, matched) == ("denied", True, True)
+    else:
+      denied = store.reconcile_cancelled_parked_approval_sync(
+        request.approval_id, **_cancel_identity("grants"), run_cancelled=True,
+      )
+      assert denied is not None and denied.state == "denied"
+    await asyncio.sleep(0)  # Drain the startup writer's scheduled audit emission.
+
+  if running_loop or writer == "terminalize":
+    asyncio.run(cancel())
+  else:
+    store.reconcile_cancelled_parked_approval_sync(
+      request.approval_id, **_cancel_identity("grants"), run_cancelled=True,
+    )
+
+  denied = asyncio.run(store.get(request.approval_id))
+  assert denied is not None and denied.state == "denied"
+  assert denied.decision_reason == "run_cancelled"
+  with store._connection() as conn:
+    fenced_at = conn.execute(
+      "SELECT fenced_at FROM persistent_grant_cancellation_fences WHERE approval_id = ?",
+      (request.approval_id,),
+    ).fetchone()[0]
+    revoked_at = conn.execute(
+      "SELECT revoked_at FROM persistent_grants WHERE grant_id = 'grant-grants'"
+    ).fetchone()[0]
+  assert fenced_at is not None and revoked_at == fenced_at
+  assert [event["event_type"] for event in emitter.calls] == [
+    "persistent_grant_revoked", "denied",
+  ]
+  revoked = emitter.calls[0]["grant"]
+  assert revoked.granted_via_approval_id == request.approval_id
+  assert revoked.revoked_at == denied.decided_at
+
+
+def test_startup_cancellation_cas_failure_rolls_back_fence_and_revocation(
+  tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  emitter = RecordingAuditEmitter()
+  store = SQLiteApprovalStore(tmp_path / "approvals.sqlite3", audit_emitter=emitter)
+  request = _request("cas")
+  asyncio.run(store.create(request))
+  _seed_legacy_grant(store, "cas")
+  audits_before = list(emitter.calls)
+
+  def fail_cas(conn: Any, *_args: Any, **_kwargs: Any) -> Any:
+    return conn.execute("UPDATE approval_requests SET state = state WHERE 0")
+
+  monkeypatch.setattr(store, "_write_request_transition_locked", fail_cas)
+  current = store.reconcile_cancelled_parked_approval_sync(
+    request.approval_id, **_cancel_identity("cas"), run_cancelled=True,
+  )
+  assert current == request
+  assert asyncio.run(store.get(request.approval_id)) == request
+  assert emitter.calls == audits_before
+  with store._connection() as conn:
+    assert conn.execute(
+      "SELECT revoked_at FROM persistent_grants WHERE grant_id = 'grant-cas'"
+    ).fetchone()[0] is None
+    assert conn.execute(
+      "SELECT COUNT(*) FROM persistent_grant_cancellation_fences"
+    ).fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("state", ["cancelled", "future_state"])
+def test_approval_request_rejects_unsupported_state(state: str) -> None:
+  with pytest.raises(ValueError, match=f"unsupported approval state: {state!r}"):
+    replace(_request("invalid-state"), state=state)
+
+
+@pytest.mark.parametrize("state", ["cancelled", "future_state"])
+def test_row_to_request_rejects_unsupported_stored_state(
+  tmp_path: Path, state: str,
+) -> None:
+  store = SQLiteApprovalStore(tmp_path / "approvals.sqlite3")
+  request = _request("invalid-row")
+  asyncio.run(store.create(request))
+  with store._connection() as conn:
+    conn.execute(
+      "UPDATE approval_requests SET state = ? WHERE approval_id = ?",
+      (state, request.approval_id),
+    )
+    row = conn.execute(
+      "SELECT * FROM approval_requests WHERE approval_id = ?",
+      (request.approval_id,),
+    ).fetchone()
+  assert row is not None
+  with pytest.raises(ValueError, match=f"unsupported approval state: {state!r}"):
+    row_to_request(row)
+
+
+@pytest.mark.parametrize("state", ["cancelled", "future_state"])
+def test_prepared_reconciliation_reports_unknown_stored_approval_state(
+  tmp_path: Path, state: str,
+) -> None:
+  store = SQLiteApprovalStore(tmp_path / "approvals.sqlite3")
+  request = _request("unknown-prepared-state")
+  payload = b'{"change_set_id":"' + b"2" * 64 + b'","profile":"accept-only"}'
+  record = PreparedBusinessModelChange(
+    schema_version="prepared-business-model-change.v1",
+    caller_kind="research_http",
+    user_scope=request.user_id,
+    idempotency_locator=request.request_id,
+    intent_digest="1" * 64,
+    prepared_payload=payload,
+    change_set_id="2" * 64,
+    change_hash="3" * 64,
+    base_vector_hash="4" * 64,
+    prepared_payload_digest=hashlib.sha256(payload).hexdigest(),
+    lifecycle=PreparedBusinessModelLifecycle.PENDING,
+    created_at=request.requested_at.isoformat(),
+    approval_id=request.approval_id,
+    approval_chain_id=request.approval_chain_id,
+  )
+  _, stored_record, _ = asyncio.run(
+    store.create_or_get_with_prepared_business_model_change(request, record)
+  )
+  with store._connection() as conn:
+    conn.execute(
+      "UPDATE approval_requests SET state = ? WHERE approval_id = ?",
+      (state, request.approval_id),
+    )
+
+  result = asyncio.run(store.reconcile_prepared_business_model_change(
+    caller_kind=record.caller_kind,
+    user_scope=record.user_scope,
+    idempotency_locator=record.idempotency_locator,
+  ))
+
+  assert result.conflict is PreparedReconciliationConflict.UNKNOWN_APPROVAL_STATE
+  assert result.record == stored_record
+  assert result.transitioned is False
+  assert asyncio.run(store.get_prepared_business_model_change(
+    caller_kind=record.caller_kind,
+    user_scope=record.user_scope,
+    idempotency_locator=record.idempotency_locator,
+  )) == stored_record
+  with store._connection() as conn:
+    assert conn.execute(
+      "SELECT state FROM approval_requests WHERE approval_id = ?",
+      (request.approval_id,),
+    ).fetchone()[0] == state
+
+
+@pytest.mark.parametrize(
+  "state",
+  ["created", "auto_approved", "auto_denied", "pending_user", "approved", "denied", "expired"],
+)
+def test_approval_request_preserves_supported_states(state: str) -> None:
+  assert replace(_request("supported-state"), state=state).state == state

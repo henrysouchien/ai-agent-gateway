@@ -8,7 +8,8 @@ PyJWT>=2.14.0
 PyYAML
 mcp>=2,<3  # raw client API: typed pagination, float timeouts, httpx2 transport
 fastmcp>=4,<5  # paired with MCP 2
-hank-model-transport>=1.2.1,<2
+hank-model-transport>=1.2.10,<2
+agent-workflow-contracts>=1.3.0,<2
 httpx>=0.28.1
 httpx2>=2.5,<3
 psutil>=7,<8
@@ -20,9 +21,10 @@ openai>=3.14,<4  # SDK transport uses httpx2
 # Supported version is enforced by hank_model_transport/providers/agent_sdk.py.
 claude-agent-sdk==0.2.153
 
-# Build-system deps (used with --no-isolation to keep builds inside the hashed env)
-setuptools>=83.0.0
-wheel
+# Build-system deps (used with --no-isolation to keep builds inside the hashed env); the same
+# versions pyproject.toml's [build-system] pins, which `build` checks before it builds.
+setuptools==84.0.0
+wheel==0.48.0
 
 # Dev/publish tools
 matplotlib

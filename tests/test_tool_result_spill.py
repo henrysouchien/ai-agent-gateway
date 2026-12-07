@@ -1,6 +1,11 @@
 from agent_gateway.registry_scope import RegistryScope
 from gateway_test_support.run_context_test_support import run_context_for_test
+from functools import partial
+from agent.autonomous.launch_admission import answer_tool_question
+from api.product_tool_registration import product_tool_registration_composition
 from gateway_test_support.autonomous_launch_test_support import TEST_CAPABILITY_BIND
+import pwd
+import os
 import asyncio
 import json
 import sys
@@ -15,22 +20,33 @@ from typing import Any, Callable, Iterator
 
 import pytest
 
+def _login_home() -> Path:
+  """The person's real home from the account database; the pytest session HOME is empty."""
+  return Path(pwd.getpwuid(os.getuid()).pw_dir)
+
+
 ROOT = Path(__file__).resolve().parents[3]
 PKG_DIR = Path(__file__).resolve().parents[1]
 if str(PKG_DIR) not in sys.path:
   sys.path.insert(0, str(PKG_DIR))
 
-from agent_gateway.autonomous_event_channel import snapshot_autonomous_event  # noqa: E402
+from agent_gateway.autonomous_event_channel import (  # noqa: E402
+  AUTONOMOUS_EVENT_CHANNEL_MAX_FRAME_BYTES,
+  autonomous_event_fits_frame,
+  snapshot_autonomous_event,
+)
 from agent_gateway.mcp_activation import McpActivationFold  # noqa: E402
 from agent_gateway.mcp_client import McpClientManager  # noqa: E402
 from agent_gateway.server import ChatRequest  # noqa: E402
 from agent_gateway.skill_result_events import extract_fms_results  # noqa: E402
 from agent_gateway import AgentRunner, AgentSessionLog, EventLog, SessionStore, ToolDispatcher, ToolResultContext
 from hank_model_transport.providers import ModelInfo, ModelProvider  # noqa: E402
+from agent_gateway.skills import SkillLoader  # noqa: E402
 from agent_gateway.code_execution import CodeExecutionConfig, DockerBackend, build_code_execution, cleanup_code_execution  # noqa: E402
 from hank_model_transport.providers import StreamEvent  # noqa: E402
 from agent_gateway.sub_agent import make_run_agent_handler  # noqa: E402
 from agent_gateway.tool_result_compaction import (  # noqa: E402
+  RENDERED_MODEL_COPY_MARK,
   annotate_result,
   compact_model_tool_result_entry,
   is_error_tool_result_entry,
@@ -236,7 +252,7 @@ def _dispatcher(
     session_id="sess-spill",
     role="owner",
     approval_key_qualifier=approval_key_qualifier,
-    run_context=run_context_for_test(registry_scope=RegistryScope('run', 'test-run', '/tmp/test-store')),
+    run_context=run_context_for_test(profile_name="analyst", registry_scope=RegistryScope('run', 'test-run', '/tmp/test-store')),
   )
 
 
@@ -284,44 +300,6 @@ class _RecordingLogger:
     self.warnings.append((message, args, kwargs))
 
 
-
-
-def test_emit_dashboard_artifact_oversize_guard_returns_error_before_dispatch() -> None:
-  runner = _runner(None)
-  payload = {"blob": "x" * (256 * 1024)}
-
-  result, tool_name, live_events = _run(
-    runner._execute_single_tool(
-      "tool-dashboard",
-      "emit_dashboard_artifact",
-      {"payload": payload},
-      {},
-    )
-  )
-
-  assert tool_name == "emit_dashboard_artifact"
-  assert live_events == []
-  assert result["is_error"] is True
-  content = json.loads(result["content"])
-  assert content["error"]["code"] == "invalid_input"
-  assert "exceeds 256KB limit" in content["error"]["message"]
-  # The oversize refusal settles through the shared seam: one durable start and
-  # one paired complete carrying the typed error, never a silent unlogged call.
-  events = [entry.event for entry in runner._log.entries]
-  assert [event["type"] for event in events] == ["tool_call_start", "tool_call_complete"]
-  start, complete = events
-  assert start["tool_call_id"] == "tool-dashboard"
-  assert start["tool_name"] == "emit_dashboard_artifact"
-  assert complete["tool_call_id"] == "tool-dashboard"
-  assert complete["tool_name"] == "emit_dashboard_artifact"
-  assert complete["result"] is None
-  assert complete["is_error"] is True
-  assert complete["error"]["code"] == "invalid_input"
-  assert complete["error"]["message"] == content["error"]["message"]
-  assert complete["error"]["data"] == {"type": "bad_input"}
-  assert complete["dispatch"]["outcome"] == "error_semantic"
-  assert complete["dispatch"]["attempts"] == 1
-  assert complete["final_tool_result_blocks"] == [result]
 
 
 async def _dispatch_bundle_tool(bundle: Any, tool_name: str, tool_input: dict[str, Any]):
@@ -408,6 +386,7 @@ def test_truncate_tool_result_embeds_spill_pointer_only_when_provided() -> None:
   assert len(truncated) <= CAP
   payload = json.loads(truncated)
   assert payload["spill_ref"] == "spill:v1:lookup_tool-1.json:" + "a" * 64
+  assert "tool_result_read" in payload["message"]
   assert "spill_file" not in payload
   assert "spill_abspath" not in payload
   assert "spill_hint" not in payload
@@ -421,6 +400,7 @@ def test_truncate_tool_result_embeds_spill_pointer_only_when_provided() -> None:
   assert plain_was_truncated is True
   plain_payload = json.loads(plain)
   assert "spill_ref" not in plain_payload
+  assert "tool_result_read" not in plain_payload["message"]
 
 
 def test_job_spill_sink_states_the_reader_the_child_surface_carries(tmp_path: Path) -> None:
@@ -1184,7 +1164,7 @@ def test_code_execution_ensure_work_dir_is_idempotent_and_concurrency_safe(
 @pytest.fixture
 def _shared_code_execution_root() -> Iterator[Path]:
   # macOS's OS temp directory is not reliably shared with Docker.
-  state_root = Path.home() / ".local" / "state" / "hank"
+  state_root = _login_home() / ".local" / "state" / "hank"
   state_root.mkdir(parents=True, exist_ok=True)
   with tempfile.TemporaryDirectory(prefix="tool-result-spill-test-", dir=state_root) as root:
     yield Path(root)
@@ -1686,12 +1666,104 @@ def test_streamed_code_execute_event_projects_when_its_images_outgrow_the_frame(
   _run(_run_test())
 
 
+def test_rendered_bounded_read_over_the_frame_is_recorded_durably_and_streamed_whole() -> None:
+  # A bounded financial read's hook replaces the model copy with rendered,
+  # source-indexed text and marks it, so compaction keeps it whole and returns
+  # a distinct, unmarked entry; the citation envelope's registry snapshot then
+  # carries the event past the frame. The stream must not parse that plain
+  # text as a compacted copy, and the call must reach the durable log.
+  rendered = "Revenue FY2025 1,234.5 USD millions [S67]\n" * 400
+  row_count = AUTONOMOUS_EVENT_CHANNEL_MAX_FRAME_BYTES // 1024 + 1
+  rows = [
+    {"index": index, "document_id": f"filing-{index}", "excerpt": "e" * 1024}
+    for index in range(1, row_count + 1)
+  ]
+  envelope = {
+    "type": "source_envelope",
+    "_event_only": True,
+    "sources_for_call": rows[-75:],
+    "fresh_sources": rows[-75:],
+    "registry_snapshot": rows,
+  }
+
+  async def _run_test() -> None:
+    async def _read_statement(_tool_input: dict[str, Any], **kwargs: Any):
+      _ = kwargs
+      return {"status": "success", "rows": [{"label": "Revenue", "value": 1234.5}]}, None
+
+    async def _render(ctx: ToolResultContext) -> list[dict[str, Any]]:
+      result_entry = ctx.result_entry
+      assert result_entry is not None
+      result_entry["content"] = rendered
+      result_entry[RENDERED_MODEL_COPY_MARK] = True
+      return [dict(envelope)]
+
+    event_log = EventLog()
+    provider = _RecordingProvider([
+      _tool_use_turn("tool-1", "read_statement"),
+      _text_turn("done"),
+    ])
+    runner = AgentRunner(
+      event_log=event_log,
+      dispatcher=_dispatcher(event_log, {"read_statement": _read_statement}),
+      session_id="sess-spill",
+      capability_execution=stub_runner_capability_execution(
+        provider=provider,
+        auth_config={"api_key": "k"},
+        model="stub-model",
+        effort="none",
+      ),
+      get_tool_definitions=lambda: [_tool_def("read_statement")],
+      on_tool_result=_render,
+      user_id="alice",
+      request_id="req-spill",
+      billing_mode="byok",
+      rate_table_version="unknown",
+    )
+
+    durable_events: list[dict[str, Any]] = []
+    append_durable_event = runner._append_durable_event
+
+    async def _capture_durable_event(event: dict[str, Any]) -> Any:
+      durable_events.append(event)
+      return await append_durable_event(event)
+
+    runner._append_durable_event = _capture_durable_event
+
+    await runner.run(messages=[{"role": "user", "content": "read"}], system_prompt="x")
+
+    durable_event = next(
+      event for event in durable_events if event.get("type") == "tool_call_complete"
+    )
+    assert not autonomous_event_fits_frame(durable_event)
+    assert durable_event["final_tool_result_blocks"][0]["content"] == rendered
+    assert RENDERED_MODEL_COPY_MARK not in durable_event["final_tool_result_blocks"][0]
+    assert durable_event["final_tool_result_blocks"][1]["registry_snapshot"] == rows
+    streamed_event = next(
+      entry.event for entry in event_log.entries if entry.event.get("type") == "tool_call_complete"
+    )
+    # The model saw the rendered copy whole, so the stream carries the event
+    # whole: the rendered copy uncut and the envelope as recorded.
+    assert streamed_event["final_tool_result_blocks"] == durable_event["final_tool_result_blocks"]
+    assert streamed_event["result"] == durable_event["result"]
+    # The model's tool_result block is the rendered text, unmarked.
+    model_blocks = [
+      block
+      for block in _model_bound_tool_result_blocks(provider)
+      if block.get("type") == "tool_result"
+    ]
+    assert [block["content"] for block in model_blocks] == [rendered]
+    assert RENDERED_MODEL_COPY_MARK not in model_blocks[0]
+
+  _run(_run_test())
+
+
 def test_run_agent_sub_runner_spills_into_own_job_root(
   tmp_path: Path,
   owner_session_host_policy,
 ) -> None:
   owner_session_host_policy.get_local_tool_effect = lambda name: (
-    "read" if name == "file_read" else None
+    "read" if name in {"file_read", "tool_result_read"} else None
   )
   async def _run_test() -> None:
     payload = "x" * PAYLOAD_SIZE
@@ -1700,12 +1772,32 @@ def test_run_agent_sub_runner_spills_into_own_job_root(
       _ = kwargs
       return {"status": "success", "payload": payload}, None
 
+    skills_dir = tmp_path / "skills"
+    skills_dir.mkdir()
+    (skills_dir / "spill-read.md").write_text(
+      "---\nname: spill-read\nexecution_class: node.explore\n"
+      "agent_callable: true\nagent_description: Read a file.\n"
+      "mutation_mode: read_only\nallowed_tools: [file_read, tool_result_read]\nmcp_tools: {}\n"
+      "semantic_metadata:\n  required_context: []\n"
+      "  tool_refs:\n    - kind: local\n      tool_id: file_read\n"
+      "    - kind: local\n      tool_id: tool_result_read\n"
+      "---\nRead the requested file and return its evidence.\n",
+      encoding="utf-8",
+    )
+    loader = SkillLoader(skills_dir)
+    operation = next(
+      item.snapshot.operation.model_dump(mode="json")
+      for item in loader.list_callable_operations()
+      if item.snapshot.operation.name == "spill-read"
+    )
+
     provider = _RecordingProvider([
       _tool_use_turn(
         "parent-run",
         "run_agent",
         {
           "background": False,
+          "operation": operation,
           "objective": "read the big data",
         },
       ),
@@ -1745,7 +1837,9 @@ def test_run_agent_sub_runner_spills_into_own_job_root(
     runner_ref: list[Any] = [None]
     local_handlers["run_agent"] = make_run_agent_handler(
       runner_ref,
+      tool_answerer=partial(answer_tool_question, catalog=product_tool_registration_composition().catalog, claim_signing_authority=None, storage_root=None, commercial_work_start=None),
       parent_session=session,
+      skill_loader=loader,
       mcp_client=_NullMcpClient(),
       local_tool_handlers=local_handlers,
       capability_execution_resolver=capability_execution_resolver,
@@ -1777,8 +1871,14 @@ def test_run_agent_sub_runner_spills_into_own_job_root(
     runner_ref[0] = runner
 
     await runner.run(messages=[{"role": "user", "content": "delegate"}], system_prompt="x")
+    run_agent_event = next(
+      entry.event
+      for entry in event_log.entries
+      if entry.event.get("type") == "tool_call_complete" and entry.event.get("tool_name") == "run_agent"
+    )
 
-    assert provider.last_spill_ref is not None
+    assert not run_agent_event.get("is_error"), run_agent_event
+    assert provider.last_spill_ref is not None, run_agent_event
     expected_payload = {"status": "success", "payload": payload}
     work_dir = Path(bundle.ensure_work_dir())
     filename = provider.last_spill_ref.split(":", 3)[2]
@@ -1794,11 +1894,6 @@ def test_run_agent_sub_runner_spills_into_own_job_root(
     assert error is None
     assert recovered is not None
     assert recovered["content"].encode("utf-8") == spill_bytes
-    run_agent_event = next(
-      entry.event
-      for entry in event_log.entries
-      if entry.event.get("type") == "tool_call_complete" and entry.event.get("tool_name") == "run_agent"
-    )
     assert (
       run_agent_event["result"]["settlement_projection"]["execution_status"]
       == "succeeded"

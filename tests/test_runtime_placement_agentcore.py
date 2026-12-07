@@ -7,12 +7,16 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from email.utils import formatdate
 from fnmatch import fnmatchcase
+import hmac
+import hashlib
 import json
+import secrets
 from io import BytesIO
 from pathlib import Path
 import stat
 import threading
-from typing import Any
+import time
+from typing import Any, cast
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
@@ -27,21 +31,35 @@ from websockets.exceptions import ConnectionClosed
 from hank_contracts.agent_api import AGENT_API_CLAIM_ENV_VARS
 from hank_contracts.user_claims import derive_user_claim_key
 from agent_gateway.claim_signing_authority import GatewayClaimSigningAuthority
-from agent_gateway.runtime_placement import DESK_LEASE_SECONDS, DeskLeaseRefused, RuntimePlacement
+from agent_gateway.runtime_placement import (
+  DESK_LEASE_SECONDS, RUNTIME_UNRESPONSIVE_WINDOW_SECONDS, DeskLeaseRefused, RuntimeBusy, RuntimePlacement,
+)
 from agent_gateway.runtime_placement_agentcore import (
   AgentCoreRuntimeBackend,
   desk_observer_policy,
   desk_prelease_policy,
   desk_session_policy,
   generate_ws_connection,
+  mint_desk_credentials,
+  mint_observer_credentials,
 )
 from agent_gateway.runtime_tunnel import TunnelEndpoint, TunnelRequest, TunnelResponse
+from agent_gateway.runtime_tunnel import attach_hello_frame, parse_attach_proof
+from agent_gateway.user_identity_mapping import placed_own_key_rows
+from v1_bundle_fixture import downgrade_bundle
 from hank_model_transport.user_runtime_credentials import (
+  ALLOWED_PER_USER_CHANNELS,
+  derive_runtime_channel_key,
+  bundle_from_json,
+  tunnel_attach_proof,
   DeskReplica,
   USER_RUNTIME_CREDENTIALS_FILE_ENV,
   UserRuntimeIdentity,
-  derive_approval_claim_key,
+  claim_user_id,
+  placement_approval_claim_key,
+  PredecessorInstance,
   load_user_runtime_credentials,
+  mint_placement_secret,
 )
 
 
@@ -51,9 +69,11 @@ RUNTIME_QUALIFIER = "ai_0123456789ab_abcdef012345"
 ROLE_ARN = "arn:aws:iam::123456789012:role/desk-replica"
 BUCKET = "private-desk-replicas"
 SESSION_HEADER = "X-Amzn-Bedrock-AgentCore-Runtime-Session-Id"
+# What the edge presents to the runtime at init; the fake runtime does not check it.
+LOGIN_KEY = "alice-runtime-login-key"
 IDENTITY = UserRuntimeIdentity(
-  key="alice-private-api-key", channel="excel", slug="alice",
-  email="alice@example.test", risk_user_id=17, role="analyst", capabilities=("research",),
+  slug="alice",
+  email="alice@example.test", risk_user_id=17, role="invite", capabilities=("research",),
 )
 SHARED_ENV = {
   "AGENT_API_USER_CLAIM_HMAC_KEY": ORG_KEY,
@@ -190,13 +210,23 @@ class _FakeRuntime:
     self.connections: dict[str, ServerConnection] = {}
     self.bootstraps: list[tuple[str, dict[str, Any]]] = []
     self.credential_updates: list[tuple[str, dict[str, Any]]] = []
+    self.session_bundles: dict[str, dict[str, Any]] = {}
+    # (session, verified) per proof the edge answered a nonce with; sessions refused with 1008.
+    self.attach_proofs: list[tuple[str, bool]] = []
+    self.attach_refusals: list[str] = []
+    self.always_ask_proof = False
     self.initializations: dict[str, dict[str, Any]] = {}
     self.leases: dict[str, dict[str, Any]] = {}
     self.next_epoch = 41
+    # Epoch facts desk_sync would have written into the lease it hands the edge.
+    self.lease_facts: dict[str, Any] = {}
     self.refusal: str | None = None
     # Admission frames the edge sent, and sessions that will not acknowledge them.
     self.admissions: list[tuple[str, dict[str, Any]]] = []
     self.admission_silent: set[str] = set()
+    # Whole-desk flush frames the edge sent, and how each session answers (None: never).
+    self.flushes: list[tuple[str, dict[str, Any]]] = []
+    self.flush_answers: dict[str, dict[str, Any] | None] = {}
     self.refusal_writer: dict[str, Any] | None = None
     self.lease_override: dict[str, Any] | None = None
     self.writer_owner: Any = None
@@ -207,6 +237,7 @@ class _FakeRuntime:
     self.changed = threading.Condition()
     self.stream_release: asyncio.Event | None = None
     self.lease_gate: asyncio.Event | None = None
+    self.after_lease_gate: threading.Event | None = None
     self.ready_gate: asyncio.Event | None = None
     self.health_status = 200
     self.thread.start()
@@ -237,6 +268,22 @@ class _FakeRuntime:
   async def _connection(self, websocket: ServerConnection) -> None:
     assert websocket.request is not None
     session_id = websocket.request.headers[SESSION_HEADER]
+    # Speak the adapter's attach handshake: a nonce only once this session holds a bundle.
+    bundle_json = self.session_bundles.get(session_id)
+    bundle = bundle_from_json(bundle_json) if bundle_json is not None else None
+    nonce = secrets.token_hex(32) if bundle is not None or self.always_ask_proof else None
+    await websocket.send(attach_hello_frame(nonce))
+    if nonce is not None:
+      try:
+        proof = parse_attach_proof(await asyncio.wait_for(websocket.recv(), 3))
+      except (ConnectionClosed, TimeoutError):
+        return
+      verified = bundle is not None and hmac.compare_digest(tunnel_attach_proof(bundle, nonce), proof)
+      self.attach_proofs.append((session_id, verified))
+      if not verified:
+        self.attach_refusals.append(session_id)
+        await websocket.close(code=1008)
+        return
     self.connections[session_id] = websocket
 
     async def send(text: str) -> None:
@@ -250,8 +297,12 @@ class _FakeRuntime:
           self.initializations.setdefault(session_id, body)
         elif kind == "credentials":
           self.credential_updates.append((session_id, body))
+          if "bundle" in body:
+            self.session_bundles[session_id] = body["bundle"]
         elif kind == "admission":
           self.admissions.append((session_id, body))
+        elif kind == "flush":
+          self.flushes.append((session_id, body))
         else:
           raise AssertionError(f"Unexpected edge control: {kind}")
         self.changed.notify_all()
@@ -276,13 +327,19 @@ class _FakeRuntime:
           self.leases[session_id] = {
             "epoch": self.next_epoch, "holder": f"runtime-{session_id}",
             "expires_at": (datetime.now(timezone.utc) + timedelta(seconds=DESK_LEASE_SECONDS)).timestamp(),
-            "state": "held",
+            "state": "held", **self.lease_facts,
           }
           self.next_epoch += 1
         await endpoint.control("lease", self.leases[session_id] if self.lease_override is None else self.lease_override)
+        if self.after_lease_gate is not None:
+          self.after_lease_gate.wait(timeout=30)
       elif kind == "admission":
         if session_id not in self.admission_silent:
           await endpoint.control("admission", body)
+      elif kind == "flush":
+        answer = self.flush_answers.get(session_id, {"durable": True})
+        if answer is not None:
+          await endpoint.control("flush", {"seq": body["seq"], **answer})
       elif kind == "credentials":
         if "bundle" in body:
           assert body["bundle"]["generation"] == self.leases[session_id]["epoch"]
@@ -317,6 +374,9 @@ class _FakeRuntime:
           ("content-type", "text/event-stream"), ("x-runtime-response", "preserved"),
           ("set-cookie", "one=1"), ("set-cookie", "two=2"),
         ], stream())
+      if path == "/api/never-answers":
+        # The request frame has been read; the runtime never answers it.
+        await asyncio.Event().wait()
       if path == "/api/egress-probe":
         response = await endpoint.request(
           "POST", "/risk/api/positions?book=long%2Fshort",
@@ -430,6 +490,12 @@ def aws_session() -> _FakeSession:
 
 
 @pytest.fixture
+def egress_approval_keys() -> list[str]:
+  """The sealed approval claim key each egress handler was built with, in build order."""
+  return []
+
+
+@pytest.fixture
 def egress_calls() -> list[tuple[UserRuntimeIdentity, str, int, Mapping[str, str]]]:
   return []
 
@@ -437,6 +503,11 @@ def egress_calls() -> list[tuple[UserRuntimeIdentity, str, int, Mapping[str, str
 @pytest.fixture
 def egress_requests() -> list[TunnelRequest]:
   return []
+
+
+@pytest.fixture
+def agentcore_extra_env() -> dict[str, str]:
+  return SHARED_ENV
 
 
 @pytest.fixture
@@ -448,13 +519,16 @@ def runtime_qualifier() -> str:
 def backend(
   tmp_path: Path, fake_runtime: _FakeRuntime, aws_session: _FakeSession,
   egress_calls: list[tuple[UserRuntimeIdentity, str, int, Mapping[str, str]]],
-  egress_requests: list[TunnelRequest], runtime_qualifier: str,
+  egress_approval_keys: list[str],
+  egress_requests: list[TunnelRequest], runtime_qualifier: str, agentcore_extra_env: dict[str, str],
   monkeypatch: pytest.MonkeyPatch,
 ) -> Iterator[AgentCoreRuntimeBackend]:
   def egress_factory(
-    identity: UserRuntimeIdentity, storage_id: str, placement_generation: int, config: Mapping[str, str],
+    identity: UserRuntimeIdentity, storage_id: str, placement_generation: int, approval_claim_key: str,
+    config: Mapping[str, str],
   ) -> Any:
     egress_calls.append((identity, storage_id, placement_generation, dict(config)))
+    egress_approval_keys.append(approval_claim_key)
 
     async def handle(request: TunnelRequest) -> TunnelResponse:
       egress_requests.append(request)
@@ -462,11 +536,14 @@ def backend(
 
     return handle
 
+  monkeypatch.setattr(
+    "agent_gateway.runtime_placement_agentcore._synchronised_edge_clock", lambda: (time.time(), 0.002),
+  )
   runtime = AgentCoreRuntimeBackend(
     placement_root=tmp_path / "placements", org_claim_key=ORG_KEY,
     runtime_arn=RUNTIME_ARN, runtime_qualifier=runtime_qualifier,
     desk_bucket=BUCKET, desk_role_arn=ROLE_ARN,
-    extra_env=SHARED_ENV, egress_factory=egress_factory,
+    extra_env=agentcore_extra_env, egress_factory=egress_factory,
     session=aws_session, connect=fake_runtime.connect, ready_timeout=5,
   )
   monkeypatch.setattr(
@@ -495,7 +572,7 @@ def test_desk_session_policy_grants_only_the_users_replica_prefix() -> None:
     "Statement": [
       {
         "Effect": "Allow",
-        "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"],
+        "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject", "s3:AbortMultipartUpload"],
         "Resource": f"arn:aws:s3:::{BUCKET}/users/17/*",
         "Condition": {"DateLessThan": {"aws:CurrentTime": "2026-10-30T12:34:56.123456Z"}},
       },
@@ -509,6 +586,39 @@ def test_desk_session_policy_grants_only_the_users_replica_prefix() -> None:
       },
     ],
   }
+
+
+def test_only_the_replica_writing_policy_may_abort_a_multipart_upload() -> None:
+  deadline = LEASE_DEADLINE.timestamp()
+  abort = "s3:AbortMultipartUpload"
+  assert abort in json.dumps(desk_session_policy(BUCKET, "17", deadline))
+  assert abort not in json.dumps(desk_prelease_policy(BUCKET, "17", deadline))
+  assert abort not in json.dumps(desk_observer_policy(BUCKET, "17", deadline))
+
+
+def test_the_module_level_minters_assume_the_desk_role_under_each_session_name_and_policy() -> None:
+  sts = _FakeSession()
+  deadline = LEASE_DEADLINE.timestamp()
+  prelease = mint_desk_credentials(sts, role_arn=ROLE_ARN, bucket=BUCKET, storage_id="17", expires_at=deadline)
+  held = mint_desk_credentials(
+    sts, role_arn=ROLE_ARN, bucket=BUCKET, storage_id="17", expires_at=deadline, generation=41,
+  )
+  observer = mint_observer_credentials(
+    sts, role_arn=ROLE_ARN, bucket=BUCKET, storage_id="17", expires_at=deadline,
+  )
+  assert [(call["RoleSessionName"], json.loads(call["Policy"])) for call in sts.assume_calls] == [
+    ("hank-desk-17-prelease", desk_prelease_policy(BUCKET, "17", deadline)),
+    ("hank-desk-17-g41", desk_session_policy(BUCKET, "17", deadline)),
+    ("hank-desk-17-observer", desk_observer_policy(BUCKET, "17", deadline)),
+  ]
+  assert all(call["RoleArn"] == ROLE_ARN and call["DurationSeconds"] == 900 for call in sts.assume_calls)
+  # The credential carries the lease deadline, not the STS session expiry.
+  assert prelease == {
+    "AccessKeyId": "DESKACCESS1", "SecretAccessKey": "desk-secret-1", "SessionToken": "desk-token-1",
+    "Expiration": "2026-10-30T12:34:56.123456Z",
+  }
+  assert held["AccessKeyId"] == "DESKACCESS2" and observer["AccessKeyId"] == "DESKACCESS3"
+  assert held["Expiration"] == observer["Expiration"] == prelease["Expiration"]
 
 
 def test_prelease_policy_can_only_cas_writer_and_read_desk_until_deadline() -> None:
@@ -708,6 +818,7 @@ def test_cold_start_mints_prelease_only_after_websocket_connects(
 def test_start_bootstraps_private_bundle_without_shared_authority(
   backend: AgentCoreRuntimeBackend, fake_runtime: _FakeRuntime, aws_session: _FakeSession,
   egress_calls: list[tuple[UserRuntimeIdentity, str, int, Mapping[str, str]]],
+  egress_approval_keys: list[str],
 ) -> None:
   placement = backend.start("17", IDENTITY, _desk())
   assert placement.state == "ready"
@@ -721,17 +832,21 @@ def test_start_bootstraps_private_bundle_without_shared_authority(
   bundle = load_user_runtime_credentials({USER_RUNTIME_CREDENTIALS_FILE_ENV: placement.bundle_path})
   assert bundle is not None
   assert bundle.user == IDENTITY
+  assert bundle.placement == "agentcore"
+  assert bundle.predecessor_stopped_generation is None
   assert bundle.desk == _desk()
   assert bundle.generation == placement.generation
   assert bundle.claim_signing.key == derive_user_claim_key(
-    ORG_KEY, "alice", "alice@example.test",
+    ORG_KEY, claim_user_id(IDENTITY), "alice@example.test",
   )
-  assert bundle.approval_claim_signing.key == derive_approval_claim_key(
-    ORG_KEY, "alice", "alice@example.test", placement.generation,
-  )
+  assert bundle.approval_claim_signing.key == placement_approval_claim_key(bundle.placement_secret)
   assert fake_runtime.bootstraps[0][0] == placement.handle
   bootstrap = fake_runtime.bootstraps[0][1]
-  assert set(bootstrap) == {"storage_id", "desk", "env", "lease_seconds"}
+  assert set(bootstrap) == {
+    "storage_id", "desk", "env", "lease_seconds", "edge_sent_at", "edge_sent_maxerror_s", "session_id",
+  }
+  assert bootstrap["session_id"].startswith(f"{placement.handle}:")
+  assert len(bootstrap["session_id"]) > len(placement.handle) + 1
   assert bootstrap["storage_id"] == placement.storage_id
   assert bootstrap["lease_seconds"] == DESK_LEASE_SECONDS
   assert fake_runtime.credential_updates[0][1]["bundle"] == json.loads(bundle_path.read_text())
@@ -778,6 +893,10 @@ def test_start_bootstraps_private_bundle_without_shared_authority(
   held_deadline = json.loads(held["Policy"])["Statement"][0]["Condition"]["DateLessThan"]["aws:CurrentTime"]
   assert fake_runtime.credential_updates[0][1]["desk"]["Expiration"] == held_deadline
   assert egress_calls == [(IDENTITY, "17", placement.generation, SHARED_ENV)]
+  # The edge handler is built with the bundle's sealed approval claim key, nothing derived from the org key.
+  sealed = load_user_runtime_credentials({USER_RUNTIME_CREDENTIALS_FILE_ENV: placement.bundle_path})
+  assert sealed is not None
+  assert egress_approval_keys == [sealed.approval_claim_signing.key]
   assert fake_runtime.product_requests == []
   assert backend.health(placement)
   assert fake_runtime.product_requests[-1] == (
@@ -796,12 +915,11 @@ def test_start_bootstraps_private_bundle_without_shared_authority(
   for path in (backend.store.path, Path(str(backend.store.path) + "-wal")):
     if path.exists():
       for secret in (
-        ORG_KEY, IDENTITY.key, bundle.claim_signing.key,
+        ORG_KEY, bundle.claim_signing.key,
         bundle.approval_claim_signing.key, "desk-secret-1", "edge-secret",
       ):
         assert secret.encode() not in path.read_bytes()
   assert ORG_KEY not in repr(backend)
-  assert IDENTITY.key not in repr(backend)
 
 
 @pytest.mark.parametrize("writer_state", ("held", "released"))
@@ -874,12 +992,13 @@ def test_stop_uses_runtime_session_and_replacement_advances_generation(
   assert replacement_bundle.desk == original_bundle.desk
   assert replacement_bundle.generation == replacement.generation
   assert replacement_bundle.claim_signing.key == derive_user_claim_key(
-    ORG_KEY, IDENTITY.slug, IDENTITY.email,
+    ORG_KEY, claim_user_id(IDENTITY), IDENTITY.email,
   )
   assert replacement_bundle.claim_signing.key == original_bundle.claim_signing.key
-  assert replacement_bundle.approval_claim_signing.key == derive_approval_claim_key(
-    ORG_KEY, IDENTITY.slug, IDENTITY.email, replacement.generation,
+  assert replacement_bundle.approval_claim_signing.key == placement_approval_claim_key(
+    replacement_bundle.placement_secret,
   )
+  assert replacement_bundle.placement_secret != original_bundle.placement_secret
   assert replacement_bundle.approval_claim_signing.key != original_bundle.approval_claim_signing.key
   original_approval_authority = GatewayClaimSigningAuthority(original_bundle.approval_claim_signing.key)
   replacement_approval_authority = GatewayClaimSigningAuthority(replacement_bundle.approval_claim_signing.key)
@@ -931,7 +1050,38 @@ def test_stop_uses_runtime_session_and_replacement_advances_generation(
   }
 
 
-@pytest.mark.parametrize("mismatch", ("generation", "generic_key", "approval_key", "both"))
+@pytest.mark.parametrize("found", ["v1", "v2", "v3"])
+@pytest.mark.parametrize("running", [True, False])
+def test_a_placement_whose_bundle_has_another_schema_version_is_re_minted_in_place(
+  backend: AgentCoreRuntimeBackend, fake_runtime: _FakeRuntime, aws_session: _FakeSession,
+  caplog: pytest.LogCaptureFixture, running: bool, found: str,
+) -> None:
+  first = backend.start("17", IDENTITY, _desk())
+  old_handle = first.handle
+  if not running:
+    first = backend.stop(first)
+    assert first.state == "stopped"
+  stops_before = len(aws_session.stop_calls)
+  downgrade_bundle(first.bundle_path, found, ORG_KEY)
+
+  with caplog.at_level("WARNING", logger="agent_gateway.runtime_placement"):
+    second = backend.start("17", IDENTITY, _desk())
+
+  assert second.state == "ready" and second.generation == first.generation + 1
+  assert second.handle != old_handle
+  # The old session is stopped by its row's handle (already so when it was stopped before).
+  if running:
+    assert aws_session.stop_calls[stops_before]["runtimeSessionId"] == old_handle
+  assert f"bundle schema user-runtime-credentials.{found} -> user-runtime-credentials.v4: re-minting storage 17" in caplog.text
+  bundle = load_user_runtime_credentials({USER_RUNTIME_CREDENTIALS_FILE_ENV: second.bundle_path})
+  assert bundle is not None and bundle.generation == second.generation
+  assert bundle.approval_claim_signing.key == placement_approval_claim_key(bundle.placement_secret)
+  assert backend.start("17", IDENTITY, _desk()) == second
+
+
+@pytest.mark.parametrize(
+  "mismatch", ("generation", "generic_key", "approval_key", "both", "approval_key_non_ascii", "approval_key_previous_placement"),
+)
 def test_ready_bundle_must_match_current_placement_generation(
   backend: AgentCoreRuntimeBackend, fake_runtime: _FakeRuntime, mismatch: str,
 ) -> None:
@@ -942,12 +1092,18 @@ def test_ready_bundle_must_match_current_placement_generation(
     stale_bundle["generation"] = first.generation + 1
   if mismatch == "generic_key":
     stale_bundle["claim_signing"]["key"] = derive_user_claim_key(
-      "other-org-authority-at-least-32-bytes", IDENTITY.slug, IDENTITY.email,
+      "other-org-authority-at-least-32-bytes", claim_user_id(IDENTITY), IDENTITY.email,
     )
   if mismatch in ("approval_key", "both"):
-    stale_bundle["approval_claim_signing"]["key"] = derive_approval_claim_key(
-      ORG_KEY, IDENTITY.slug, IDENTITY.email, first.generation + 1,
-    )
+    # A key that does not come from the bundle's own sealed secret (here: one the org key derives).
+    stale_bundle["approval_claim_signing"]["key"] = hmac.new(
+      ORG_KEY.encode(), b"user-claim-approval.v2", hashlib.sha256,
+    ).hexdigest()
+  if mismatch == "approval_key_non_ascii":
+    # A corrupted or edited bundle: re-minted, never a TypeError out of the constant-time compare.
+    stale_bundle["approval_claim_signing"]["key"] = "clé-π-\u2603"
+  if mismatch == "approval_key_previous_placement":
+    stale_bundle["approval_claim_signing"]["key"] = placement_approval_claim_key(mint_placement_secret())
   bundle_path.write_text(json.dumps(stale_bundle))
 
   replacement = backend.start("17", IDENTITY, _desk())
@@ -958,14 +1114,110 @@ def test_ready_bundle_must_match_current_placement_generation(
   assert bundle is not None
   assert bundle.generation == replacement.generation
   assert bundle.claim_signing.key == derive_user_claim_key(
-    ORG_KEY, IDENTITY.slug, IDENTITY.email,
+    ORG_KEY, claim_user_id(IDENTITY), IDENTITY.email,
   )
-  assert bundle.approval_claim_signing.key == derive_approval_claim_key(
-    ORG_KEY, IDENTITY.slug, IDENTITY.email, replacement.generation,
-  )
+  assert bundle.approval_claim_signing.key == placement_approval_claim_key(bundle.placement_secret)
   assert fake_runtime.credential_updates[-1][1]["bundle"]["generation"] == replacement.generation
   assert backend.start("17", IDENTITY, _desk()) == replacement
   assert len(fake_runtime.bootstraps) == 2
+
+
+def test_a_ready_session_whose_health_goes_unanswered_is_refused_busy_until_the_window_then_replaced(
+  backend: AgentCoreRuntimeBackend, fake_runtime: _FakeRuntime, aws_session: _FakeSession,
+  monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  """Busy is not dead on AgentCore too: an unanswered health check of a session the edge holds no terminal
+  failure for stops nothing; an answer clears it; only unanswered checks spanning the window replace it."""
+  first = backend.start("17", IDENTITY, _desk())
+  clock = [0.0]
+  monkeypatch.setattr(backend, "_clock", lambda: clock[0])
+  # Each sign-in's wait advances the injected clock; a whole wait is one unanswered check.
+  monkeypatch.setattr(backend, "_sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+  fake_runtime.health_status = 503
+  for now in (0.0, 100.0, RUNTIME_UNRESPONSIVE_WINDOW_SECONDS - 1):
+    clock[0] = now
+    with pytest.raises(RuntimeBusy):
+      backend.start("17", IDENTITY, _desk())
+  assert aws_session.stop_calls == []
+  assert backend.store.get("17") == first
+  fake_runtime.health_status = 200
+  assert backend.start("17", IDENTITY, _desk()) == first  # it answers again: reused, silence cleared
+
+  fake_runtime.health_status = 503
+  for now in (1000.0, 1000.0 + RUNTIME_UNRESPONSIVE_WINDOW_SECONDS / 2):
+    clock[0] = now
+    with pytest.raises(RuntimeBusy):
+      backend.start("17", IDENTITY, _desk())
+  assert aws_session.stop_calls == []
+  clock[0] = 1000.0 + RUNTIME_UNRESPONSIVE_WINDOW_SECONDS
+  replaced = backend.start("17", IDENTITY, _desk())
+  assert replaced.generation == first.generation + 1 and replaced.handle != first.handle
+  assert [call["runtimeSessionId"] for call in aws_session.stop_calls] == [first.handle]
+
+
+def test_a_ready_session_that_failed_for_good_is_re_minted_at_once(
+  backend: AgentCoreRuntimeBackend, fake_runtime: _FakeRuntime, aws_session: _FakeSession,
+  monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  first = backend.start("17", IDENTITY, _desk())
+  assert first.handle is not None
+  monkeypatch.setattr(backend, "_clock", lambda: 0.0)  # no window has passed: gone needs none
+  # What `_maintain` records when a session can never serve again (a refused lease or boot).
+  with backend._sessions_guard:
+    backend._sessions[first.handle].error = DeskLeaseRefused("runtime no longer holds its desk writer lease", record=None)
+  replaced = backend.start("17", IDENTITY, _desk())
+  assert replaced.generation == first.generation + 1 and replaced.handle != first.handle
+  assert [call["runtimeSessionId"] for call in aws_session.stop_calls] == [first.handle]
+
+
+def test_five_key_channels_of_one_user_init_through_the_router_on_one_session(
+  backend: AgentCoreRuntimeBackend, fake_runtime: _FakeRuntime,
+) -> None:
+  # The public path: the router verifies each channel's roster key and starts the one user's
+  # placement through `start`. Only the first init places; every later channel reaches the same
+  # session under the credential derived for it, never a null key and never the roster key.
+  from api.user_runtime_router import build_user_runtime_router
+
+  channels = ("cli", "excel", "mcp", "telegram", "tui")
+  keys = {channel: f"agentcore-router-{channel}-key" for channel in channels}
+  roster = {
+    hashlib.sha256(key.encode()).hexdigest(): {
+      "channel": channel, "slug": "alice", "email": "alice@example.test",
+      "risk_user_id": 17, "role": "invite", "capabilities": ["research"],
+    }
+    for channel, key in keys.items()
+  }
+  app = build_user_runtime_router(
+    store=backend.store, backend=backend, roster_hash_to_identity=roster, org_claim_key=ORG_KEY,
+    approval_service=cast(Any, object()),
+  )
+
+  async def scenario() -> list[str]:
+    handles: list[str | None] = []
+    async with httpx.AsyncClient(
+      transport=httpx.ASGITransport(app=app), base_url="http://edge.test", timeout=30,
+    ) as client:
+      for channel in channels:
+        response = await client.post(
+          "/api/chat/init", json={"api_key": keys[channel], "context": {"channel": channel}},
+        )
+        assert response.status_code == 200, (channel, response.text)
+        placement = backend.store.get("17")
+        assert placement is not None and placement.generation == 41
+        handles.append(placement.handle)
+    assert len(set(handles)) == 1
+    return [
+      json.loads(request.body)["api_key"]
+      for _session, request in fake_runtime.product_requests if request.path.endswith("/chat/init")
+    ]
+
+  presented = asyncio.run(asyncio.wait_for(scenario(), timeout=60))
+  running = load_user_runtime_credentials(
+    {USER_RUNTIME_CREDENTIALS_FILE_ENV: backend.store.get("17").bundle_path},  # pyright: ignore[reportOptionalMemberAccess]
+  )
+  assert running is not None
+  assert presented == [derive_runtime_channel_key(running.placement_secret, channel) for channel in channels]
+  assert len(fake_runtime.bootstraps) == 1
 
 
 def test_transport_initialization_and_streaming_preserve_http_request_and_response(
@@ -979,7 +1231,7 @@ def test_transport_initialization_and_streaming_preserve_http_request_and_respon
     async with httpx.AsyncClient(
       transport=backend.transport(placement), base_url="http://user-runtime", timeout=5,
     ) as client:
-      initialized = await client.post("/api/chat/init", json={"api_key": IDENTITY.key})
+      initialized = await client.post("/api/chat/init", json={"api_key": LOGIN_KEY})
       assert initialized.status_code == 200
       assert initialized.json()["session_id"] == f"product-{placement.handle}"
       token = initialized.json()["session_token"]
@@ -1051,7 +1303,15 @@ def test_socket_reconnect_reuses_session_and_idempotent_bootstrap(
   fake_runtime.drop(placement.handle)
   fake_runtime.wait_bootstraps(2)
   assert backend.health(placement)
+  # A re-send within one instance keeps its key; the equality below also covers it.
+  assert fake_runtime.bootstraps[0][1]["session_id"] == fake_runtime.bootstraps[1][1]["session_id"]
   assert backend.store.get("17") == placement
+  stamps = [body.pop("edge_sent_at") for _, body in fake_runtime.bootstraps]
+  assert all(stamp > 0 for stamp in stamps)
+  assert [body.pop("edge_sent_maxerror_s") for _, body in fake_runtime.bootstraps] == [0.002, 0.002]
+  first_bootstrap = {
+    key: value for key, value in first_bootstrap.items() if key not in {"edge_sent_at", "edge_sent_maxerror_s"}
+  }
   assert fake_runtime.bootstraps == [
     (placement.handle, first_bootstrap),
     (placement.handle, {
@@ -1073,11 +1333,64 @@ def test_socket_reconnect_reuses_session_and_idempotent_bootstrap(
     async with httpx.AsyncClient(
       transport=backend.transport(placement), base_url="http://user-runtime", timeout=5,
     ) as client:
-      response = await client.post("/api/chat/init", json={"api_key": IDENTITY.key})
+      response = await client.post("/api/chat/init", json={"api_key": LOGIN_KEY})
       assert response.status_code == 200
       assert response.json()["session_id"] == f"product-{placement.handle}"
 
   asyncio.run(asyncio.wait_for(scenario(), timeout=10))
+
+
+def test_reconnect_after_credentials_answers_the_attach_nonce_with_a_verifying_proof(
+  backend: AgentCoreRuntimeBackend, fake_runtime: _FakeRuntime,
+) -> None:
+  placement = backend.start("17", IDENTITY, _desk())
+  assert placement.handle is not None
+  # The first dial precedes any bundle delivery: the runtime asked for no proof.
+  assert fake_runtime.attach_proofs == []
+  fake_runtime.drop(placement.handle)
+  fake_runtime.wait_bootstraps(2)
+  assert backend.health(placement)
+  assert fake_runtime.attach_proofs == [(placement.handle, True)]
+  assert fake_runtime.attach_refusals == []
+
+  async def scenario() -> None:
+    async with httpx.AsyncClient(
+      transport=backend.transport(placement), base_url="http://user-runtime", timeout=5,
+    ) as client:
+      response = await client.post("/api/chat/init", json={"api_key": LOGIN_KEY})
+      assert response.status_code == 200
+
+  asyncio.run(asyncio.wait_for(scenario(), timeout=10))
+
+
+def test_edge_without_a_bundle_sends_no_proof_and_builds_no_endpoint(
+  backend: AgentCoreRuntimeBackend, fake_runtime: _FakeRuntime,
+) -> None:
+  from agent_gateway.runtime_placement_agentcore import _Session
+
+  fake_runtime.always_ask_proof = True
+  state = _Session("17", IDENTITY, "unminted-session-handle-0123456789abcdef")
+  state.bootstrap = {"storage_id": "17"}
+  with backend._sessions_guard:
+    backend._sessions[state.handle] = state
+  try:
+    async def launch() -> None:
+      state.task = asyncio.create_task(backend._maintain(state))
+
+    backend._submit(launch()).result(timeout=5)
+    # The edge refuses each dial (raising internally) and redials after its 1 s pause.
+    deadline = time.monotonic() + 8
+    while len(fake_runtime.connect_calls) < 2 and time.monotonic() < deadline:
+      time.sleep(0.05)
+    assert len(fake_runtime.connect_calls) >= 2
+    assert fake_runtime.attach_proofs == []
+    assert fake_runtime.bootstraps == []
+    assert state.endpoint is None
+  finally:
+    with backend._sessions_guard:
+      backend._sessions.pop(state.handle, None)
+    assert state.task is not None
+    backend._loop.call_soon_threadsafe(state.task.cancel)  # type: ignore[union-attr]
 
 
 def test_self_admission_close_is_acknowledged_redelivered_on_reconnect_and_reopened(
@@ -1112,6 +1425,68 @@ def test_self_admission_close_is_acknowledged_redelivered_on_reconnect_and_reope
   assert fake_runtime.admissions[-1][1]["closed"] is True
   assert backend.health(placement)
 
+
+
+def test_a_replacement_stop_waits_for_the_runtimes_whole_desk_flush_before_stopping_the_session(
+  backend: AgentCoreRuntimeBackend, fake_runtime: _FakeRuntime, aws_session: _FakeSession,
+) -> None:
+  placement = backend.start("17", IDENTITY, _desk())
+  stopped = backend.stop(placement, require_durable=True)
+  assert stopped.state == "stopped"
+  assert [session for session, _ in fake_runtime.flushes] == [placement.handle]
+  assert len(aws_session.stop_calls) == 1
+  controls = [frame["kind"] for frame in fake_runtime.edge_frames if frame["t"] == "control"]
+  assert controls.count("flush") == 1
+
+
+@pytest.mark.parametrize("answer", [
+  pytest.param({"durable": False, "reason": "the replica is behind"}, id="refused"),
+  pytest.param(None, id="silent"),
+  pytest.param({"durable": True, "surprise": 1}, id="malformed"),
+])
+def test_a_flush_the_runtime_refuses_or_does_not_answer_defers_the_stop(
+  answer: dict[str, Any] | None, backend: AgentCoreRuntimeBackend, fake_runtime: _FakeRuntime,
+  aws_session: _FakeSession, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  from agent_gateway.desk_durability import DeskNotDurable
+
+  monkeypatch.setattr("agent_gateway.runtime_placement_agentcore.DESK_FLUSH_ACK_SECONDS", 0.3)
+  placement = backend.start("17", IDENTITY, _desk())
+  assert placement.handle is not None
+  fake_runtime.flush_answers[placement.handle] = answer
+  with pytest.raises(DeskNotDurable):
+    backend.stop(placement, require_durable=True)
+  assert aws_session.stop_calls == []
+  assert backend.store.get("17") == placement  # the row still routes to the runtime
+  assert backend.health(placement)
+  fake_runtime.flush_answers[placement.handle] = {"durable": True}
+  assert backend.stop(placement, require_durable=True).state == "stopped"  # the deferred stop is retried
+  assert len(aws_session.stop_calls) == 1
+
+
+def test_a_refused_flush_names_the_runtimes_reason(
+  backend: AgentCoreRuntimeBackend, fake_runtime: _FakeRuntime,
+) -> None:
+  from agent_gateway.desk_durability import DeskNotDurable
+
+  placement = backend.start("17", IDENTITY, _desk())
+  assert placement.handle is not None
+  fake_runtime.flush_answers[placement.handle] = {"durable": False, "reason": "semantic.json does not exist"}
+  with pytest.raises(DeskNotDurable, match="semantic.json does not exist"):
+    backend.stop(placement, require_durable=True)
+
+
+def test_an_ordinary_stop_and_a_runtime_the_edge_holds_no_tunnel_to_ask_no_flush(
+  backend: AgentCoreRuntimeBackend, fake_runtime: _FakeRuntime, aws_session: _FakeSession,
+) -> None:
+  placement = backend.start("17", IDENTITY, _desk())
+  backend.stop(placement)
+  assert fake_runtime.flushes == []
+  # A placement whose session this edge no longer holds cannot be asked; its stop is not refused.
+  orphan = replace(placement, handle="hank-u17-not-held", generation=placement.generation + 1)
+  backend.store.upsert(orphan)
+  assert backend.stop(orphan, require_durable=True).state == "stopped"
+  assert fake_runtime.flushes == []
 
 
 def test_desk_credentials_remint_only_on_actual_lease_deadline_and_reconnect(
@@ -1252,7 +1627,7 @@ def test_stop_wakes_http_request_waiting_for_reconnect_readiness(
     async with httpx.AsyncClient(
       transport=backend.transport(placement), base_url="http://user-runtime", timeout=5,
     ) as client:
-      request = asyncio.create_task(client.post("/api/chat/init", json={"api_key": IDENTITY.key}))
+      request = asyncio.create_task(client.post("/api/chat/init", json={"api_key": LOGIN_KEY}))
       try:
         assert await asyncio.to_thread(waiting.wait, 5)
         stopped = backend.stop(placement)
@@ -1275,7 +1650,10 @@ def test_stop_wakes_http_request_waiting_for_reconnect_readiness(
 
 @pytest.mark.parametrize("refused_record", [
   None,
-  {"epoch": 900, "holder": "another-runtime", "expires_at": 1793370000.0, "state": "held"},
+  {
+    "epoch": 900, "holder": "another-runtime", "expires_at": 1793370000.0, "state": "held",
+    "took_over": "expired", "predecessor_released": False, "unmirrored": [],
+  },
 ])
 def test_refused_restore_surfaces_finding_without_placement_bundle_or_generation(
   backend: AgentCoreRuntimeBackend, fake_runtime: _FakeRuntime, aws_session: _FakeSession,
@@ -1316,8 +1694,13 @@ def test_lease_control_parses_writer_record_before_minting_or_placement(
   from pydantic import ValidationError
 
   fake_runtime.lease_override = bad_record
-  with pytest.raises(ValidationError):
-    backend.start("17", IDENTITY, _desk())
+  fake_runtime.after_lease_gate = threading.Event()
+  try:
+    with pytest.raises(ValidationError):
+      backend.start("17", IDENTITY, _desk())
+    backend.close()
+  finally:
+    fake_runtime.after_lease_gate.set()
   assert backend.store.get("17") is None
   assert not (backend.placement_root / "17" / "bundle.json").exists()
   assert len(aws_session.assume_calls) == 1
@@ -1429,6 +1812,44 @@ def test_shutdown_writer_proof_failure_is_non_successful_and_retains_handle(
   assert aws_session.stop_calls[-1]["qualifier"] == RUNTIME_QUALIFIER
 
 
+def test_an_instance_without_the_bundle_before_the_lease_gets_a_new_session_id(
+  backend: AgentCoreRuntimeBackend, fake_runtime: _FakeRuntime,
+) -> None:
+  from agent_gateway.runtime_placement_agentcore import _Session
+
+  fake_runtime.hold_lease()
+  pending = _Session("19", replace(IDENTITY, risk_user_id=19), "hank-u19-prelease")
+  backend._submit(backend._launch_session(pending)).result()
+  fake_runtime.wait_bootstraps(1)
+  assert backend.store.get("19") is None
+  fake_runtime.drop(pending.handle)
+  fake_runtime.wait_bootstraps(2)
+  first, second = (body["session_id"] for _, body in fake_runtime.bootstraps[:2])
+  assert first.startswith(f"{pending.handle}:") and second.startswith(f"{pending.handle}:")
+  assert first != second
+
+
+def test_a_fresh_instance_while_the_placement_is_starting_gets_a_new_session_id(
+  backend: AgentCoreRuntimeBackend, fake_runtime: _FakeRuntime,
+) -> None:
+  from agent_gateway.runtime_placement_agentcore import _Session
+
+  fake_runtime.hold_ready()
+  pending = _Session("19", replace(IDENTITY, risk_user_id=19), "hank-u19-starting")
+  backend._submit(backend._launch_session(pending)).result()
+  fake_runtime.wait_credentials(1)
+  placement = backend.store.get("19")
+  assert placement is not None and placement.state == "starting"
+  # A replacement microVM holds no bundle, so it asks for no attach proof.
+  with fake_runtime.changed:
+    fake_runtime.session_bundles.pop(pending.handle)
+  fake_runtime.drop(pending.handle)
+  fake_runtime.wait_bootstraps(2)
+  first, second = (body["session_id"] for _, body in fake_runtime.bootstraps[:2])
+  assert first.startswith(f"{pending.handle}:") and second.startswith(f"{pending.handle}:")
+  assert first != second
+
+
 def test_shutdown_aws_failure_durably_retains_preplacement_handle(
   backend: AgentCoreRuntimeBackend, fake_runtime: _FakeRuntime, aws_session: _FakeSession,
 ) -> None:
@@ -1463,3 +1884,548 @@ def test_close_bounds_stuck_tunnel_cleanup_without_executor_join(
     backend.close(timeout=0.05)
   assert backend._thread is not None and backend._loop is not None
   assert not backend._thread.is_alive() and backend._loop.is_closed()
+
+
+MAX_LIFETIME_ENV = "AGENTCORE_RUNTIME_MAX_LIFETIME_S"
+WITH_CAP = {**SHARED_ENV, MAX_LIFETIME_ENV: "28800"}
+
+
+def _bundle(placement: RuntimePlacement) -> Any:
+  bundle = load_user_runtime_credentials({USER_RUNTIME_CREDENTIALS_FILE_ENV: placement.bundle_path})
+  assert bundle is not None
+  return bundle
+
+
+@pytest.mark.parametrize(("facts", "fence"), [
+  ({"took_over": "expired", "predecessor_released": False}, True),
+  ({"took_over": "expired", "predecessor_released": True}, True),
+  ({"took_over": "termination_proven", "predecessor_released": False}, False),
+  ({"took_over": "first", "predecessor_released": False}, False),
+  ({}, False),
+], ids=["expired", "expired-released", "termination-proven", "first", "no-facts"])
+def test_how_the_epoch_was_won_reaches_the_bundle_and_the_fence_only_follows_an_expired_takeover(
+  backend: AgentCoreRuntimeBackend, fake_runtime: _FakeRuntime, facts: dict[str, Any], fence: bool,
+) -> None:
+  fake_runtime.lease_facts = facts
+  placement = backend.start("17", IDENTITY, _desk())
+  bundle = _bundle(placement)
+  assert (bundle.took_over, bundle.predecessor_released) == (
+    facts.get("took_over"), facts.get("predecessor_released"),
+  )
+  assert bundle.fence is fence
+  # The runtime's own bundle, delivered over the credentials control path, says the same.
+  delivered = next(body["bundle"] for _, body in fake_runtime.credential_updates if "bundle" in body)
+  assert delivered["took_over"] == facts.get("took_over")
+  assert delivered["predecessor_released"] == facts.get("predecessor_released")
+  assert delivered["fence"] is fence
+
+
+@pytest.mark.parametrize("agentcore_extra_env", [WITH_CAP])
+def test_the_edge_times_the_instance_at_the_ready_acknowledgement_with_the_deploys_cap(
+  backend: AgentCoreRuntimeBackend, fake_runtime: _FakeRuntime,
+) -> None:
+  fake_runtime.hold_ready()
+  outcome: list[RuntimePlacement] = []
+  starter = threading.Thread(target=lambda: outcome.append(backend.start("17", IDENTITY, _desk())))
+  starter.start()
+  fake_runtime.wait_credentials(1)
+  # The lease is accepted and the bundle minted; the instance has not acknowledged bootstrap.
+  assert backend.store.instance("17", 41) is None
+  before = time.time()
+  fake_runtime.release_ready()
+  starter.join(timeout=10)
+  after = time.time()
+  assert not starter.is_alive()
+  recorded = backend.store.instance("17", outcome[0].generation)
+  assert recorded is not None
+  assert (recorded.generation, recorded.max_lifetime_s) == (41, 28800)
+  assert before <= recorded.instance_seen_at <= after
+
+
+@pytest.mark.parametrize("agentcore_extra_env", [WITH_CAP])
+def test_the_successor_is_handed_the_predecessors_instance_with_the_epoch(
+  backend: AgentCoreRuntimeBackend, fake_runtime: _FakeRuntime,
+) -> None:
+  fake_runtime.lease_facts = {"took_over": "first", "predecessor_released": False}
+  first = backend.start("17", IDENTITY, _desk())
+  assert _bundle(first).predecessor_instance is None
+  first_instance = backend.store.instance("17", first.generation)
+  assert first_instance is not None
+  backend.stop(first)
+
+  fake_runtime.lease_facts = {"took_over": "expired", "predecessor_released": True}
+  second = backend.start("17", IDENTITY, _desk())
+  assert second.generation == first.generation + 1
+  bundle = _bundle(second)
+  assert bundle.fence is True
+  assert bundle.predecessor_instance == PredecessorInstance(
+    first.generation, first_instance.instance_seen_at, 28800, first_instance.instance_seen_maxerror_s,
+  )
+  second_instance = backend.store.instance("17", second.generation)
+  assert second_instance is not None
+  assert second_instance.instance_seen_at >= first_instance.instance_seen_at
+  # Each generation keeps its own record.
+  assert backend.store.instance("17", first.generation) == first_instance
+
+
+def test_a_missing_cap_is_recorded_unknown_and_handed_unknown(
+  backend: AgentCoreRuntimeBackend, fake_runtime: _FakeRuntime,
+) -> None:
+  fake_runtime.lease_facts = {"took_over": "first", "predecessor_released": False}
+  first = backend.start("17", IDENTITY, _desk())
+  recorded = backend.store.instance("17", first.generation)
+  assert recorded is not None and recorded.max_lifetime_s is None
+  backend.stop(first)
+  second = backend.start("17", IDENTITY, _desk())
+  handed = _bundle(second).predecessor_instance
+  assert handed is not None and handed.generation == first.generation
+  assert handed.instance_seen_at == recorded.instance_seen_at
+  assert handed.max_lifetime_s is None
+
+
+@pytest.mark.parametrize("agentcore_extra_env", [WITH_CAP])
+def test_a_second_ready_for_a_generation_does_not_move_its_instance_time(
+  backend: AgentCoreRuntimeBackend, fake_runtime: _FakeRuntime,
+) -> None:
+  placement = backend.start("17", IDENTITY, _desk())
+  recorded = backend.store.instance("17", placement.generation)
+  assert recorded is not None
+  assert placement.handle is not None
+  # A renewal re-delivers credentials; the runtime answers each with ready again.
+  fake_runtime.renew(placement.handle, time.time() + 2 * DESK_LEASE_SECONDS)
+  fake_runtime.wait_credentials(2)
+  time.sleep(0.3)
+  assert backend.store.instance("17", placement.generation) == recorded
+
+
+def _meet_a_fresh_instance(
+  fake_runtime: _FakeRuntime, aws_session: _FakeSession,
+  placement: RuntimePlacement,
+) -> tuple[float, list[float]]:
+  """Replace the instance behind a ready handle: the same session id, no bundle, no lease.
+
+  Publishes the predecessor's writer record, unexpired at the observer's first read and
+  expired shortly after. Returns its deadline and the observer's clock at each bootstrap."""
+  assert placement.handle is not None
+  expires_at = aws_session.writer_now + 2.5
+  aws_session.writers["17"] = {**fake_runtime.leases[placement.handle], "expires_at": expires_at}
+  aws_session.writer_clock_step = 1
+  clock_at_bootstrap: list[float] = []
+
+  class _Marked(list[tuple[str, dict[str, Any]]]):
+    def append(self, item: tuple[str, dict[str, Any]]) -> None:
+      clock_at_bootstrap.append(aws_session.writer_now)
+      super().append(item)
+
+  with fake_runtime.changed:
+    fake_runtime.bootstraps = _Marked(fake_runtime.bootstraps)
+    fake_runtime.session_bundles.pop(placement.handle, None)
+    fake_runtime.leases.pop(placement.handle, None)
+    fake_runtime.initializations.pop(placement.handle, None)
+  fake_runtime.drop(placement.handle)
+  return expires_at, clock_at_bootstrap
+
+
+def test_a_fresh_instance_under_a_ready_handle_is_placed_as_a_new_generation(
+  backend: AgentCoreRuntimeBackend, fake_runtime: _FakeRuntime, aws_session: _FakeSession,
+) -> None:
+  fake_runtime.lease_facts = {"took_over": "first", "predecessor_released": False}
+  first = backend.start("17", IDENTITY, _desk())
+  assert first.handle is not None
+  first_instance = backend.store.instance("17", first.generation)
+  assert first_instance is not None
+  assume_before = len(aws_session.assume_calls)
+  fake_runtime.lease_facts = {"took_over": "expired", "predecessor_released": False}
+  expires_at, clock_at_bootstrap = _meet_a_fresh_instance(fake_runtime, aws_session, first)
+
+  deadline = time.monotonic() + 5
+  second = backend.store.get("17")
+  while second is None or second.generation != first.generation + 1 or second.state != "ready":
+    assert time.monotonic() < deadline, "the fresh instance was never placed as a new generation"
+    time.sleep(0.05)
+    second = backend.store.get("17")
+  assert second.handle == first.handle
+  first_session_id = fake_runtime.bootstraps[0][1]["session_id"]
+  second_session_id = fake_runtime.bootstraps[1][1]["session_id"]
+  assert first_session_id.startswith(f"{first.handle}:") and second_session_id.startswith(f"{first.handle}:")
+  assert first_session_id != second_session_id
+  bundle = _bundle(second)
+  assert bundle.fence is True and bundle.took_over == "expired"
+  assert bundle.predecessor_instance == PredecessorInstance(
+    first.generation, first_instance.instance_seen_at, first_instance.max_lifetime_s,
+    first_instance.instance_seen_maxerror_s,
+  )
+  second_instance = backend.store.instance("17", second.generation)
+  assert second_instance is not None
+  assert second_instance.instance_seen_at >= first_instance.instance_seen_at
+  assert backend.store.instance("17", first.generation) == first_instance
+  # The fresh instance was bootstrapped only after the observer read the predecessor's
+  # record past its deadline, with prelease credentials rather than epoch-N ones.
+  assert clock_at_bootstrap and clock_at_bootstrap[0] >= expires_at
+  after_drop = aws_session.assume_calls[assume_before:]
+  names = [call["RoleSessionName"] for call in after_drop]
+  assert names[0].endswith("-observer")
+  prelease_at = next(index for index, name in enumerate(names) if name.endswith("-prelease"))
+  assert prelease_at > 0
+  prelease_key = f"DESKACCESS{assume_before + prelease_at + 1}"
+  assert fake_runtime.bootstraps[1][1]["desk"]["credentials"]["AccessKeyId"] == prelease_key
+  assert aws_session.stop_calls == []
+  assert not backend.health(first)
+  assert backend.health(second)
+
+
+def test_a_fresh_instance_is_never_adopted_at_its_predecessors_epoch(
+  backend: AgentCoreRuntimeBackend, fake_runtime: _FakeRuntime, aws_session: _FakeSession,
+) -> None:
+  fake_runtime.lease_facts = {"took_over": "first", "predecessor_released": False}
+  first = backend.start("17", IDENTITY, _desk())
+  assert first.handle is not None
+  first_instance = backend.store.instance("17", first.generation)
+  assert first_instance is not None
+  credentials_before = len(fake_runtime.credential_updates)
+  # The fresh instance hands back a held lease at the predecessor's epoch and holder.
+  fake_runtime.lease_override = dict(fake_runtime.leases[first.handle])
+  _meet_a_fresh_instance(fake_runtime, aws_session, first)
+
+  deadline = time.monotonic() + 5
+  while True:
+    with backend._sessions_guard:
+      state = backend._sessions.get(first.handle)
+    if state is not None and state.error is not None:
+      break
+    assert time.monotonic() < deadline, "the epoch-N lease was never refused"
+    time.sleep(0.05)
+  assert isinstance(state.error, DeskLeaseRefused)
+  assert len(fake_runtime.credential_updates) == credentials_before
+  assert backend.store.instance("17", first.generation) == first_instance
+  assert backend.store.instance("17", first.generation + 1) is None
+  assert backend.store.get("17") == first
+  assert not backend.health(first)
+
+
+@pytest.mark.parametrize("raw", ["0", "-5", "eight", "28800.5"])
+def test_a_malformed_cap_in_the_deploys_environment_refuses_the_backend(
+  tmp_path: Path, aws_session: _FakeSession, raw: str,
+) -> None:
+  with pytest.raises(ValueError, match=MAX_LIFETIME_ENV):
+    AgentCoreRuntimeBackend(
+      placement_root=tmp_path / "placements", org_claim_key=ORG_KEY,
+      runtime_arn=RUNTIME_ARN, runtime_qualifier=RUNTIME_QUALIFIER,
+      desk_bucket=BUCKET, desk_role_arn=ROLE_ARN,
+      extra_env={**SHARED_ENV, MAX_LIFETIME_ENV: raw}, session=aws_session, tunnels=False,
+    )
+
+
+def test_bootstrap_and_instance_stamps_each_carry_the_maxerror_of_their_own_clock_read(
+  backend: AgentCoreRuntimeBackend, fake_runtime: _FakeRuntime, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  reads: list[tuple[float, float]] = []
+
+  def synchronised() -> tuple[float, float]:
+    read = (time.time(), 0.001 * (len(reads) + 1))
+    reads.append(read)
+    return read
+
+  monkeypatch.setattr("agent_gateway.runtime_placement_agentcore._synchronised_edge_clock", synchronised)
+  placement = backend.start("17", IDENTITY, _desk())
+  assert placement.handle is not None
+  fake_runtime.drop(placement.handle)
+  fake_runtime.wait_bootstraps(2)
+  bodies = [body for _, body in fake_runtime.bootstraps[:2]]
+  stamps = [(body["edge_sent_at"], body["edge_sent_maxerror_s"]) for body in bodies]
+  assert stamps[0] in reads and stamps[1] in reads and stamps[0] != stamps[1]
+  assert stamps[0][0] < stamps[1][0]
+  recorded = backend.store.instance("17", placement.generation)
+  assert recorded is not None
+  assert (recorded.instance_seen_at, recorded.instance_seen_maxerror_s) in reads
+  assert (recorded.instance_seen_at, recorded.instance_seen_maxerror_s) != stamps[0]
+
+
+@pytest.mark.parametrize("cause", ["unsynchronised", "unreadable"])
+def test_an_unsynchronised_clock_at_send_fails_placement_and_sends_no_bootstrap(
+  backend: AgentCoreRuntimeBackend, fake_runtime: _FakeRuntime, monkeypatch: pytest.MonkeyPatch, cause: str,
+) -> None:
+  from agent_gateway.runtime_placement_agentcore import EdgeClockUnsynchronised
+
+  def refuse() -> tuple[float, float]:
+    raise EdgeClockUnsynchronised(f"edge clock {cause}")
+
+  monkeypatch.setattr("agent_gateway.runtime_placement_agentcore._synchronised_edge_clock", refuse)
+  with pytest.raises(EdgeClockUnsynchronised, match=cause):
+    backend.start("17", IDENTITY, _desk())
+  assert fake_runtime.bootstraps == []
+
+
+def test_an_unsynchronised_clock_at_the_ready_acknowledgement_records_no_instance_and_fails_placement(
+  backend: AgentCoreRuntimeBackend, fake_runtime: _FakeRuntime, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  from agent_gateway.runtime_placement_agentcore import EdgeClockUnsynchronised
+
+  calls: list[int] = []
+
+  def second_read_unsynchronised() -> tuple[float, float]:
+    calls.append(1)
+    if len(calls) > 1:
+      raise EdgeClockUnsynchronised("edge clock is unsynchronised (STA_UNSYNC)")
+    return time.time(), 0.001
+
+  monkeypatch.setattr(
+    "agent_gateway.runtime_placement_agentcore._synchronised_edge_clock", second_read_unsynchronised,
+  )
+  with pytest.raises(EdgeClockUnsynchronised):
+    backend.start("17", IDENTITY, _desk())
+  assert fake_runtime.bootstraps and all(backend.store.instance("17", generation) is None for generation in range(1, 50))
+
+
+def _stub_libc(monkeypatch: pytest.MonkeyPatch, platform: str, fill: Any) -> None:
+  import ctypes
+  from agent_gateway import runtime_placement_agentcore as module
+
+  def call(pointer: Any) -> int:
+    return fill(ctypes.addressof(pointer._obj))
+
+  class Function:
+    argtypes: Any = None
+    restype: Any = None
+    __call__ = staticmethod(call)
+
+  libc = SimpleNamespace(adjtimex=Function(), ntp_gettime=Function())
+  monkeypatch.setattr(module.ctypes, "CDLL", lambda *args, **kwargs: libc)
+  monkeypatch.setattr(module.sys, "platform", platform)
+  monkeypatch.setattr(module.time, "time", lambda: 9_999_999_999.0)  # a clock step after the sample
+
+
+@pytest.mark.parametrize(
+  ("status", "frac", "expected_frac"),
+  [(0x2000, 250_000_000, 0.25), (0x0000, 250_000, 0.25)],
+)
+def test_edge_clock_linux_takes_time_from_the_same_adjtimex_sample(
+  monkeypatch: pytest.MonkeyPatch, status: int, frac: int, expected_frac: float,
+) -> None:
+  import ctypes
+  import struct
+  from agent_gateway.runtime_placement_agentcore import EdgeClockUnsynchronised, _synchronised_edge_clock
+
+  def fill(address: int) -> int:
+    raw = bytearray(208)
+    struct.pack_into("<q", raw, 24, 1500)  # maxerror (us)
+    struct.pack_into("<i", raw, 40, status)
+    struct.pack_into("<qq", raw, 72, 1_700_000_000, frac)  # timeval
+    ctypes.memmove(address, bytes(raw), len(raw))
+    return 0
+
+  _stub_libc(monkeypatch, "linux", fill)
+  assert _synchronised_edge_clock() == (1_700_000_000 + expected_frac, 0.0015)
+
+
+def test_edge_clock_linux_refuses_unsynchronised_sample(monkeypatch: pytest.MonkeyPatch) -> None:
+  import ctypes
+  import struct
+  from agent_gateway.runtime_placement_agentcore import EdgeClockUnsynchronised, _synchronised_edge_clock
+
+  def fill(address: int) -> int:
+    raw = bytearray(208)
+    struct.pack_into("<i", raw, 40, 0x0040)
+    ctypes.memmove(address, bytes(raw), len(raw))
+    return 5
+
+  _stub_libc(monkeypatch, "linux", fill)
+  with pytest.raises(EdgeClockUnsynchronised):
+    _synchronised_edge_clock()
+
+
+@pytest.mark.parametrize(("state", "refused"), [(0, False), (5, True)])
+def test_edge_clock_darwin_takes_time_from_ntp_gettime(
+  monkeypatch: pytest.MonkeyPatch, state: int, refused: bool,
+) -> None:
+  import ctypes
+  import struct
+  from agent_gateway.runtime_placement_agentcore import EdgeClockUnsynchronised, _synchronised_edge_clock
+
+  def fill(address: int) -> int:
+    raw = struct.pack("<qqqqqi", 1_700_000_000, 500_000_000, 2500, 0, 37, state)
+    ctypes.memmove(address, raw, len(raw))
+    return state
+
+  _stub_libc(monkeypatch, "darwin", fill)
+  if refused:
+    with pytest.raises(EdgeClockUnsynchronised):
+      _synchronised_edge_clock()
+  else:
+    assert _synchronised_edge_clock() == (1_700_000_000.5, 0.0025)
+
+
+def _no_launch(backend: AgentCoreRuntimeBackend, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+  calls: list[str] = []
+
+  def refuse(name: str) -> Any:
+    async def launched(*_args: Any, **_kwargs: Any) -> Any:
+      calls.append(name)
+      raise AssertionError(f"{name} must not run")
+    return launched
+
+  for name in ("_ensure_session", "_launch_session", "_wait_ready"):
+    monkeypatch.setattr(backend, name, refuse(name))
+  return calls
+
+
+def test_a_request_that_may_not_launch_reaches_a_running_session(
+  backend: AgentCoreRuntimeBackend, fake_runtime: _FakeRuntime, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  placement = backend.start("17", IDENTITY, _desk())
+  launched = _no_launch(backend, monkeypatch)
+
+  async def scenario() -> int:
+    async with httpx.AsyncClient(
+      transport=backend.transport(placement, launch=False), base_url="http://user-runtime", timeout=5,
+    ) as client:
+      return (await client.get("/api/health")).status_code
+
+  assert asyncio.run(asyncio.wait_for(scenario(), timeout=10)) == 200
+  assert launched == []
+
+
+def test_a_request_that_may_not_launch_is_not_sent_when_the_session_is_not_ready(
+  backend: AgentCoreRuntimeBackend, fake_runtime: _FakeRuntime, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  placement = backend.start("17", IDENTITY, _desk())
+  assert placement.handle is not None
+  fake_runtime.hold_ready()
+  fake_runtime.drop(placement.handle)
+  fake_runtime.wait_bootstraps(2)
+  sent = len(fake_runtime.product_requests)
+  launched = _no_launch(backend, monkeypatch)
+
+  async def scenario() -> None:
+    async with httpx.AsyncClient(
+      transport=backend.transport(placement, launch=False), base_url="http://user-runtime", timeout=5,
+    ) as client:
+      with pytest.raises(httpx.ConnectError):
+        await client.post("/api/never-answers", content=b"{}")
+
+  try:
+    asyncio.run(asyncio.wait_for(scenario(), timeout=10))
+  finally:
+    fake_runtime.release_ready()
+  assert launched == []
+  assert len(fake_runtime.product_requests) == sent
+
+
+@pytest.mark.parametrize("closure", ["stopped", "replaced_generation"])
+def test_a_request_that_may_not_launch_is_not_sent_when_the_placement_no_longer_owns_the_session(
+  backend: AgentCoreRuntimeBackend, fake_runtime: _FakeRuntime, monkeypatch: pytest.MonkeyPatch, closure: str,
+) -> None:
+  placement = backend.start("17", IDENTITY, _desk())
+  if closure == "stopped":
+    backend.stop(placement)
+    stale = placement
+  else:
+    stale = replace(placement, generation=placement.generation + 1)
+  sent = len(fake_runtime.product_requests)
+  launched = _no_launch(backend, monkeypatch)
+
+  async def scenario() -> None:
+    async with httpx.AsyncClient(
+      transport=backend.transport(stale, launch=False), base_url="http://user-runtime", timeout=5,
+    ) as client:
+      with pytest.raises(httpx.ConnectError):
+        await client.post("/api/chat/init", content=b"{}")
+
+  asyncio.run(asyncio.wait_for(scenario(), timeout=10))
+  assert launched == []
+  assert len(fake_runtime.product_requests) == sent
+
+
+def test_a_tunnel_dropped_after_the_request_frame_is_a_read_error_and_never_a_launch(
+  backend: AgentCoreRuntimeBackend, fake_runtime: _FakeRuntime, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+  placement = backend.start("17", IDENTITY, _desk())
+  assert placement.handle is not None
+  launched = _no_launch(backend, monkeypatch)
+
+  async def scenario() -> None:
+    async with httpx.AsyncClient(
+      transport=backend.transport(placement, launch=False), base_url="http://user-runtime", timeout=5,
+    ) as client:
+      request = asyncio.create_task(client.post("/api/never-answers", content=b"{}"))
+      for _ in range(100):
+        if any(r.path == "/api/never-answers" for _, r in fake_runtime.product_requests):
+          break
+        await asyncio.sleep(0.05)
+      else:
+        raise AssertionError("the request frame never reached the runtime")
+      assert placement.handle is not None
+      await asyncio.to_thread(fake_runtime.drop, placement.handle)
+      with pytest.raises(httpx.ReadError):
+        await asyncio.wait_for(request, timeout=5)
+
+  asyncio.run(asyncio.wait_for(scenario(), timeout=15))
+  assert launched == []
+
+
+def test_degraded_desks_names_only_the_sessions_whose_latest_record_holds_a_namer_past_the_threshold() -> None:
+  from agent_gateway.runtime_placement import HELD_NAMER_DEGRADED_PASSES, HeldNamer, WriterRecord
+
+  def record(passes: int | None) -> WriterRecord:
+    held = [] if passes is None else [HeldNamer(path="model-documents/7/binding.json", reason="refused", since=1.0, passes=passes)]
+    return WriterRecord(epoch=1, holder="h", expires_at=2.0, state="held", held_namers=held)
+
+  sessions = {
+    "h1": SimpleNamespace(storage_id="2", lease=record(HELD_NAMER_DEGRADED_PASSES)),
+    "h2": SimpleNamespace(storage_id="1", lease=record(HELD_NAMER_DEGRADED_PASSES - 1)),
+    "h3": SimpleNamespace(storage_id="3", lease=record(None)),
+    "h4": SimpleNamespace(storage_id="4", lease=None),
+    "h5": SimpleNamespace(storage_id="0", lease=record(HELD_NAMER_DEGRADED_PASSES + 5)),
+  }
+
+  backend = object.__new__(AgentCoreRuntimeBackend)
+  setattr(backend, "_sessions", sessions)
+
+  assert backend.degraded_desks() == ["0", "2"]
+
+
+def test_start_joins_owned_starting_generation_under_reused_handle_instead_of_stopping_it(
+  backend: AgentCoreRuntimeBackend, fake_runtime: _FakeRuntime, aws_session: _FakeSession,
+) -> None:
+  fake_runtime.lease_facts = {"took_over": "first", "predecessor_released": False}
+  first = backend.start("17", IDENTITY, _desk())
+  assert first.handle is not None
+
+  gate = threading.Event()
+  fake_runtime.after_lease_gate = gate
+  fake_runtime.lease_facts = {"took_over": "expired", "predecessor_released": False}
+  _meet_a_fresh_instance(fake_runtime, aws_session, first)
+
+  deadline = time.monotonic() + 5
+  starting = backend.store.get("17")
+  while starting is None or starting.generation != first.generation + 1 or starting.state != "starting":
+    assert time.monotonic() < deadline, "fresh instance never reached starting state"
+    time.sleep(0.05)
+    starting = backend.store.get("17")
+  assert starting.handle == first.handle
+
+  result: list[RuntimePlacement] = []
+  errors: list[BaseException] = []
+
+  def run_start() -> None:
+    try:
+      result.append(backend.start("17", IDENTITY, _desk()))
+    except BaseException as exc:
+      errors.append(exc)
+
+  caller = threading.Thread(target=run_start, daemon=True)
+  caller.start()
+  try:
+    time.sleep(0.2)
+    assert aws_session.stop_calls == [], f"start() stopped live owned starting generation: {aws_session.stop_calls}"
+  finally:
+    gate.set()
+  caller.join(timeout=10)
+  assert not caller.is_alive(), "start() did not finish after ready"
+  assert errors == [], f"start() raised: {errors}"
+  assert len(result) == 1
+  joined = result[0]
+  assert joined.state == "ready"
+  assert joined.handle == first.handle
+  assert joined.generation == first.generation + 1
+  assert aws_session.stop_calls == []

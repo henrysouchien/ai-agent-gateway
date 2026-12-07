@@ -13,6 +13,8 @@ from hank_model_transport.openai_history_fence import (
 )
 
 from agent_gateway import session_archive
+from agent_gateway.autonomous_runner import AutonomousRegistry
+from control_plane.manifest_helpers import read_run_manifest, write_v6_manifest
 from agent_gateway.tool_result_spill import (
   SPILL_LANE_FILE_TOOLS,
   SpillCapabilities,
@@ -66,11 +68,10 @@ def archive_tree(tmp_path: Path) -> dict[str, Any]:
   _json(active.with_suffix(".meta.json"), {"user_id": "alice"})
   _jsonl(surface, [{"content_hash": key, "surface_type": "rendered_system_prompt", "content": value} for key, value in zip(hashes, prompts)])
   for run_id, parent in (("bg_1", session_id), ("bg_2", None)):
-    _json(auto / f"{run_id}.task.json", {
-      "session_id": run_id,
-      "user_id": "alice",
-      "admitted_context": {"lineage": {"parent_job_id": parent}} if parent else None,
-    })
+    write_v6_manifest(
+      auto, run_id, user_id="alice",
+      admitted_context={"lineage": {"parent_job_id": parent}} if parent else None,
+    )
     _jsonl(auto / f"{run_id}.events.jsonl", [{"type": "text_delta", "text": "child output"}])
     (auto / f"{run_id}.log").write_text("child log\n", encoding="utf-8")
     _jsonl(auto / f"{run_id}.operator-messages.jsonl", [{"text": "continue"}])
@@ -105,7 +106,11 @@ def test_archive_restores_prompts_spills_and_children(
   assert set(result.prompts) == {(key, True) for key in archive_tree["hashes"]}
   assert (result.output_dir / "spills/result.json").read_bytes() == archive_tree["payload"]
   assert result.spills == [(archive_tree["ref"], "spills/result.json", False)]
-  for suffix in ("task.json", "events.jsonl", "log", "operator-messages.jsonl"):
+  archived_run = result.output_dir / "autonomous/bg_1/bg_1.task.json"
+  assert archived_run.read_text(encoding="utf-8") == json.dumps(
+    read_run_manifest(archive_tree["auto"], "bg_1"), sort_keys=True,
+  ) + "\n"
+  for suffix in ("events.jsonl", "log", "operator-messages.jsonl"):
     assert (result.output_dir / "autonomous/bg_1" / f"bg_1.{suffix}").read_bytes() == (archive_tree["auto"] / f"bg_1.{suffix}").read_bytes()
   assert not (result.output_dir / "autonomous/unknown-parent").exists()
   assert any("Unknown parent" in value and "bg_2" in value for value in result.warnings)
@@ -203,6 +208,22 @@ def test_archive_collects_child_v1_and_linked_v2_streams(tmp_path: Path, archive
   assert not (result.output_dir / "session/.session-log-v2/s-unrelated").exists()
 
 
+def test_archive_copies_a_v2_stream_the_caller_resolved_for_the_session(
+  tmp_path: Path, archive_tree: dict[str, Any],
+) -> None:
+  v2_active = archive_tree["sessions"] / ".session-log-v2/s-resolved/agentsess_s-resolved_alice.jsonl"
+  _json(v2_active.with_suffix(".meta.json"), {"schema_version": 2, "user_id": "alice"})
+  _jsonl(v2_active, [_event({"type": "text", "text": "this session's rows"})])
+  other = archive_tree["sessions"] / ".session-log-v2/s-other/agentsess_s-other_alice.jsonl"
+  _jsonl(other, [_event({"type": "text", "text": "another session"})])
+
+  result = _archive(archive_tree, tmp_path / "output", session_log_streams=[v2_active])
+
+  copied = result.output_dir / "session/.session-log-v2/s-resolved" / v2_active.name
+  assert copied.read_bytes() == v2_active.read_bytes()
+  assert not (result.output_dir / "session/.session-log-v2/s-other").exists()
+
+
 def test_archive_discovers_user_without_transcript(tmp_path: Path, archive_tree: dict[str, Any]) -> None:
   for path in (archive_tree["records"] / "state/logs/chat").iterdir():
     path.unlink()
@@ -280,12 +301,10 @@ def test_archive_does_not_read_guessed_home_or_cwd_roots(
   assert not (tmp_path / "output").exists()
 
 
-def test_archive_unconfigured_autonomous_and_surface_roots_find_nothing_at_home(
+def test_archive_unconfigured_surface_root_finds_nothing_at_home(
   tmp_path: Path, monkeypatch: pytest.MonkeyPatch, archive_tree: dict[str, Any],
 ) -> None:
   home = tmp_path / "home"
-  stray_auto = home / ".cache/agent-gateway/autonomous"
-  _json(stray_auto / "bg_1.task.json", {"session_id": "bg_1", "user_id": "alice", "admitted_context": {"lineage": {"parent_job_id": archive_tree["session_id"]}}})
   stray_surface = home / ".local/state/hank/data/telemetry/surface_content.jsonl"
   _jsonl(stray_surface, [{"content_hash": h, "content": t} for h, t in zip(archive_tree["hashes"], archive_tree["prompts"])])
   monkeypatch.setenv("HOME", str(home))
@@ -294,4 +313,89 @@ def test_archive_unconfigured_autonomous_and_surface_roots_find_nothing_at_home(
     archive_tree["session_id"], tmp_path / "output", records_root=archive_tree["records"],
   )
   assert [present for _, present in result.prompts] == [False, False]
-  assert not (result.output_dir / "autonomous/bg_1").exists()
+
+
+def test_archive_reads_the_directory_an_unconfigured_registry_writes(
+  tmp_path: Path, monkeypatch: pytest.MonkeyPatch, archive_tree: dict[str, Any],
+) -> None:
+  monkeypatch.setenv("HOME", str(tmp_path / "home"))
+  _clear_writer_env(monkeypatch)
+  monkeypatch.setenv("GATEWAY_CHAT_LOG_DIR", str(archive_tree["records"] / "state/logs/chat"))
+  monkeypatch.setenv("AGENT_SESSION_LOG_BASE_DIR", str(archive_tree["sessions"]))
+  registry = AutonomousRegistry(api_dir=tmp_path)
+  write_v6_manifest(registry._log_dir, "bg_1", user_id="alice", admitted_context={"lineage": {"parent_job_id": archive_tree["session_id"]}})
+  result = session_archive.archive_session(archive_tree["session_id"], tmp_path / "output")
+  assert (result.output_dir / "autonomous/bg_1/bg_1.task.json").is_file()
+
+
+def test_archive_scoped_to_a_records_root_reads_that_roots_autonomous_runs_not_home(
+  tmp_path: Path, monkeypatch: pytest.MonkeyPatch, archive_tree: dict[str, Any],
+) -> None:
+  home = tmp_path / "home"
+  monkeypatch.setenv("HOME", str(home))
+  _clear_writer_env(monkeypatch)
+  session_id = archive_tree["session_id"]
+  lineage = {"admitted_context": {"lineage": {"parent_job_id": session_id}}}
+  write_v6_manifest(home / ".cache/agent-gateway/autonomous", "bg_9", user_id="alice", **lineage)
+  records = archive_tree["records"]
+  write_v6_manifest(records / "control/application-logs/autonomous", "bg_3", user_id="alice", **lineage)
+  result = session_archive.archive_session(session_id, tmp_path / "output", records_root=records)
+  assert (result.output_dir / "autonomous/bg_3/bg_3.task.json").is_file()
+  assert not (result.output_dir / "autonomous/bg_9").exists()
+  result = session_archive.archive_session(session_id, tmp_path / "bare-output", records_root=tmp_path / "records-without-runs")
+  assert not (result.output_dir / "autonomous").exists()
+
+
+def test_archive_names_a_manifest_file_the_store_has_not_imported_though_the_store_reads(
+  tmp_path: Path, archive_tree: dict[str, Any],
+) -> None:
+  (archive_tree["auto"] / "bg_7.task.json").write_text("{}", encoding="utf-8")
+  result = _archive(archive_tree, tmp_path / "output")
+  assert (result.output_dir / "autonomous/bg_1/bg_1.task.json").is_file()
+  assert len([value for value in result.warnings if "bg_7.task.json" in value]) == 1
+  assert not (result.output_dir / "autonomous/bg_7").exists()
+
+
+def test_archive_names_nothing_for_manifest_files_the_store_already_imported(
+  tmp_path: Path, archive_tree: dict[str, Any],
+) -> None:
+  (archive_tree["auto"] / "bg_7.task.json.imported").write_text("{}", encoding="utf-8")
+  result = _archive(archive_tree, tmp_path / "output")
+  assert not [value for value in result.warnings if "bg_7" in value]
+
+
+def test_archive_names_a_run_directory_it_cannot_list_and_archives_no_run(
+  tmp_path: Path, archive_tree: dict[str, Any],
+) -> None:
+  auto = archive_tree["auto"]
+  auto.chmod(0)
+  try:
+    try:
+      list(auto.iterdir())
+    except PermissionError:
+      pass
+    else:
+      pytest.skip("the process can still list a mode-000 directory")
+    result = _archive(archive_tree, tmp_path / "output")
+  finally:
+    auto.chmod(0o700)
+  named = [value for value in result.warnings if str(auto) in value]
+  [unreadable] = [value for value in named if value.startswith("Cannot read autonomous run records in")]
+  [unlistable] = [value for value in named if value.startswith("Cannot list autonomous run directory")]
+  assert len(named) == 2
+  assert "Permission denied" in unreadable and "Permission denied" in unlistable
+  assert not (result.output_dir / "autonomous").exists()
+  assert result.manifest_path.is_file()
+
+
+def test_archive_of_a_missing_run_directory_has_no_run_record_warning(
+  tmp_path: Path, archive_tree: dict[str, Any],
+) -> None:
+  missing = tmp_path / "no-such-runs"
+  result = session_archive.archive_session(
+    archive_tree["session_id"], tmp_path / "output",
+    records_root=archive_tree["records"], autonomous_log_dir=missing,
+    surface_content_path=archive_tree["surface"],
+  )
+  assert not [value for value in result.warnings if str(missing) in value]
+  assert not (result.output_dir / "autonomous").exists()

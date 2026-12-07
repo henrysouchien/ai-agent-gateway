@@ -80,8 +80,13 @@ from .skill_lifecycle import (
   TopLevelServerTerminalCause,
 )
 from .runner_sub_agents import RunnerSubAgentMixin
+from .code_execution._tool_defs import (
+  CODE_EXECUTION_TOOL_NAMES,
+  code_cell_nested_completions,
+)
 from .sub_agent_skill_state import (
   declared_terminal_tool_result_disposition,
+  is_door_name,
   result_response_text,
 )
 from .runner_stream_turn import RunnerStreamTurnMixin
@@ -105,9 +110,7 @@ from .runner_session_events import (
 )
 from .runner_skill_gate import (
   default_tool_definitions as _default_tool_definitions,
-  effective_excluded_tools as _effective_excluded_tools,
   filter_excluded_tool_definitions as _filter_excluded_tool_definitions,
-  normalize_skill_allow as _normalize_skill_allow,
 )
 from .runner_state import (
   BackgroundTask,
@@ -151,7 +154,7 @@ from .task_registry import (
   TaskState,
 )
 from model_authority.thinking import EffortResolution
-from .tool_display import resolve_display  # noqa: F401 - compatibility alias
+from .tool_display import resolve_display
 from .tool_result_compaction import (
   MODEL_TOOL_RESULT_MAX_CHARS_ENV as MODEL_TOOL_RESULT_MAX_CHARS_ENV,
   SPILL_TRUNCATED_TOOL_RESULTS_ENV as SPILL_TRUNCATED_TOOL_RESULTS_ENV,
@@ -170,7 +173,6 @@ kill_background_tasks_for_asyncio_tasks = _kill_background_tasks_for_asyncio_tas
 
 log = logging.getLogger("agent_gateway.runner")
 STREAM_GUARD_POLL_INTERVAL = 2.0
-_ACTIVE_SKILL_ALLOW_RESULT_KEY = "_active_skill_allow"
 _SKILL_RUN_ID_RESULT_KEY = "_skill_run_id"
 
 
@@ -274,7 +276,6 @@ class AgentRunner(
       [str], Awaitable[FinalAnswerVerdict | None]
     ] | None = None,
     final_answer_check_mode: Literal["hold", "append", "off"] = "hold",
-    record_reminder: Callable[[], str] | None = None,
     on_tool_timing: OnToolTiming | None = None,
     user_id: str | None = None,
     request_id: str | None = None,
@@ -307,6 +308,7 @@ class AgentRunner(
     emit_session_recap: bool = True,
     code_execution_spill_dir_provider: Callable[[], str] | SpillSink | None = None,
     skill_run_id: str | None = None,
+    job_id: str | None = None,
     top_level_skill_admission: TopLevelSkillAdmission | None = None,
     top_level_skill_lifecycle: TopLevelSkillLifecycleMetadata | None = None,
     top_level_skill_result_policy: TopLevelSkillResultPolicy | None = None,
@@ -315,6 +317,7 @@ class AgentRunner(
     context_surfaces: list[dict[str, Any]] | Callable[[], list[dict[str, Any]]] | None = None,
     context_capture: ContextCapture | None = None,
     commercial_usage_producer: Any | None = None,
+    on_runner_id_assigned: Callable[[str], None] | None = None,
     gateway_session: GatewaySession | None = None,
     context_research_file_id: int | None = None,
     terminal_tool_result_ids: Set[str] | None = None,
@@ -455,6 +458,15 @@ class AgentRunner(
         "surrounding whitespace"
       )
     explicit_skill_run_id = skill_run_id
+    if job_id is not None and (
+      type(job_id) is not str
+      or not job_id
+      or job_id != job_id.strip()
+    ):
+      raise ValueError(
+        "job_id must be a non-empty string without "
+        "surrounding whitespace"
+      )
     if (
       top_level_skill_lifecycle is not None
       and explicit_skill_run_id is not None
@@ -505,6 +517,9 @@ class AgentRunner(
       if top_level_skill_lifecycle is not None
       else explicit_skill_run_id
     )
+    self._job_id = job_id
+    if job_id is not None and getattr(self._dispatcher, "run_context", None) is not None:
+      self._dispatcher.run_context.job_id = job_id
     self._workspace_dir = str(workspace_dir) if workspace_dir is not None else None
     self._batch_id = str(batch_id).strip() if batch_id is not None and str(batch_id).strip() else None
     self._auth_config = dict(capability_execution.auth_config)
@@ -522,11 +537,11 @@ class AgentRunner(
       mcp_activation_fold if mcp_activation_fold is not None else McpActivationFold()
     )
     self._excluded_tools = set(excluded_tools or set())
-    self._active_skill_allow: set[str] = set()
     self._get_tool_definitions = get_tool_definitions
     self._on_tool_result = on_tool_result
     self._on_usage = on_usage
     self._commercial_usage_producer = commercial_usage_producer
+    self._on_runner_id_assigned: Callable[[str], None] | None = on_runner_id_assigned
     self._on_session_summary = on_session_summary
     self._on_late_usage_event = on_late_usage_event
     self._on_before_stream_complete = on_before_stream_complete
@@ -537,9 +552,6 @@ class AgentRunner(
         final_answer_check_mode = run_context.final_answer_check_mode
     self._final_answer_check = final_answer_check
     self._final_answer_check_mode = final_answer_check_mode
-    # The run record's per-request reminder (api/agent's RunRecord.reminder_text):
-    # the runner carries a string, never research knowledge.
-    self._record_reminder = record_reminder
     self._on_tool_timing = on_tool_timing
     self._on_tool_timing_accepts_user_id = _detect_user_id_param(on_tool_timing)
     self._on_tool_timing_accepts_context_surfaces = _detect_keyword_param(on_tool_timing, "context_surfaces")
@@ -797,15 +809,16 @@ class AgentRunner(
       BaseException | None
     ) = None
     if top_level_skill_admission is not None:
-      top_level_skill_session_log = (
-        self._top_level_skill_session_log
-      )
       self._write_lease_file = top_level_skill_admission.transfer(
-        log_path=top_level_skill_session_log.path,
-        write_lease_path=top_level_skill_session_log.write_lease_path,
+        session_log=self._top_level_skill_session_log,
       )
       del self._top_level_skill_session_log
     dispatcher.bind_research_file_activity_owner(self.ensure_research_file_activity)
+
+  @property
+  def task_registry(self) -> TaskRegistry:
+    """The registry of this runner's background tasks, for the code bridge's `hank.wait`/`hank.agent`."""
+    return self._task_registry
 
   @property
   def _background_tasks(self) -> Dict[str, TaskEntry]:
@@ -879,6 +892,15 @@ class AgentRunner(
       return False
     return policy.set_server_terminal_cause(cause)
 
+  def _declared_turn_end_doors(self) -> frozenset[str]:
+    """The result tools this run's skill declares: a sub-agent child's
+    admitted doors and a top-level or stage skill's policy doors."""
+
+    policy = self._top_level_skill_result_policy
+    if policy is None:
+      return self._terminal_tool_result_ids
+    return self._terminal_tool_result_ids | policy.declared_terminal_doors
+
   async def wait_for_top_level_skill_settlement(self) -> bool:
     """Wait for durable physical-attempt closure, detach, and lease handoff.
 
@@ -906,16 +928,13 @@ class AgentRunner(
       "thinking_enabled_effective": resolution.thinking_enabled_effective,
     }
 
-  async def _call_on_tool_result(
+  async def _evaluate_stop_on_door(
     self,
     ctx: ToolResultContext,
-  ) -> List[Dict[str, Any]]:
-    extra_blocks = await RunnerHooksLifecycleMixin._call_on_tool_result(
-      self,
-      ctx,
-    )
+  ) -> None:
     tool_name = str(getattr(ctx, "tool_name", "") or "")
     result = getattr(ctx, "result", None)
+    error = getattr(ctx, "error", None)
     dispatch = getattr(ctx, "dispatch", None)
     result_entry = getattr(ctx, "result_entry", None)
     candidate_terminal_disposition = (
@@ -924,7 +943,7 @@ class AgentRunner(
         tool_name=tool_name,
         result=result,
       )
-      if getattr(ctx, "error", None) is None
+      if error is None
       else None
     )
     terminal_disposition = None
@@ -944,6 +963,22 @@ class AgentRunner(
         if isinstance(result, dict)
         else None
       )
+    elif is_door_name(tool_name) and (
+      error is not None
+      or (isinstance(result_entry, dict) and result_entry.get("is_error") is True)
+      or candidate_terminal_disposition == "failure"
+      or (
+        isinstance(result, dict)
+        and (
+          result.get("gate_code") == "STOP"
+          or result.get("status") in {"STOP", "error", "failed", "failure", "invalid", "rejected"}
+        )
+      )
+    ):
+      if getattr(self, "_stop_after_tool_results_reason", None) == "terminal_tool_result":
+        self._stop_after_tool_results_reason = None
+        self._stop_after_tool_results_tool_name = None
+        self._stop_after_tool_results_status = None
     policy = self._top_level_skill_result_policy
     observer = (
       policy.terminal_tool_result_observer
@@ -951,7 +986,7 @@ class AgentRunner(
       else None
     )
     if observer is None:
-      return extra_blocks
+      return
     disposition = observer(ctx)
     if inspect.isawaitable(disposition):
       disposition = await disposition
@@ -982,6 +1017,53 @@ class AgentRunner(
         "skill_run_id",
         None,
       )
+
+  async def _call_on_tool_result(
+    self,
+    ctx: ToolResultContext,
+  ) -> List[Dict[str, Any]]:
+    extra_blocks = await RunnerHooksLifecycleMixin._call_on_tool_result(
+      self,
+      ctx,
+    )
+    tool_name = str(getattr(ctx, "tool_name", "") or "")
+    result = getattr(ctx, "result", None)
+    if tool_name in CODE_EXECUTION_TOOL_NAMES and isinstance(result, dict):
+      nested_completions = code_cell_nested_completions({
+        "type": "tool_call_complete",
+        "tool_name": tool_name,
+        "result": result,
+      })
+      for completion in nested_completions:
+        nested_tool_name = str(completion.get("tool_name") or "")
+        nested_result = completion.get("result")
+        nested_error = completion.get("error")
+        nested_dispatch = completion.get("dispatch")
+        nested_call_id = str(
+          completion.get("tool_call_id") or getattr(ctx, "tool_call_id", "") or ""
+        )
+        nested_result_entry: Dict[str, Any] = {
+          "type": "tool_result",
+          "tool_use_id": nested_call_id,
+          "content": json.dumps(
+            nested_result if nested_result is not None else nested_error,
+            default=str,
+          ),
+        }
+        if completion.get("is_error") is True:
+          nested_result_entry["is_error"] = True
+        nested_ctx = replace(
+          ctx,
+          tool_name=nested_tool_name,
+          result=nested_result,
+          error=nested_error,
+          dispatch=nested_dispatch,
+          result_entry=nested_result_entry,
+          tool_call_id=nested_call_id,
+        )
+        await self._evaluate_stop_on_door(nested_ctx)
+      return extra_blocks
+    await self._evaluate_stop_on_door(ctx)
     return extra_blocks
 
   @staticmethod
@@ -1105,23 +1187,28 @@ class AgentRunner(
   def _default_tool_definitions(self) -> List[Dict[str, Any]]:
     return _default_tool_definitions(self._get_tool_definitions, self._mcp_client)
 
+  def _display_for_tool(
+    self,
+    tool_name: str,
+    redacted_input: Dict[str, Any] | None,
+  ) -> Dict[str, str] | None:
+    """A card's display from the title its tool's producer declared on the surface, and the
+    section headings its MCP producer declared in the tool's metadata."""
+    return resolve_display(
+      tool_name,
+      redacted_input,
+      self._default_tool_definitions(),
+      self._mcp_client.get_tool_section_headers() if self._mcp_client is not None else {},
+    )
+
   def _effective_excluded_tools(self) -> set[str]:
-    return _effective_excluded_tools(self._excluded_tools, self._active_skill_allow)
+    return set(self._excluded_tools)
 
   def _filter_excluded_tool_definitions(self, tools: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return _filter_excluded_tool_definitions(tools, self._effective_excluded_tools())
 
   def _rebuild_filtered_tool_definitions(self, base_kwargs: Dict[str, Any]) -> None:
     base_kwargs["tools"] = self._filter_excluded_tool_definitions(self._default_tool_definitions())
-
-  def _activate_skill_allow(self, tool_names: Any, base_kwargs: Dict[str, Any]) -> None:
-    allowed = _normalize_skill_allow(tool_names)
-    if allowed is None:
-      return
-    if allowed == self._active_skill_allow:
-      return
-    self._active_skill_allow = allowed
-    self._rebuild_filtered_tool_definitions(base_kwargs)
 
   def _activate_skill_run_id(self, skill_run_id: Any) -> None:
     if self._top_level_skill_lifecycle is not None:
@@ -1176,7 +1263,7 @@ class AgentRunner(
     }
     for name, definition in exposed.items():
       self._tool_prefix.exposed[name] = deepcopy(definition)
-    return sorted(exposed)
+    return list(exposed)
 
   def _refresh_tools(self, base_kwargs: Dict[str, Any], _new_servers: List[str]) -> None:
     """Re-advertise after a load; the activation itself is already recorded.
@@ -1212,9 +1299,19 @@ class AgentRunner(
       self._active_client = None
       await self._provider.close_client(client, timeout=timeout)
 
-  async def on_disconnect(self) -> None:
+  def request_stop(self) -> None:
+    """Mark this run stopped, without awaiting anything.
+
+    From here no model request and no tool call starts for this run: the
+    stream turn and the tool dispatch boundaries both read `_disconnected`.
+    The caller that stops a turn calls this in the same loop step as it
+    learns of the stop, before any teardown it awaits.
+    """
     self._disconnected = True
     self._tool_abort_event.set()
+
+  async def on_disconnect(self) -> None:
+    self.request_stop()
     await asyncio.sleep(0)
     try:
       await self.force_close()

@@ -17,6 +17,7 @@ from agent_gateway import server_chat_stream_core
 from agent_gateway import server_streaming
 from agent_gateway.event_log import EventLog, LogEntry
 from agent_gateway.session import GatewaySession, SessionStream, StreamSubscriber
+from agent_gateway.session import SlotReservedOutcome
 
 
 
@@ -732,7 +733,9 @@ def test_lingering_subscriber_on_cleared_turn_never_settles_next_turn_pending_cl
     turn_a_log.append({"type": "stream_complete", "terminal_disposition": "completed"})
     turn_a_log.close()
     turn_a = SessionStream(event_log=turn_a_log, runner_task=None, session=session)
-    session.active_turn = turn_a
+    res_a = session.reserve_turn("chat")
+    assert isinstance(res_a, SlotReservedOutcome)
+    session.attach_turn(res_a.claim, turn_a)
     sub_a = StreamSubscriber(
       subscriber_id="sub-a",
       connected_at=0.0,
@@ -741,10 +744,12 @@ def test_lingering_subscriber_on_cleared_turn_never_settles_next_turn_pending_cl
     )
     turn_a.subscribers[sub_a.subscriber_id] = sub_a
 
-    # Turn A clears to last_completed_turn while sub_a is still attached; Turn B starts with a pending client tool.
-    server_chat_helpers._clear_active_turn(session, turn_a)
+    # Turn A finishes to last_replayable_turn while sub_a is still attached; Turn B starts with a pending client tool.
+    server_chat_helpers.finish_attached_turn(session, turn_a)
     turn_b = SessionStream(event_log=EventLog(session_id=session.session_id), runner_task=None, session=session)
-    session.active_turn = turn_b
+    res_b = session.reserve_turn("chat")
+    assert isinstance(res_b, SlotReservedOutcome)
+    session.attach_turn(res_b.claim, turn_b)
     session.pending_tools["call-b"] = {"status": "pending"}
 
     await server_chat_helpers._cleanup_stream_subscriber(turn_a, sub_a.subscriber_id)
